@@ -27,6 +27,7 @@ import {
   type JobRouteEstimateInput,
 } from '../../shared/types';
 import { PrismaService } from '../../prisma/prisma.service';
+import { DEFAULT_GEOFENCE_POLICY, parseGeofencePolicy } from '../trips/geofence.util';
 import { AuditService } from '../audit/audit.service';
 import { carrierMatchesJob } from '../matching/matching.eligibility';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
@@ -515,6 +516,28 @@ export class JobsService {
       return {
         regions: [],
         enabledCodes: Array.from(AU_STATE_CODES),
+      };
+    }
+  }
+
+  /** Public read-only free-wait / detention policy (source of truth: geofence.v1). */
+  async getWaitPolicyMeta() {
+    try {
+      const row = await this.prisma.policyVersion.findFirst({
+        where: { key: 'geofence.v1', publishedAt: { not: null } },
+        orderBy: { version: 'desc' },
+      });
+      const policy = parseGeofencePolicy(row?.payload ?? DEFAULT_GEOFENCE_POLICY);
+      return {
+        freeWaitPickupMinutes: policy.freeWaitPickupMinutes,
+        freeWaitDropMinutes: policy.freeWaitDropMinutes,
+        waitingCentsPerMinuteIncGst: policy.waitingCentsPerMinuteIncGst,
+      };
+    } catch {
+      return {
+        freeWaitPickupMinutes: DEFAULT_GEOFENCE_POLICY.freeWaitPickupMinutes,
+        freeWaitDropMinutes: DEFAULT_GEOFENCE_POLICY.freeWaitDropMinutes,
+        waitingCentsPerMinuteIncGst: DEFAULT_GEOFENCE_POLICY.waitingCentsPerMinuteIncGst,
       };
     }
   }

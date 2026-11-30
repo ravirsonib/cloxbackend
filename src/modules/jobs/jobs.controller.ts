@@ -8,6 +8,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import {
   AppRole,
   jobCreateSchema,
@@ -61,6 +62,12 @@ export class JobsController {
     return this.jobsService.getRegionsMeta();
   }
 
+  @Get('meta/wait-policy')
+  @ApiOperation({ summary: 'Free pickup/dropoff wait windows and waiting surcharge rate (geofence.v1)' })
+  async waitPolicyMeta() {
+    return this.jobsService.getWaitPolicyMeta();
+  }
+
   @Post('meta/recommend')
   @ApiOperation({
     summary:
@@ -98,6 +105,19 @@ export class JobsController {
     return this.jobsService.previewRoute(body);
   }
 
+  /** Guest compose (no account yet): same read-only preview, IP rate-limited. */
+  @Post('public/route-estimate')
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Guest preview: suggest distance/duration (no auth, rate-limited, read-only)',
+  })
+  publicRouteEstimate(
+    @Body(new ZodValidationPipe(jobRouteEstimateSchema)) body: JobRouteEstimateInput,
+  ) {
+    return this.jobsService.previewRoute(body);
+  }
+
   @Post('pricing/floor')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -105,9 +125,26 @@ export class JobsController {
   @ApiOperation({
     summary: 'Preview sender-facing hard rate floor for class + mode (Wave 1)',
   })
-  async pricingFloor(
+  pricingFloor(
     @Body(new ZodValidationPipe(rateFloorPreviewSchema)) body: RateFloorPreviewInput,
   ) {
+    return this.buildRateFloorPreview(body);
+  }
+
+  /** Guest compose (no account yet): same read-only floor preview, IP rate-limited. */
+  @Post('public/pricing-floor')
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Guest preview: minimum price floor (no auth, rate-limited, read-only)',
+  })
+  publicPricingFloor(
+    @Body(new ZodValidationPipe(rateFloorPreviewSchema)) body: RateFloorPreviewInput,
+  ) {
+    return this.buildRateFloorPreview(body);
+  }
+
+  private async buildRateFloorPreview(body: RateFloorPreviewInput) {
     const result = await this.rateFloor.calculate({
       vehicleClassCode: body.vehicleClassCode,
       pricingModel: body.pricingModel,
