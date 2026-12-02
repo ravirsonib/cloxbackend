@@ -1211,8 +1211,10 @@ model DriverScheduleEntry {
   endAt            DateTime
   isAllDay         Boolean                @default(false)
 
-  reason           String?
-  notes            String?
+  reason               String?
+  notes                String?
+  /// Optional supporting document (e.g. Medical Certificate or Statutory Declaration)
+  supportingDocumentId String?
 
   createdById      String
   createdBy        User                   @relation("ScheduleCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)

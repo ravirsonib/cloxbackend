@@ -219,6 +219,7 @@ export const AuditAction = {
   DRIVER_SCHEDULE_CREATED: 'driver_schedule.created',
   DRIVER_SCHEDULE_REVIEWED: 'driver_schedule.reviewed',
   DRIVER_SCHEDULE_CANCELLED: 'driver_schedule.cancelled',
+  DRIVER_SCHEDULE_DOCUMENT_ATTACHED: 'driver_schedule.document_attached',
   PLATFORM_SETTINGS_UPDATED: 'platform.settings_updated',
   GEOGRAPHY_REGION_UPDATED: 'geography.region_updated',
   VEHICLE_CLASS_CREATED: 'vehicle_class.created',
@@ -1449,8 +1450,14 @@ export const driverScheduleRequestSchema = z.object({
   isAllDay: z.boolean().default(false),
   reason: z.string().trim().max(500).optional(),
   notes: z.string().trim().max(1000).optional(),
+  supportingDocumentId: z.string().uuid().optional().nullable(),
 });
 export type DriverScheduleRequestInput = z.infer<typeof driverScheduleRequestSchema>;
+
+export const driverScheduleDocumentSchema = z.object({
+  supportingDocumentId: z.string().uuid(),
+});
+export type DriverScheduleDocumentInput = z.infer<typeof driverScheduleDocumentSchema>;
 
 export const carrierScheduleCreateSchema = driverScheduleRequestSchema.extend({
   driverId: z.string().uuid(),

@@ -5,6 +5,7 @@ import {
   Get,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -12,7 +13,9 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AppRole,
+  driverScheduleDocumentSchema,
   driverScheduleRequestSchema,
+  type DriverScheduleDocumentInput,
   type DriverScheduleRequestInput,
 } from '../../shared/types';
 import { CurrentPrincipal } from '../../common/decorators/current-admin.decorator';
@@ -47,6 +50,16 @@ export class DriverScheduleController {
     @Body(new ZodValidationPipe(driverScheduleRequestSchema)) body: DriverScheduleRequestInput,
   ) {
     return this.scheduleService.requestTimeOff(principal, body);
+  }
+
+  @Patch(':id/document')
+  @ApiOperation({ summary: 'Attach or replace optional supporting document (e.g. medical certificate) on a schedule entry' })
+  attachSupportingDocument(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodValidationPipe(driverScheduleDocumentSchema)) body: DriverScheduleDocumentInput,
+  ) {
+    return this.scheduleService.attachSupportingDocument(principal, id, body);
   }
 
   @Delete(':id')

@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import {
   AssignmentStatus,
+  ComplianceDocStatus,
   DriverAvailabilityType,
   DriverScheduleStatus,
   NotificationType,
@@ -21,6 +22,7 @@ import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard'
 import {
   AuditAction,
   type CarrierScheduleCreateInput,
+  type DriverScheduleDocumentInput,
   type DriverScheduleRequestInput,
   type DriverScheduleReviewInput,
 } from '../../shared/types';
@@ -103,6 +105,34 @@ export class DriverScheduleService {
     return entries;
   }
 
+  private async verifySupportingDocument(
+    driverId: string,
+    companyId: string,
+    supportingDocumentId: string,
+  ) {
+    const doc = await this.prisma.complianceDocument.findFirst({
+      where: {
+        id: supportingDocumentId,
+        driverId,
+        companyId,
+      },
+      select: { id: true, status: true },
+    });
+    if (!doc) {
+      throw new BadRequestException(
+        'Supporting document must be a confirmed document uploaded under your driver profile',
+      );
+    }
+    const usableStatuses: ComplianceDocStatus[] = [
+      ComplianceDocStatus.UPLOADED,
+      ComplianceDocStatus.UNDER_REVIEW,
+      ComplianceDocStatus.APPROVED,
+    ];
+    if (!usableStatuses.includes(doc.status)) {
+      throw new BadRequestException('Supporting document upload has not been confirmed yet');
+    }
+  }
+
   async requestTimeOff(
     principal: AuthenticatedPrincipal,
     input: DriverScheduleRequestInput,
@@ -166,6 +196,10 @@ export class DriverScheduleService {
       }
     }
 
+    if (input.supportingDocumentId) {
+      await this.verifySupportingDocument(driver.id, driver.companyId, input.supportingDocumentId);
+    }
+
     const created = await this.prisma.driverScheduleEntry.create({
       data: {
         driverId: driver.id,
@@ -177,6 +211,7 @@ export class DriverScheduleService {
         isAllDay: input.isAllDay ?? false,
         reason: input.reason?.trim() || null,
         notes: input.notes?.trim() || null,
+        supportingDocumentId: input.supportingDocumentId ?? null,
         createdById: user.id,
       },
     });
@@ -192,6 +227,7 @@ export class DriverScheduleService {
         status: created.status,
         startAt: created.startAt.toISOString(),
         endAt: created.endAt.toISOString(),
+        hasSupportingDocument: Boolean(created.supportingDocumentId),
       },
     });
 
@@ -220,6 +256,53 @@ export class DriverScheduleService {
     }
 
     return created;
+  }
+
+  async attachSupportingDocument(
+    principal: AuthenticatedPrincipal,
+    id: string,
+    input: DriverScheduleDocumentInput,
+  ) {
+    this.ensureDatabase();
+    const user = await this.requireDriver(principal);
+    const driver = user.driver!;
+    if (!driver.companyId) {
+      throw new BadRequestException('Driver must be linked to a transport company');
+    }
+
+    const entry = await this.prisma.driverScheduleEntry.findFirst({
+      where: { id, driverId: driver.id },
+    });
+    if (!entry) throw new NotFoundException('Schedule entry not found');
+
+    if (
+      entry.status === DriverScheduleStatus.CANCELLED ||
+      entry.status === DriverScheduleStatus.REJECTED
+    ) {
+      throw new BadRequestException(
+        'Cannot attach a supporting document to a cancelled or rejected schedule entry',
+      );
+    }
+
+    await this.verifySupportingDocument(driver.id, driver.companyId, input.supportingDocumentId);
+
+    const updated = await this.prisma.driverScheduleEntry.update({
+      where: { id },
+      data: { supportingDocumentId: input.supportingDocumentId },
+    });
+
+    await this.audit.recordPlatform({
+      action: AuditAction.DRIVER_SCHEDULE_DOCUMENT_ATTACHED,
+      actorUserId: user.id,
+      entityType: 'DriverScheduleEntry',
+      entityId: entry.id,
+      metadata: {
+        driverId: driver.id,
+        supportingDocumentId: input.supportingDocumentId,
+      },
+    });
+
+    return updated;
   }
 
   async cancelTimeOff(principal: AuthenticatedPrincipal, id: string) {
