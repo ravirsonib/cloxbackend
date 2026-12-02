@@ -835,11 +835,21 @@ export class MatchingService {
           },
         },
         orderBy: { updatedAt: 'desc' },
-        select: { id: true, vehicleId: true },
+        select: { id: true, vehicleId: true, driverId: true },
       });
       const hasPerVehicleDg = dgDocs.some((d) => Boolean(d.vehicleId));
       const vehicleDgDoc = dgDocs.find((d) => d.vehicleId === vehicle.id) ?? null;
-      const companyDgDoc = dgDocs.find((d) => !d.vehicleId) ?? null;
+      const companyDgDoc = dgDocs.find((d) => !d.vehicleId && !d.driverId) ?? null;
+      const hasPerDriverDg = dgDocs.some((d) => Boolean(d.driverId));
+      if (hasPerDriverDg) {
+        const driverDgDoc = dgDocs.find((d) => d.driverId === driver.id) ?? null;
+        if (!driverDgDoc) {
+          throw new BadRequestException({
+            message: 'Only a Dangerous Goods (DG) licensed driver can be assigned to a DG job',
+            code: 'DRIVER_NOT_DG_ELIGIBLE',
+          });
+        }
+      }
 
       if (input.dgDocumentId) {
         const explicitDoc = await this.prisma.complianceDocument.findFirst({

@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "ComplianceDocType" ADD VALUE IF NOT EXISTS 'BFM_CERTIFICATE';

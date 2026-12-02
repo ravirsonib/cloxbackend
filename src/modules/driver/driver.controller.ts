@@ -4,8 +4,12 @@ import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import {
   AppRole,
   driverAcceptInviteSchema,
+  driverDefectReportSchema,
+  driverFuelLogSchema,
   driverProfileSchema,
   type DriverAcceptInviteInput,
+  type DriverDefectReportInput,
+  type DriverFuelLogInput,
   type DriverProfileInput,
 } from '../../shared/types';
 import { CurrentPrincipal } from '../../common/decorators/current-admin.decorator';
@@ -64,5 +68,31 @@ export class DriverController {
   @ApiOperation({ summary: 'Whether driver can be assigned (orphan / licence gate)' })
   assignability(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     return this.driverService.getAssignability(principal);
+  }
+
+  @Post('trips/:tripId/fuel-logs')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.DRIVER)
+  @ApiOperation({ summary: 'Log a roadside fuel fill-up for the trip’s assigned vehicle' })
+  logFuel(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('tripId') tripId: string,
+    @Body(new ZodValidationPipe(driverFuelLogSchema)) body: DriverFuelLogInput,
+  ) {
+    return this.driverService.logTripFuel(principal, tripId, body);
+  }
+
+  @Post('trips/:tripId/defects')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.DRIVER)
+  @ApiOperation({ summary: 'Report a vehicle defect / maintenance issue for the trip’s assigned vehicle' })
+  reportDefect(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('tripId') tripId: string,
+    @Body(new ZodValidationPipe(driverDefectReportSchema)) body: DriverDefectReportInput,
+  ) {
+    return this.driverService.reportTripDefect(principal, tripId, body);
   }
 }

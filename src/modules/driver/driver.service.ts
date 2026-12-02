@@ -16,7 +16,11 @@ import {
   ComplianceDocType,
   DriverStatus,
   NotificationType,
+  PlatformRole,
   UserStatus,
+  VehicleFuelLogSource,
+  VehicleMaintenanceCause,
+  VehicleStatus,
 } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import type { AppEnv } from '../../config/env.validation';
@@ -25,6 +29,8 @@ import { hashValue } from '../../common/utils/crypto';
 import {
   AuditAction,
   type DriverAcceptInviteInput,
+  type DriverDefectReportInput,
+  type DriverFuelLogInput,
   type DriverProfileInput,
 } from '../../shared/types';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -291,6 +297,26 @@ export class DriverService {
       this.prisma,
       driver.id,
     );
+    const [bfmDoc, dgDoc] = await Promise.all([
+      this.prisma.complianceDocument.findFirst({
+        where: {
+          driverId: driver.id,
+          docType: ComplianceDocType.BFM_CERTIFICATE,
+          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+        },
+        orderBy: { updatedAt: 'desc' },
+        select: { id: true, status: true, expiresAt: true },
+      }),
+      this.prisma.complianceDocument.findFirst({
+        where: {
+          driverId: driver.id,
+          docType: ComplianceDocType.DG_LICENCE,
+          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+        },
+        orderBy: { updatedAt: 'desc' },
+        select: { id: true, status: true, expiresAt: true },
+      }),
+    ]);
     const goNoGo = this.goNoGo(driver, {
       licenceDocumentUploaded,
       userName: user.name,
@@ -331,6 +357,12 @@ export class DriverService {
         facePhotoDocumentId:
           (driver as { facePhotoDocumentId?: string | null }).facePhotoDocumentId ??
           null,
+        bfmDocument: bfmDoc
+          ? { id: bfmDoc.id, status: bfmDoc.status, expiresAt: bfmDoc.expiresAt }
+          : null,
+        dgDocument: dgDoc
+          ? { id: dgDoc.id, status: dgDoc.status, expiresAt: dgDoc.expiresAt }
+          : null,
       },
       company: driver.company
         ? { id: driver.company.id, legalName: driver.company.legalName, status: driver.company.status }
@@ -390,6 +422,40 @@ export class DriverService {
         });
       }
       facePhotoDocumentId = face.id;
+    }
+
+    if (input.bfmDocumentId) {
+      const bfm = await this.prisma.complianceDocument.findFirst({
+        where: {
+          id: input.bfmDocumentId,
+          driverId: driver.id,
+          docType: ComplianceDocType.BFM_CERTIFICATE,
+          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+        },
+      });
+      if (!bfm) {
+        throw new BadRequestException({
+          message: 'Usable BFM_CERTIFICATE document required when bfmDocumentId is set',
+          code: 'DRIVER_BFM_DOC_INVALID',
+        });
+      }
+    }
+
+    if (input.dgDocumentId) {
+      const dg = await this.prisma.complianceDocument.findFirst({
+        where: {
+          id: input.dgDocumentId,
+          driverId: driver.id,
+          docType: ComplianceDocType.DG_LICENCE,
+          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+        },
+      });
+      if (!dg) {
+        throw new BadRequestException({
+          message: 'Usable DG_LICENCE document required when dgDocumentId is set',
+          code: 'DRIVER_DG_DOC_INVALID',
+        });
+      }
     }
 
     const company = await this.prisma.company.findUnique({
@@ -698,5 +764,192 @@ export class DriverService {
     }
 
     return { notified };
+  }
+
+  private async requireAssignedTripVehicle(
+    principal: AuthenticatedPrincipal,
+    tripId: string,
+  ) {
+    this.ensureDatabase();
+    const user = await this.requireDriver(principal);
+    const driver = user.driver!;
+    const trip = await this.prisma.trip.findUnique({
+      where: { id: tripId },
+      select: {
+        id: true,
+        jobId: true,
+        status: true,
+        assignment: {
+          select: {
+            driverId: true,
+            vehicleId: true,
+            carrierCompanyId: true,
+            vehicle: {
+              select: { id: true, registration: true, label: true, status: true },
+            },
+          },
+        },
+      },
+    });
+    if (!trip) throw new NotFoundException('Trip not found');
+    if (trip.assignment?.driverId !== driver.id) {
+      throw new ForbiddenException('You are not assigned to this trip');
+    }
+    if (!trip.assignment.vehicleId || !trip.assignment.carrierCompanyId) {
+      throw new BadRequestException('Trip has no assigned vehicle');
+    }
+    return {
+      user,
+      driver,
+      trip,
+      vehicleId: trip.assignment.vehicleId,
+      companyId: trip.assignment.carrierCompanyId,
+      vehicle: trip.assignment.vehicle,
+    };
+  }
+
+  /** Driver roadside fuel fill-up → writes into carrier VehicleFuelLog (feeds Fleet+ & odometer watchdog). */
+  async logTripFuel(
+    principal: AuthenticatedPrincipal,
+    tripId: string,
+    input: DriverFuelLogInput,
+  ) {
+    const { user, vehicleId, companyId } = await this.requireAssignedTripVehicle(
+      principal,
+      tripId,
+    );
+    const driverLabel = user.name?.trim() || user.email;
+    const notes = input.notes?.trim()
+      ? `[Driver: ${driverLabel}] ${input.notes.trim()}`
+      : `[Driver: ${driverLabel}] Roadside fill-up`;
+
+    const row = await this.prisma.vehicleFuelLog.create({
+      data: {
+        vehicleId,
+        companyId,
+        liters: input.liters,
+        amountAud: input.amountAud,
+        odometerKm: input.odometerKm,
+        notes,
+        loggedAt: new Date(),
+        source: VehicleFuelLogSource.MANUAL,
+      },
+    });
+    await this.audit.recordPlatform({
+      action: AuditAction.CARRIER_VEHICLE_FUEL_LOGGED,
+      actorUserId: user.id,
+      entityType: 'VehicleFuelLog',
+      entityId: row.id,
+      metadata: {
+        vehicleId,
+        tripId,
+        amountAud: input.amountAud,
+        liters: input.liters,
+        odometerKm: input.odometerKm ?? null,
+        loggedBy: 'DRIVER',
+      },
+    });
+    return {
+      id: row.id,
+      vehicleId: row.vehicleId,
+      liters: Number(row.liters),
+      amountAud: Number(row.amountAud),
+      odometerKm: row.odometerKm,
+      loggedAt: row.loggedAt,
+    };
+  }
+
+  /** Driver defect report → opens VehicleMaintenanceWorkOrder on carrier fleet; UNSAFE also grounds the vehicle. */
+  async reportTripDefect(
+    principal: AuthenticatedPrincipal,
+    tripId: string,
+    input: DriverDefectReportInput,
+  ) {
+    const { user, vehicleId, companyId, vehicle } =
+      await this.requireAssignedTripVehicle(principal, tripId);
+    const driverLabel = user.name?.trim() || user.email;
+    const isUnsafe = input.severity === 'UNSAFE';
+    const cause = isUnsafe
+      ? VehicleMaintenanceCause.SAFETY_FAIL
+      : VehicleMaintenanceCause.MANUAL;
+    const noteParts = [
+      `[Driver: ${driverLabel}]`,
+      `[${input.severity}]`,
+      input.summary.trim(),
+      input.odometerKm != null ? `(Odo: ${input.odometerKm} km)` : null,
+    ].filter(Boolean);
+    const notes = noteParts.join(' ');
+
+    if (
+      isUnsafe &&
+      vehicle &&
+      vehicle.status !== VehicleStatus.RETIRED &&
+      vehicle.status !== VehicleStatus.DRAFT
+    ) {
+      await this.prisma.vehicle.update({
+        where: { id: vehicleId },
+        data: {
+          status: VehicleStatus.MAINTENANCE,
+          maintenanceCause: cause,
+          maintenanceStartedAt: new Date(),
+        },
+      });
+    }
+
+    const workOrder = await this.prisma.vehicleMaintenanceWorkOrder.create({
+      data: {
+        vehicleId,
+        companyId,
+        cause,
+        notes,
+        tripId,
+      },
+    });
+
+    await this.audit.recordPlatform({
+      action: AuditAction.CARRIER_VEHICLE_MAINTENANCE_OPENED,
+      actorUserId: user.id,
+      entityType: 'Vehicle',
+      entityId: vehicleId,
+      metadata: {
+        cause,
+        severity: input.severity,
+        workOrderId: workOrder.id,
+        tripId,
+        reportedBy: 'DRIVER',
+      },
+    });
+
+    if (this.inbox?.userIdsForCompanies) {
+      try {
+        const carrierUserIds = await this.inbox.userIdsForCompanies({
+          companyIds: [companyId],
+          roles: [PlatformRole.TRANSPORT_COMPANY],
+        });
+        if (carrierUserIds.length > 0) {
+          const rego = vehicle?.registration || vehicle?.label || vehicleId.slice(0, 8);
+          await this.inbox.notifyUsers({
+            userIds: carrierUserIds,
+            type: NotificationType.TRIP_EXCEPTION,
+            title: isUnsafe
+              ? `Unsafe vehicle defect reported (${rego})`
+              : `Vehicle defect reported (${rego})`,
+            body: notes,
+            href: '/carrier/fleet',
+            entityType: 'VehicleMaintenanceWorkOrder',
+            entityId: workOrder.id,
+          });
+        }
+      } catch {
+        // non-blocking notification
+      }
+    }
+
+    return {
+      workOrderId: workOrder.id,
+      vehicleId,
+      severity: input.severity,
+      vehicleGrounded: isUnsafe,
+    };
   }
 }

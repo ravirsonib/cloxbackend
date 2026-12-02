@@ -200,7 +200,10 @@ export class TripsService {
       job: { include: { stops: { orderBy: { sequence: 'asc' as const } } } },
       assignment: { include: { vehicle: true } },
       locations: { orderBy: { recordedAt: 'desc' as const }, take: 1 },
-      stopProgress: { include: { jobStop: true } },
+      stopProgress: {
+        include: { jobStop: true },
+        orderBy: { jobStop: { sequence: 'asc' as const } },
+      },
       surcharges: { orderBy: { createdAt: 'desc' as const }, take: 10 },
     };
   }
@@ -237,7 +240,13 @@ export class TripsService {
       };
     }>,
   ) {
-    return (rows ?? []).map((p) => ({
+    return [...(rows ?? [])]
+      .sort(
+        (a, b) =>
+          (a.jobStop?.sequence ?? Number.MAX_SAFE_INTEGER) -
+          (b.jobStop?.sequence ?? Number.MAX_SAFE_INTEGER),
+      )
+      .map((p) => ({
       id: p.id,
       jobStopId: p.jobStopId,
       insideCount: p.insideCount,
@@ -542,8 +551,13 @@ export class TripsService {
         id?: string;
         sequence: number;
         stopType: string;
+        label?: string | null;
+        addressLine?: string | null;
         suburb: string | null;
         state: string | null;
+        postcode?: string | null;
+        receiverName?: string | null;
+        weightKg?: number | null;
         lat: { toNumber(): number } | number | null;
         lng: { toNumber(): number } | number | null;
       }>;
@@ -663,8 +677,13 @@ export class TripsService {
               id: s.id,
               sequence: s.sequence,
               stopType: s.stopType,
+              label: s.label ?? null,
+              addressLine: s.addressLine ?? null,
               suburb: s.suburb,
               state: s.state,
+              postcode: s.postcode ?? null,
+              receiverName: s.receiverName ?? null,
+              weightKg: s.weightKg ?? null,
               lat: s.lat == null ? null : typeof s.lat === 'number' ? s.lat : s.lat.toNumber(),
               lng: s.lng == null ? null : typeof s.lng === 'number' ? s.lng : s.lng.toNumber(),
             })),
@@ -771,8 +790,12 @@ export class TripsService {
     if (!trip) throw new NotFoundException('Trip not found');
 
     if (principal.kind === 'user' && principal.role === 'DRIVER') {
-      const user = await this.requireDriver(principal);
-      if (trip.assignment?.driverId !== user.driver!.id) {
+      // Allow read-only access to trips this driver personally drove (even if later unlinked/disabled by carrier).
+      const driver = await this.prisma.driver.findUnique({
+        where: { userId: principal.id },
+        select: { id: true },
+      });
+      if (!driver || trip.assignment?.driverId !== driver.id) {
         throw new ForbiddenException();
       }
     } else if (principal.kind === 'user' && principal.role === 'SENDER') {
@@ -817,19 +840,23 @@ export class TripsService {
         };
       });
 
+    const canAccessTaxInvoice =
+      principal.kind === 'admin' ||
+      (principal.kind === 'user' && principal.role === 'SENDER');
     return {
       tripId: trip.id,
       jobId: trip.jobId,
       tripStatus: trip.status,
       podStorageKey: trip.podStorageKey,
-      taxInvoiceStorageKey: trip.taxInvoiceStorageKey,
+      taxInvoiceStorageKey: canAccessTaxInvoice ? trip.taxInvoiceStorageKey : null,
       runSheetStorageKey: trip.runSheetStorageKey,
       /** Relative download paths for authenticated GET (M10 PDF ACL). */
       downloads: {
         pod: trip.podStorageKey ? `trips/${trip.id}/documents/pod` : null,
-        taxInvoice: trip.taxInvoiceStorageKey
-          ? `trips/${trip.id}/documents/tax-invoice`
-          : null,
+        taxInvoice:
+          canAccessTaxInvoice && trip.taxInvoiceStorageKey
+            ? `trips/${trip.id}/documents/tax-invoice`
+            : null,
         runSheet: trip.runSheetStorageKey
           ? `trips/${trip.id}/documents/run-sheet`
           : null,
@@ -859,6 +886,14 @@ export class TripsService {
   ): Promise<{ stream: ReadStream; mimeType: string; filename: string }> {
     this.ensureDatabase();
     const trip = await this.loadTripForDocumentAccess(principal, tripId);
+
+    if (
+      kind === 'tax-invoice' &&
+      principal.kind !== 'admin' &&
+      !(principal.kind === 'user' && principal.role === 'SENDER')
+    ) {
+      throw new ForbiddenException('Tax invoice is only available to the sender and CLOX');
+    }
 
     let storageKey: string | null = null;
     let filename = 'document.pdf';
@@ -1594,6 +1629,11 @@ export class TripsService {
         });
         if (!remaining) {
           await this.completeTripIfReady(trip.id, actorUserId);
+        } else if (trip.status === TripStatus.AT_DROPOFF) {
+          await this.prisma.trip.update({
+            where: { id: trip.id },
+            data: { status: TripStatus.IN_TRANSIT },
+          });
         }
       }
     }
@@ -1755,6 +1795,7 @@ export class TripsService {
       breakStartedAt: Date | null;
       job: {
         title: string | null;
+        pricingModel?: JobPricingModel | null;
         billableHours: number | null;
         hourlyPattern: string | null;
         routeDistanceKm: number | null;
@@ -1984,12 +2025,15 @@ export class TripsService {
     }
 
     const jobShort = trip.jobId.slice(0, 8);
+    const isHourly = trip.job.pricingModel === JobPricingModel.HOURLY;
     return buildBrandedPdf({
-      documentTitle: 'Hourly Run Sheet',
+      documentTitle: isHourly ? 'Hourly Run Sheet' : 'Official Run Sheet',
       subtitle: `Job ${jobShort} | ${completedDate}`,
       headerRef: `CLOX-runsheet-${jobShort} | Job ${jobShort}`,
       logo: loadCloxLogoBuffer(),
-      footerNote: 'CLOX | Confidential | System-generated hourly run sheet',
+      footerNote: isHourly
+        ? 'CLOX | Confidential | System-generated hourly run sheet'
+        : 'CLOX | Confidential | System-generated trip run sheet',
       sections: [
         {
           title: 'Trip header',
@@ -2006,7 +2050,10 @@ export class TripsService {
               value: trip.assignment?.vehicle?.registration || '-',
             },
             { label: 'Job ID', value: trip.jobId },
-            { label: 'Pattern', value: trip.job.hourlyPattern || '-' },
+            {
+              label: isHourly ? 'Pattern' : 'Pricing model',
+              value: isHourly ? trip.job.hourlyPattern || 'HOURLY' : 'PER_KM',
+            },
             {
               label: 'Site access',
               value: `${trip.job.siteManeuverability || '-'} / ${trip.job.siteFacility || '-'}`,
@@ -2018,10 +2065,13 @@ export class TripsService {
           rows: [
             {
               label: 'Total duration',
-              value:
-                actualHours != null
+              value: isHourly
+                ? actualHours != null
                   ? `${actualHours.toFixed(2)} h actual · billed ${billedHours.toFixed(1)} h`
-                  : `Billed ${billedHours.toFixed(1)} h`,
+                  : `Billed ${billedHours.toFixed(1)} h`
+                : actualHours != null
+                  ? `${actualHours.toFixed(2)} h actual`
+                  : '-',
             },
             { label: 'Total distance', value: distanceLabel },
             {
@@ -2334,25 +2384,23 @@ export class TripsService {
       buffer: invoicePdf,
     });
 
-    let runSheetKey: string | null = null;
-    let runSheetPdf: Buffer | null = null;
-    if (trip.job.pricingModel === JobPricingModel.HOURLY) {
-      runSheetPdf = await this.buildHourlyRunSheetPdf({
-        trip,
-        driverName,
-        carrier,
-        completedDate,
-      });
-      const runSheetArtifact = await writeTripArtifact({
-        rootDir: this.storageRoot(),
-        tripId: trip.id,
-        stopId: '_trip',
-        kind: 'run-sheet-pdf',
-        ext: 'pdf',
-        buffer: runSheetPdf,
-      });
-      runSheetKey = runSheetArtifact.storageKey;
-    }
+    // Generate Official Run Sheet PDF for all completed trips (HOURLY & PER_KM)
+    // so both driver and carrier have an auditable record of times, odometer, breaks & POD.
+    const runSheetPdf: Buffer | null = await this.buildHourlyRunSheetPdf({
+      trip,
+      driverName,
+      carrier,
+      completedDate,
+    });
+    const runSheetArtifact = await writeTripArtifact({
+      rootDir: this.storageRoot(),
+      tripId: trip.id,
+      stopId: '_trip',
+      kind: 'run-sheet-pdf',
+      ext: 'pdf',
+      buffer: runSheetPdf,
+    });
+    const runSheetKey: string | null = runSheetArtifact.storageKey;
 
     await this.prisma.trip.update({
       where: { id: trip.id },
@@ -2507,7 +2555,10 @@ export class TripsService {
         job: { include: { stops: { orderBy: { sequence: 'asc' } } } },
         locations: { orderBy: { recordedAt: 'desc' }, take: 20 },
         assignment: { include: { vehicle: true } },
-        stopProgress: { include: { jobStop: true } },
+        stopProgress: {
+          include: { jobStop: true },
+          orderBy: { jobStop: { sequence: 'asc' } },
+        },
         surcharges: { orderBy: { createdAt: 'desc' }, take: 10 },
       },
     });
@@ -3145,6 +3196,14 @@ export class TripsService {
       return true;
     });
     if (!targetStop) return;
+
+    // Do not auto-notify a drop-off while an earlier pickup stop is still unfinished.
+    const hasUnfinishedPriorPickup = trip.job.stops.some((s) => {
+      if (s.stopType !== 'PICKUP' || s.sequence >= targetStop.sequence) return false;
+      const p = progressByStop.get(s.id);
+      return !(p?.arrivalRecorded && p?.exitedAt);
+    });
+    if (hasUnfinishedPriorPickup) return;
 
     const stopLat =
       typeof targetStop.lat === 'number' ? targetStop.lat : Number(targetStop.lat);

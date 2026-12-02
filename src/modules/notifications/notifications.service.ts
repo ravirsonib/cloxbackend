@@ -1602,6 +1602,7 @@ export class NotificationsService {
     previousDriverEmail: string | null;
     carrierEmails: string[];
     senderEmail: string | null;
+    receiverEmails?: string[];
     jobTitle: string;
     jobId: string;
     vehicleLabel: string;
@@ -1614,30 +1615,67 @@ export class NotificationsService {
       { label: 'New driver', value: params.driverName },
       { label: 'Exception ID', value: params.exceptionId },
     ];
-    const targets = new Set(
-      [
-        params.driverEmail,
-        params.previousDriverEmail,
-        ...params.carrierEmails,
-        params.senderEmail,
-      ].filter((e): e is string => Boolean(e)),
-    );
+    const seen = new Set<string>();
+    const pushUnique = (list: string[], email: string | null | undefined) => {
+      const trimmed = email?.trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(trimmed);
+    };
+
+    const platformTargets: string[] = [];
+    for (const email of [
+      params.driverEmail,
+      params.previousDriverEmail,
+      ...params.carrierEmails,
+      params.senderEmail,
+    ]) {
+      pushUnique(platformTargets, email);
+    }
+
+    const receiverOnlyTargets: string[] = [];
+    for (const email of params.receiverEmails ?? []) {
+      pushUnique(receiverOnlyTargets, email);
+    }
+
     const results = [];
-    for (const to of targets) {
+    for (const to of platformTargets) {
       results.push(
         await this.sendBranded({
           to,
-          subject: 'CLOX — crew reassigned for your job',
-          text: `Job ${params.jobTitle || params.jobId} reassigned to ${params.driverName} / ${params.vehicleLabel}.`,
+          subject: 'CLOX — job reassigned to a replacement crew',
+          text: `Job ${params.jobTitle || params.jobId} has been reassigned to ${params.driverName} (${params.vehicleLabel}).`,
           eyebrow: 'Trip update',
-          title: 'Crew reassigned',
+          title: 'Job reassigned',
           intro:
-            'The carrier assigned a replacement vehicle/driver for this job. Check the app for the latest trip status and safety gates.',
+            'This job has been reassigned to a replacement vehicle and driver. Check CLOX for the latest trip status and ETA.',
           details,
           cta: {
             label: 'Open CLOX →',
             href: this.adminAppUrl(),
           },
+        }),
+      );
+    }
+
+    const receiverDetails: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'New vehicle', value: params.vehicleLabel },
+      { label: 'New driver', value: params.driverName },
+    ];
+    for (const to of receiverOnlyTargets) {
+      results.push(
+        await this.sendBranded({
+          to,
+          subject: 'CLOX — delivery update: job reassigned',
+          text: `Your incoming delivery (${params.jobTitle || params.jobId}) has been reassigned to ${params.driverName} (${params.vehicleLabel}). No account is needed — we will notify you again when the driver is approaching.`,
+          eyebrow: 'Delivery update',
+          title: 'Delivery reassigned to a new crew',
+          intro:
+            'Your incoming delivery has been reassigned to a replacement vehicle and driver so it can continue without disruption. No CLOX login is required.',
+          details: receiverDetails,
         }),
       );
     }
@@ -1964,10 +2002,10 @@ export class NotificationsService {
 
     const carrier = await sendPack({
       to: carrierTo,
-      subject: 'CLOX — hourly run sheet · trip complete',
-      title: 'Hourly run sheet attached',
+      subject: 'CLOX — run sheet · trip complete',
+      title: 'Run sheet attached',
       intro:
-        'The trip is complete. The hourly run sheet is attached for your records.',
+        'The trip is complete. The official run sheet is attached for your records.',
       attachments: carrierAttach,
       includeTotal: false,
     });

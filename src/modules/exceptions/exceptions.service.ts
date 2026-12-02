@@ -480,9 +480,9 @@ export class ExceptionsService {
         : []),
     ];
     const senderEmail =
-      trip.job.receiverEmail ??
       trip.job.senderCompany.users[0]?.email ??
       trip.job.senderCompany.email ??
+      trip.job.receiverEmail ??
       null;
 
     // Async email notification & PDF breakdown generation
@@ -936,9 +936,9 @@ export class ExceptionsService {
         : []),
     ];
     const senderEmail =
-      row.job.receiverEmail ??
       row.job.senderCompany.users[0]?.email ??
       row.job.senderCompany.email ??
+      row.job.receiverEmail ??
       null;
 
     const vehicleLabel =
@@ -1170,6 +1170,7 @@ export class ExceptionsService {
       previousDriverEmail,
       carrierEmails: notify.carrierEmails,
       senderEmail: notify.senderEmail,
+      receiverEmails: notify.receiverEmails,
       jobTitle: notify.jobTitle,
       jobId: notify.jobId,
       vehicleLabel,
@@ -2447,6 +2448,10 @@ export class ExceptionsService {
           senderCompanyId: true,
           originRegionId: true,
           receiverEmail: true,
+          stops: {
+            where: { stopType: 'DROPOFF' },
+            select: { receiverEmail: true },
+          },
           senderCompany: {
             select: {
               id: true,
@@ -2472,10 +2477,20 @@ export class ExceptionsService {
     const carrierUserIds =
       company?.users.map((u) => u.id).filter((id): id is string => Boolean(id)) ?? [];
     const senderEmail =
-      job?.receiverEmail ??
       job?.senderCompany?.users[0]?.email ??
       job?.senderCompany?.email ??
+      job?.receiverEmail ??
       null;
+    const receiverEmails = [
+      ...new Set(
+        [
+          job?.receiverEmail,
+          ...(job?.stops?.map((s) => s.receiverEmail) ?? []),
+        ]
+          .map((e) => e?.trim())
+          .filter((e): e is string => Boolean(e)),
+      ),
+    ];
     const senderUserIds =
       job?.senderCompany?.users.map((u) => u.id).filter((id): id is string => Boolean(id)) ?? [];
     const senderCompanyId = job?.senderCompanyId ?? job?.senderCompany?.id ?? null;
@@ -2485,6 +2500,7 @@ export class ExceptionsService {
       carrierEmails,
       carrierUserIds,
       senderEmail,
+      receiverEmails,
       senderUserIds,
       senderCompanyId,
       jobTitle: job?.title ?? row.job?.title ?? '',

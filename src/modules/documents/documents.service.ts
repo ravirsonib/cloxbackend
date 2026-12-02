@@ -193,6 +193,8 @@ export class DocumentsService {
         ComplianceDocType.SELFIE,
         ComplianceDocType.GOVERNMENT_ID,
         ComplianceDocType.NHVR,
+        ComplianceDocType.BFM_CERTIFICATE,
+        ComplianceDocType.DG_LICENCE,
         /** Evidence for trip exceptions (breakdown photo). */
         ComplianceDocType.OTHER,
       ];

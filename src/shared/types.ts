@@ -770,6 +770,7 @@ export const ComplianceDocType = {
   CARGO_INSURANCE: 'CARGO_INSURANCE',
   INSURANCE: 'INSURANCE',
   NHVR: 'NHVR',
+  BFM_CERTIFICATE: 'BFM_CERTIFICATE',
   DG_LICENCE: 'DG_LICENCE',
   MASTER_ADMIN_AGREEMENT: 'MASTER_ADMIN_AGREEMENT',
   OTHER: 'OTHER',
@@ -790,6 +791,7 @@ export const createUploadIntentSchema = z.object({
     ComplianceDocType.CARGO_INSURANCE,
     ComplianceDocType.INSURANCE,
     ComplianceDocType.NHVR,
+    ComplianceDocType.BFM_CERTIFICATE,
     ComplianceDocType.DG_LICENCE,
     ComplianceDocType.MASTER_ADMIN_AGREEMENT,
     ComplianceDocType.OTHER,
@@ -1567,6 +1569,10 @@ export const driverProfileSchema = z
     licenceDocumentId: z.string().uuid(),
     /** Optional face / profile photo (SELFIE) — not the licence scan */
     facePhotoDocumentId: z.string().uuid().optional().nullable(),
+    /** Optional Basic Fatigue Management (BFM) certificate document id */
+    bfmDocumentId: z.string().uuid().optional().nullable(),
+    /** Optional Dangerous Goods (DG) driver licence document id */
+    dgDocumentId: z.string().uuid().optional().nullable(),
   })
   .superRefine((val, ctx) => {
     if (!isValidAuPostcodeForState(val.postcode, val.state)) {
@@ -1579,6 +1585,23 @@ export const driverProfileSchema = z
   });
 
 export type DriverProfileInput = z.infer<typeof driverProfileSchema>;
+
+export const driverFuelLogSchema = z.object({
+  liters: z.number().positive().max(2000),
+  amountAud: z.number().positive().max(20_000),
+  odometerKm: z.number().int().positive().max(5_000_000).optional(),
+  notes: z.string().trim().max(300).optional(),
+});
+
+export type DriverFuelLogInput = z.infer<typeof driverFuelLogSchema>;
+
+export const driverDefectReportSchema = z.object({
+  summary: z.string().trim().min(3).max(300),
+  severity: z.enum(['ADVISORY', 'UNSAFE']).default('ADVISORY'),
+  odometerKm: z.number().int().positive().max(5_000_000).optional(),
+});
+
+export type DriverDefectReportInput = z.infer<typeof driverDefectReportSchema>;
 
 const vehicleClassField = z
   .string()

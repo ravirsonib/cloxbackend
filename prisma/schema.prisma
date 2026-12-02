@@ -805,7 +805,9 @@ enum ComplianceDocType {
   CARGO_INSURANCE
   INSURANCE
   NHVR
-  /// Dangerous goods licence / authority (company capability DG)
+  /// Basic Fatigue Management (NHVAS BFM) driver certificate
+  BFM_CERTIFICATE
+  /// Dangerous goods licence / authority (company, vehicle, or driver DG licence)
   DG_LICENCE
   MASTER_ADMIN_AGREEMENT
   OTHER
