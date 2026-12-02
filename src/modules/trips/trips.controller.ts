@@ -142,15 +142,22 @@ export class TripsController {
   @Roles(AppRole.DRIVER, AppRole.SENDER, AppRole.TRANSPORT_COMPANY)
   @ApiTags('trips', 'driver-app')
   @ApiOperation({
-    summary: 'M10 — download trip POD / tax invoice / run sheet PDF (party ACL)',
+    summary: 'M10 — download trip POD / tax invoice / run sheet / EWD PDF (party ACL)',
   })
   async tripDocument(
     @CurrentPrincipal() principal: AuthenticatedPrincipal,
     @Param('tripId') tripId: string,
     @Param('kind') kind: string,
   ) {
-    if (kind !== 'pod' && kind !== 'tax-invoice' && kind !== 'run-sheet') {
-      throw new BadRequestException('kind must be pod, tax-invoice, or run-sheet');
+    if (
+      kind !== 'pod' &&
+      kind !== 'tax-invoice' &&
+      kind !== 'run-sheet' &&
+      kind !== 'ewd'
+    ) {
+      throw new BadRequestException(
+        'kind must be pod, tax-invoice, run-sheet, or ewd',
+      );
     }
     const file = await this.trips.getTripDocument(principal, tripId, kind);
     return new StreamableFile(file.stream, {

@@ -1177,6 +1177,7 @@ model Driver {
   ewdDailySheets       EwdDailySheet[]
   ewdBreaches          EwdBreachRecord[]
   ewdRoadsideSessions  EwdRoadsideSession[]
+  ewdMalfunctions      EwdMalfunction[]
 
   @@index([companyId, status])
   @@index([inviteTokenHash])
@@ -1554,6 +1555,8 @@ model Trip {
   /// M10 Phase D — completion documents
   taxInvoiceStorageKey String?
   runSheetStorageKey   String?
+  ewdStorageKey        String?
+  requiresNhvrEwd      Boolean  @default(false)
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
 
@@ -2216,8 +2219,10 @@ model EwdWorkRestRecord {
   id               String          @id @default(uuid())
   driverId         String
   driver           Driver          @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  tripId           String?
   activity         EwdActivityType
   workType         String?         @default("DRIVING")
+  restType         String?         @default("STATIONARY")
   startTime        DateTime
   endTime          DateTime?
   durationMinutes  Int?
@@ -2233,10 +2238,13 @@ model EwdWorkRestRecord {
   isEdited         Boolean         @default(false)
   editReason       String?
   originalRecordId String?
+  prevHash         String?
+  recordHash       String?
   createdAt        DateTime        @default(now())
   updatedAt        DateTime        @updatedAt
 
   @@index([driverId, startTime])
+  @@index([tripId])
 }
 
 model EwdDailySheet {
@@ -2251,6 +2259,9 @@ model EwdDailySheet {
   driverSignature  String?
   signedAt         DateTime?
   declarationText  String?
+  fatigueScheme    String?          @default("STANDARD_SOLO")
+  coDriverName     String?
+  coDriverLicence  String?
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
 
@@ -2288,5 +2299,20 @@ model EwdRoadsideSession {
 
   @@index([accessPin, isActive])
   @@index([driverId, expiresAt])
+}
+
+model EwdMalfunction {
+  id         String    @id @default(uuid())
+  driverId   String
+  driver     Driver    @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  startedAt  DateTime  @default(now())
+  endedAt    DateTime?
+  reason     String
+  wwdRef     String?
+  status     String    @default("ACTIVE")
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([driverId, status])
 }
 
