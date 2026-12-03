@@ -4,6 +4,8 @@ import { EwdActivityType, FatigueScheme, EwdBreachSeverity } from '@prisma/clien
 export const switchActivitySchema = z.object({
   activity: z.nativeEnum(EwdActivityType),
   workType: z.enum(['DRIVING', 'OTHER']).optional(),
+  restType: z.enum(['STATIONARY', 'SHORT']).optional(),
+  tripId: z.string().uuid().optional(),
   vehicleRego: z.string().trim().min(1).max(20).optional(),
   odometer: z.number().int().nonnegative().optional(),
   location: z.string().trim().max(100).optional(),
@@ -15,6 +17,8 @@ export type SwitchActivityInput = z.infer<typeof switchActivitySchema>;
 export const manualRecordSchema = z.object({
   activity: z.nativeEnum(EwdActivityType),
   workType: z.enum(['DRIVING', 'OTHER']).optional(),
+  restType: z.enum(['STATIONARY', 'SHORT']).optional(),
+  tripId: z.string().uuid().optional(),
   startTime: z.string().datetime(),
   endTime: z.string().datetime(),
   vehicleRego: z.string().trim().max(20).optional(),
@@ -38,6 +42,24 @@ export const roadsideInspectSchema = z.object({
 });
 export type RoadsideInspectInput = z.infer<typeof roadsideInspectSchema>;
 
+export const reportMalfunctionSchema = z.object({
+  reason: z.string().trim().min(5).max(255),
+  wwdRef: z.string().trim().max(80).optional(),
+});
+export type ReportMalfunctionInput = z.infer<typeof reportMalfunctionSchema>;
+
+export const resolveMalfunctionSchema = z.object({
+  wwdRef: z.string().trim().max(80).optional(),
+});
+export type ResolveMalfunctionInput = z.infer<typeof resolveMalfunctionSchema>;
+
+export const updateSchemeSchema = z.object({
+  fatigueScheme: z.enum(['STANDARD_SOLO', 'STANDARD_TWO_UP', 'BFM_SOLO', 'AFM']),
+  coDriverName: z.string().trim().max(100).optional(),
+  coDriverLicence: z.string().trim().max(50).optional(),
+});
+export type UpdateSchemeInput = z.infer<typeof updateSchemeSchema>;
+
 export interface FatigueStatusResult {
   currentActivity: EwdActivityType;
   currentDurationMinutes: number;
@@ -51,7 +73,22 @@ export interface FatigueStatusResult {
   workMinutesLast24h: number;
   restMinutesLast24h: number;
   continuousRestMinutesLast24h: number;
+  workMinutesLast8h?: number;
+  workMinutesLast11h?: number;
+  workMinutesLast7d?: number;
+  workMinutesLast14d?: number;
+  maxContinuousRestLast7d?: number;
+  fatigueScheme?: string;
+  baseTimezone?: string;
   potentialBreaches: EwdBreachItem[];
+  complianceBreaches?: EwdBreachItem[];
+  suppressedMinorCount?: number;
+  activeMalfunction?: {
+    id: string;
+    reason: string;
+    startedAt: string;
+    wwdRef?: string | null;
+  } | null;
 }
 
 export interface EwdBreachItem {

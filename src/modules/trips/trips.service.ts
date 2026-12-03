@@ -537,6 +537,8 @@ export class TripsService {
     podStorageKey?: string | null;
     taxInvoiceStorageKey?: string | null;
     runSheetStorageKey?: string | null;
+    ewdStorageKey?: string | null;
+    requiresNhvrEwd?: boolean;
     job?: {
       title: string | null;
       status: JobStatus;
@@ -658,6 +660,8 @@ export class TripsService {
       podStorageKey: trip.podStorageKey ?? null,
       taxInvoiceStorageKey: trip.taxInvoiceStorageKey ?? null,
       runSheetStorageKey: trip.runSheetStorageKey ?? null,
+      ewdStorageKey: trip.ewdStorageKey ?? null,
+      requiresNhvrEwd: Boolean(trip.requiresNhvrEwd),
       gates,
       siteAccess: trip.job
         ? {
@@ -850,6 +854,8 @@ export class TripsService {
       podStorageKey: trip.podStorageKey,
       taxInvoiceStorageKey: canAccessTaxInvoice ? trip.taxInvoiceStorageKey : null,
       runSheetStorageKey: trip.runSheetStorageKey,
+      ewdStorageKey: trip.ewdStorageKey,
+      requiresNhvrEwd: Boolean(trip.requiresNhvrEwd),
       /** Relative download paths for authenticated GET (M10 PDF ACL). */
       downloads: {
         pod: trip.podStorageKey ? `trips/${trip.id}/documents/pod` : null,
@@ -859,6 +865,9 @@ export class TripsService {
             : null,
         runSheet: trip.runSheetStorageKey
           ? `trips/${trip.id}/documents/run-sheet`
+          : null,
+        ewd: trip.ewdStorageKey
+          ? `trips/${trip.id}/documents/ewd`
           : null,
       },
       dropoffs: dropoffs.map((d) => ({
@@ -881,7 +890,13 @@ export class TripsService {
   async getTripDocument(
     principal: AuthenticatedPrincipal,
     tripId: string,
-    kind: 'pod' | 'tax-invoice' | 'run-sheet' | 'pod-package' | 'signature-pdf',
+    kind:
+      | 'pod'
+      | 'tax-invoice'
+      | 'run-sheet'
+      | 'ewd'
+      | 'pod-package'
+      | 'signature-pdf',
     jobStopId?: string,
   ): Promise<{ stream: ReadStream; mimeType: string; filename: string }> {
     this.ensureDatabase();
@@ -907,6 +922,9 @@ export class TripsService {
     } else if (kind === 'run-sheet') {
       storageKey = trip.runSheetStorageKey;
       filename = `CLOX-run-sheet-${trip.jobId.slice(0, 8)}.pdf`;
+    } else if (kind === 'ewd') {
+      storageKey = trip.ewdStorageKey;
+      filename = `CLOX-ewd-${trip.jobId.slice(0, 8)}.pdf`;
     } else {
       if (!jobStopId) {
         throw new BadRequestException('jobStopId required for stop document');
@@ -2142,7 +2160,200 @@ export class TripsService {
     });
   }
 
-  /** M10 Phase D — tax invoice + hourly run sheet after COMPLETED. */
+  /**
+   * Determines whether a trip falls under NHVR Fatigue/EWD rules (>100 km
+   * total distance or crossing state borders) versus a local run sheet trip
+   * (<=100 km within a single state).
+   */
+  private isNhvrRequiredTrip(trip: {
+    odometerStartKm?: number | null;
+    odometerEndKm?: number | null;
+    odometerGpsDistanceKm?: number | null;
+    job?: {
+      routeDistanceKm?: number | null;
+      stops?: Array<{ state?: string | null }>;
+    } | null;
+  }): boolean {
+    const states = new Set(
+      (trip.job?.stops ?? [])
+        .map((s) => (s.state ?? '').trim().toUpperCase())
+        .filter((s) => s.length > 0),
+    );
+    if (states.size > 1) return true;
+    const odoDistance =
+      trip.odometerStartKm != null && trip.odometerEndKm != null
+        ? Math.max(0, trip.odometerEndKm - trip.odometerStartKm)
+        : null;
+    const distanceKm =
+      trip.job?.routeDistanceKm ??
+      trip.odometerGpsDistanceKm ??
+      odoDistance ??
+      0;
+    return distanceKm > 100;
+  }
+
+  /**
+   * Generates a Trip-level NHVR Electronic Work Diary (EWD) PDF for trips
+   * exceeding 100 km or crossing state borders, including HVNL s319 work/rest
+   * intervals recorded during the trip.
+   */
+  private async buildTripEwdPdf(params: {
+    trip: {
+      id: string;
+      jobId: string;
+      startedAt: Date | null;
+      completedAt: Date | null;
+      odometerStartKm?: number | null;
+      odometerEndKm?: number | null;
+      odometerGpsDistanceKm?: number | null;
+      job: {
+        title: string | null;
+        routeDistanceKm: number | null;
+        stops: Array<{
+          sequence?: number;
+          stopType: string;
+          suburb: string | null;
+          state: string | null;
+        }>;
+      };
+      assignment: {
+        driver: { id: string; userId: string } | null;
+        vehicle: { registration: string | null; label: string | null } | null;
+      } | null;
+    };
+    driverName: string;
+    carrier: { legalName: string | null; tradingName: string | null; abn: string | null } | null;
+    completedDate: string;
+  }): Promise<Buffer> {
+    const { trip, driverName, carrier, completedDate } = params;
+    const driverId = trip.assignment?.driver?.id;
+    const windowStart = trip.startedAt
+      ? new Date(trip.startedAt.getTime() - 60 * 60 * 1000)
+      : undefined;
+    const windowEnd = trip.completedAt
+      ? new Date(trip.completedAt.getTime() + 15 * 60 * 1000)
+      : undefined;
+
+    const records = driverId
+      ? await this.prisma.ewdWorkRestRecord.findMany({
+          where: {
+            OR: [
+              { tripId: trip.id },
+              ...(windowStart && windowEnd
+                ? [
+                    {
+                      driverId,
+                      startTime: { gte: windowStart, lte: windowEnd },
+                    },
+                  ]
+                : []),
+            ],
+          },
+          orderBy: { startTime: 'asc' },
+          take: 200,
+        })
+      : [];
+
+    const states = Array.from(
+      new Set(
+        (trip.job.stops ?? [])
+          .map((s) => (s.state ?? '').trim().toUpperCase())
+          .filter(Boolean),
+      ),
+    );
+    const totalWorkMin = Math.round(
+      records
+        .filter((r) => r.activity === 'WORK')
+        .reduce((acc, r) => {
+          const end = r.endTime ?? trip.completedAt ?? new Date();
+          return acc + Math.max(0, end.getTime() - r.startTime.getTime()) / 60000;
+        }, 0),
+    );
+    const totalRestMin = Math.round(
+      records
+        .filter((r) => r.activity === 'REST')
+        .reduce((acc, r) => {
+          const end = r.endTime ?? trip.completedAt ?? new Date();
+          return acc + Math.max(0, end.getTime() - r.startTime.getTime()) / 60000;
+        }, 0),
+    );
+
+    const fmtMin = (m: number) => `${Math.floor(m / 60)}h ${m % 60}m`;
+    const fmtIso = (d: Date | null | undefined) =>
+      d ? d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : 'OPEN';
+
+    const intervalRows = records.map((r) => {
+      const end = r.endTime ?? trip.completedAt ?? new Date();
+      const mins = Math.max(
+        0,
+        Math.round((end.getTime() - r.startTime.getTime()) / 60000),
+      );
+      return [
+        r.activity,
+        r.activity === 'REST'
+          ? r.restType || 'STATIONARY'
+          : r.workType || 'DRIVING',
+        fmtIso(r.startTime),
+        fmtIso(r.endTime),
+        fmtMin(mins),
+        r.locationStart || r.locationEnd || '-',
+        r.isEdited ? 'AMENDED' : 'DRIVER',
+      ];
+    });
+
+    const carrierName = carrier?.legalName || carrier?.tradingName || 'Carrier';
+    const rego = trip.assignment?.vehicle?.registration || '-';
+    const ref = `EWD-${trip.jobId.slice(0, 8).toUpperCase()}`;
+
+    return buildBrandedPdf({
+      documentTitle: 'NHVR Electronic Work Diary (Trip EWD)',
+      subtitle: `${ref} | ${completedDate} | HVNL Standard Hours Solo`,
+      headerRef: `${ref} | Trip ${trip.id.slice(0, 8)}`,
+      logo: loadCloxLogoBuffer(),
+      footerNote:
+        'CLOX | NHVR EWD Standard v1.0 | Append-only fatigue compliance record (HVNL s319)',
+      sections: [
+        {
+          title: 'Trip & Regulatory Classification',
+          rows: [
+            { label: 'Job', value: trip.job.title || trip.jobId },
+            { label: 'Driver', value: driverName },
+            { label: 'Carrier', value: carrierName },
+            { label: 'Vehicle Rego', value: rego },
+            {
+              label: 'Classification',
+              value:
+                states.length > 1
+                  ? `NHVR Regulated (Interstate: ${states.join(' -> ')})`
+                  : `NHVR Regulated (>100 km: ${trip.job.routeDistanceKm ?? '-'} km)`,
+            },
+            { label: 'Odometer Start', value: trip.odometerStartKm != null ? `${trip.odometerStartKm} km` : '-' },
+            { label: 'Odometer End', value: trip.odometerEndKm != null ? `${trip.odometerEndKm} km` : '-' },
+            { label: 'Total Work / Rest', value: `${fmtMin(totalWorkMin)} work / ${fmtMin(totalRestMin)} rest` },
+          ],
+        },
+        {
+          title: 'Work & Rest Intervals (HVNL Append-Only Ledger)',
+          table: {
+            headers: ['Activity', 'Type', 'Start', 'End', 'Duration', 'Location', 'Source'],
+            rows:
+              intervalRows.length > 0
+                ? intervalRows
+                : [['—', '—', fmtIso(trip.startedAt), fmtIso(trip.completedAt), '-', 'No EWD intervals logged', '-']],
+          },
+        },
+        {
+          title: 'Compliance Notice',
+          paragraphs: [
+            'This Trip EWD record is generated under HVNL Standard Hours Solo rules for journeys exceeding 100 km or crossing state/territory borders.',
+            'Electronic Work Diary records are retained in immutable append-only storage for 28-day roadside inspection and 3-year statutory auditability.',
+          ],
+        },
+      ],
+    });
+  }
+
+  /** M10 Phase D — tax invoice + hourly run sheet / Trip EWD after COMPLETED. */
   private async generateCompletionDocuments(tripId: string, actorUserId?: string) {
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
@@ -2384,29 +2595,55 @@ export class TripsService {
       buffer: invoicePdf,
     });
 
-    // Generate Official Run Sheet PDF for all completed trips (HOURLY & PER_KM)
-    // so both driver and carrier have an auditable record of times, odometer, breaks & POD.
-    const runSheetPdf: Buffer | null = await this.buildHourlyRunSheetPdf({
-      trip,
-      driverName,
-      carrier,
-      completedDate,
-    });
-    const runSheetArtifact = await writeTripArtifact({
-      rootDir: this.storageRoot(),
-      tripId: trip.id,
-      stopId: '_trip',
-      kind: 'run-sheet-pdf',
-      ext: 'pdf',
-      buffer: runSheetPdf,
-    });
-    const runSheetKey: string | null = runSheetArtifact.storageKey;
+    // NHVR v1.0 rule:
+    // - Trips > 100 km or interstate require NHVR Electronic Work Diary (Trip EWD PDF).
+    // - Local trips (<= 100 km within a single state) receive an Official Run Sheet PDF.
+    const requiresNhvrEwd = this.isNhvrRequiredTrip(trip);
+    let runSheetKey: string | null = null;
+    let runSheetPdf: Buffer | null = null;
+    let ewdKey: string | null = null;
+
+    if (requiresNhvrEwd) {
+      const ewdPdf = await this.buildTripEwdPdf({
+        trip,
+        driverName,
+        carrier,
+        completedDate,
+      });
+      const ewdArtifact = await writeTripArtifact({
+        rootDir: this.storageRoot(),
+        tripId: trip.id,
+        stopId: '_trip',
+        kind: 'ewd-pdf',
+        ext: 'pdf',
+        buffer: ewdPdf,
+      });
+      ewdKey = ewdArtifact.storageKey;
+    } else {
+      runSheetPdf = await this.buildHourlyRunSheetPdf({
+        trip,
+        driverName,
+        carrier,
+        completedDate,
+      });
+      const runSheetArtifact = await writeTripArtifact({
+        rootDir: this.storageRoot(),
+        tripId: trip.id,
+        stopId: '_trip',
+        kind: 'run-sheet-pdf',
+        ext: 'pdf',
+        buffer: runSheetPdf,
+      });
+      runSheetKey = runSheetArtifact.storageKey;
+    }
 
     await this.prisma.trip.update({
       where: { id: trip.id },
       data: {
         taxInvoiceStorageKey: invoiceArtifact.storageKey,
+        requiresNhvrEwd,
         ...(runSheetKey ? { runSheetStorageKey: runSheetKey } : {}),
+        ...(ewdKey ? { ewdStorageKey: ewdKey } : {}),
       },
     });
 

@@ -1,5 +1,6 @@
+import { createHash } from 'crypto';
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { DailySheetStatus, EwdActivityType, TripStatus } from '@prisma/client';
+import { DailySheetStatus, EwdActivityType, FatigueScheme, TripStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { localDateIso, PLATFORM_TIMEZONE, utcDateFromLocalDateIso } from '../../shared/timezone';
 import { ActivityInterval, NhvrCalculatorService } from './nhvr-calculator.service';
@@ -8,9 +9,12 @@ import {
   EwdBreachItem,
   FatigueStatusResult,
   ManualRecordInput,
+  ReportMalfunctionInput,
+  ResolveMalfunctionInput,
   SCHEDULE_A_STATUTORY_DECLARATION,
   SignDailySheetInput,
   SwitchActivityInput,
+  UpdateSchemeInput,
 } from './nhvr.types';
 
 const ACTIVE_TRIP_STATUSES: TripStatus[] = [
@@ -49,7 +53,11 @@ export class NhvrService {
   }
 
   async getIntervalsLast24h(driverId: string): Promise<ActivityInterval[]> {
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    return this.getIntervalsLastHours(driverId, 24);
+  }
+
+  async getIntervalsLastHours(driverId: string, hours: number): Promise<ActivityInterval[]> {
+    const since = new Date(Date.now() - hours * 60 * 60 * 1000);
     const records = await this.prisma.ewdWorkRestRecord.findMany({
       where: { driverId, startTime: { gte: since } },
       orderBy: { startTime: 'asc' },
@@ -63,6 +71,7 @@ export class NhvrService {
   }
 
   private async findActiveTrip(driverId: string) {
+    if (!this.prisma.trip) return null;
     return this.prisma.trip.findFirst({
       where: {
         assignment: { driverId },
@@ -93,14 +102,42 @@ export class NhvrService {
     const driver = await this.getDriverByUserId(userId);
     let current = await this.getCurrentRecord(driver.id);
     if (!current) current = await this.ensureActiveTripRecord(driver.id);
-    const intervals = await this.getIntervalsLast24h(driver.id);
+    const intervals24h = await this.getIntervalsLast24h(driver.id);
+    const intervals14d = await this.getIntervalsLastHours(driver.id, 14 * 24);
     const now = new Date();
     const currentDuration = current
       ? this.calculator.calculateIntervalDuration(current.startTime, now)
       : 0;
     const currentActivity = current ? current.activity : EwdActivityType.REST;
     const currentStartTime = current ? current.startTime : null;
-    return this.calculator.calculateStatus(currentActivity, currentDuration, intervals, currentStartTime);
+    const result = this.calculator.calculateStatus(
+      currentActivity,
+      currentDuration,
+      intervals24h,
+      currentStartTime,
+      {
+        intervals14d,
+        fatigueScheme: driver.fatigueScheme ?? 'STANDARD_SOLO',
+        baseTimezone: this.driverTimezone(driver),
+      },
+    );
+    const activeMalfunction = this.prisma.ewdMalfunction
+      ? await this.prisma.ewdMalfunction.findFirst({
+          where: { driverId: driver.id, status: 'ACTIVE' },
+          orderBy: { startedAt: 'desc' },
+        })
+      : null;
+    return {
+      ...result,
+      activeMalfunction: activeMalfunction
+        ? {
+            id: activeMalfunction.id,
+            reason: activeMalfunction.reason,
+            startedAt: activeMalfunction.startedAt.toISOString(),
+            wwdRef: activeMalfunction.wwdRef,
+          }
+        : null,
+    };
   }
 
   async closeActiveRecord(driverId: string, now: Date, input: SwitchActivityInput) {
@@ -157,18 +194,64 @@ export class NhvrService {
     }
   }
 
+  private computeRecordHash(
+    prevHash: string | null,
+    payload: {
+      driverId: string;
+      activity: EwdActivityType;
+      startTime: string;
+      tripId?: string | null;
+      vehicleRego?: string | null;
+    },
+  ): string {
+    return createHash('sha256')
+      .update(
+        JSON.stringify({
+          prevHash: prevHash ?? 'GENESIS',
+          driverId: payload.driverId,
+          activity: payload.activity,
+          startTime: payload.startTime,
+          tripId: payload.tripId ?? null,
+          vehicleRego: payload.vehicleRego ?? null,
+        }),
+      )
+      .digest('hex');
+  }
+
   private async insertNewRecord(driverId: string, now: Date, input: SwitchActivityInput) {
+    const activeTrip = input.tripId ? null : await this.findActiveTrip(driverId);
+    const latest = this.prisma.ewdWorkRestRecord.findFirst
+      ? await this.prisma.ewdWorkRestRecord.findFirst({
+          where: { driverId },
+          orderBy: { startTime: 'desc' },
+          select: { recordHash: true },
+        })
+      : null;
+    const prevHash = latest?.recordHash ?? null;
+    const tripId = input.tripId ?? activeTrip?.id;
+    const vehicleRego = input.vehicleRego ?? activeTrip?.assignment?.vehicle?.registration ?? undefined;
+    const recordHash = this.computeRecordHash(prevHash, {
+      driverId,
+      activity: input.activity,
+      startTime: now.toISOString(),
+      tripId,
+      vehicleRego,
+    });
     return this.prisma.ewdWorkRestRecord.create({
       data: {
         driverId,
+        tripId,
         activity: input.activity,
         workType: input.workType || 'DRIVING',
+        restType: input.restType || (input.activity === EwdActivityType.REST ? 'STATIONARY' : undefined),
         startTime: now,
         odometerStart: input.odometer,
         locationStart: input.location,
         latStart: input.latitude,
         lngStart: input.longitude,
-        vehicleRego: input.vehicleRego,
+        vehicleRego,
+        prevHash,
+        recordHash,
       },
     });
   }
@@ -290,12 +373,27 @@ export class NhvrService {
     });
   }
 
-  async getRecords(userId: string, days = 7) {
+  async getRecords(userId: string, days = 7, tripId?: string) {
     const driver = await this.getDriverByUserId(userId);
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    const clampedDays = Math.min(Math.max(days, 1), 28);
+    const since = new Date(Date.now() - clampedDays * 24 * 60 * 60 * 1000);
     return this.prisma.ewdWorkRestRecord.findMany({
-      where: { driverId: driver.id, startTime: { gte: since } },
+      where: {
+        driverId: driver.id,
+        startTime: { gte: since },
+        ...(tripId ? { tripId } : {}),
+      },
       orderBy: { startTime: 'desc' },
+    });
+  }
+
+  async getDailySheets(userId: string, days = 28) {
+    const driver = await this.getDriverByUserId(userId);
+    const clampedDays = Math.min(Math.max(days, 1), 28);
+    const since = new Date(Date.now() - clampedDays * 24 * 60 * 60 * 1000);
+    return this.prisma.ewdDailySheet.findMany({
+      where: { driverId: driver.id, date: { gte: since } },
+      orderBy: { date: 'desc' },
     });
   }
 
@@ -363,5 +461,101 @@ export class NhvrService {
   async generateRoadsidePin(userId: string) {
     const driver = await this.getDriverByUserId(userId);
     return this.roadside.createRoadsideSession(driver.id);
+  }
+
+  async verifyRecordChain(userId: string) {
+    const driver = await this.getDriverByUserId(userId);
+    const records = await this.prisma.ewdWorkRestRecord.findMany({
+      where: { driverId: driver.id, recordHash: { not: null } },
+      orderBy: { startTime: 'asc' },
+    });
+    let expectedPrev: string | null = null;
+    for (const r of records) {
+      if (expectedPrev && r.prevHash && r.prevHash !== expectedPrev) {
+        return { valid: false, checkedCount: records.length, brokenRecordId: r.id };
+      }
+      const recomputed = this.computeRecordHash(r.prevHash ?? null, {
+        driverId: r.driverId,
+        activity: r.activity,
+        startTime: r.startTime.toISOString(),
+        tripId: r.tripId,
+        vehicleRego: r.vehicleRego,
+      });
+      if (r.recordHash !== recomputed) {
+        return { valid: false, checkedCount: records.length, brokenRecordId: r.id };
+      }
+      expectedPrev = r.recordHash;
+    }
+    return { valid: true, checkedCount: records.length };
+  }
+
+  async reportMalfunction(userId: string, input: ReportMalfunctionInput) {
+    const driver = await this.getDriverByUserId(userId);
+    return this.prisma.ewdMalfunction.create({
+      data: {
+        driverId: driver.id,
+        reason: input.reason,
+        wwdRef: input.wwdRef,
+        status: 'ACTIVE',
+      },
+    });
+  }
+
+  async resolveMalfunction(userId: string, malfunctionId: string, input: ResolveMalfunctionInput) {
+    const driver = await this.getDriverByUserId(userId);
+    const existing = await this.prisma.ewdMalfunction.findFirst({
+      where: { id: malfunctionId, driverId: driver.id },
+    });
+    if (!existing) throw new NotFoundException('Malfunction record not found');
+    return this.prisma.ewdMalfunction.update({
+      where: { id: malfunctionId },
+      data: {
+        status: 'RESOLVED',
+        endedAt: new Date(),
+        ...(input.wwdRef ? { wwdRef: input.wwdRef } : {}),
+      },
+    });
+  }
+
+  async getMalfunctions(userId: string) {
+    const driver = await this.getDriverByUserId(userId);
+    return this.prisma.ewdMalfunction.findMany({
+      where: { driverId: driver.id },
+      orderBy: { startedAt: 'desc' },
+      take: 50,
+    });
+  }
+
+  async updateScheme(userId: string, input: UpdateSchemeInput) {
+    const driver = await this.getDriverByUserId(userId);
+    const dbScheme: FatigueScheme =
+      input.fatigueScheme === 'BFM_SOLO'
+        ? FatigueScheme.BFM
+        : input.fatigueScheme === 'AFM'
+          ? FatigueScheme.AFM
+          : FatigueScheme.STANDARD;
+    await this.prisma.driver.update({
+      where: { id: driver.id },
+      data: { fatigueScheme: dbScheme },
+    });
+    const tz = this.driverTimezone(driver);
+    const todayDate = utcDateFromLocalDateIso(localDateIso(new Date(), tz));
+    await this.prisma.ewdDailySheet.upsert({
+      where: { driverId_date: { driverId: driver.id, date: todayDate } },
+      create: {
+        driverId: driver.id,
+        date: todayDate,
+        timezone: tz,
+        fatigueScheme: input.fatigueScheme,
+        coDriverName: input.coDriverName,
+        coDriverLicence: input.coDriverLicence,
+      },
+      update: {
+        fatigueScheme: input.fatigueScheme,
+        ...(input.coDriverName !== undefined ? { coDriverName: input.coDriverName } : {}),
+        ...(input.coDriverLicence !== undefined ? { coDriverLicence: input.coDriverLicence } : {}),
+      },
+    });
+    return { ok: true, fatigueScheme: input.fatigueScheme };
   }
 }

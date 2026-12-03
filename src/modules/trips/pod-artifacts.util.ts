@@ -24,7 +24,7 @@ export async function writeTripArtifact(params: {
   tripId: string;
   /** Stop id, exception id, or `_trip` for trip-level docs */
   stopId: string;
-  kind: 'signature' | 'photo' | 'pod-pdf' | 'signature-pdf' | 'breakdown-pdf' | 'invoice-pdf' | 'run-sheet-pdf';
+  kind: 'signature' | 'photo' | 'pod-pdf' | 'signature-pdf' | 'breakdown-pdf' | 'invoice-pdf' | 'run-sheet-pdf' | 'ewd-pdf';
   ext: string;
   buffer: Buffer;
 }): Promise<{ storageKey: string; contentHash: string; absPath: string }> {
