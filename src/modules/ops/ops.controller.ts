@@ -30,7 +30,6 @@ import { CurrentPrincipal } from '../../common/decorators/current-admin.decorato
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard, type AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
-import { StepUpGuard } from '../../common/guards/step-up.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import { OpsService } from './ops.service';
 
@@ -210,16 +209,5 @@ export class OpsController {
     body: PartnerOnboardingSubmitInput,
   ) {
     return this.opsService.submitPartnerOnboarding(principal, body);
-  }
-
-  @Post('policy/publish-stub')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard, StepUpGuard)
-  @Roles(AdminRole.SUPER_ADMIN)
-  @ApiOperation({
-    summary: 'Sensitive policy publish stub — requires X-Step-Up-Token',
-  })
-  publishPolicy(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
-    return this.opsService.publishPolicyStub(principal);
   }
 }

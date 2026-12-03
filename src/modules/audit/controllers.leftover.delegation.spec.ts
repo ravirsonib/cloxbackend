@@ -93,15 +93,13 @@ describe('Controller delegation leftovers (sender/driver/docs/ops/matching/leads
     await expect(c.getOne(principal, 'd1')).resolves.toEqual({ id: 'd1' });
   });
 
-  it('OpsController status + provision + policy stub', async () => {
+  it('OpsController status + provision', async () => {
     const ops = {
-      provisionAdmin: jest.fn().mockResolvedValue({ id: 'adm' }),
-      publishPolicyStub: jest.fn().mockResolvedValue({ ok: true }),
+      inviteAdmin: jest.fn().mockResolvedValue({ id: 'adm' }),
     };
     const c = new OpsController(ops as never);
     expect(c.status()).toMatchObject({ module: 'ops', milestone: 'M1' });
     await expect(c.provisionAdmin(admin, {} as never)).resolves.toEqual({ id: 'adm' });
-    await expect(c.publishPolicy(admin)).resolves.toEqual({ ok: true });
   });
 
   it('MatchingController status + board + bid', async () => {

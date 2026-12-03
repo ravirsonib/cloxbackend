@@ -909,31 +909,6 @@ export class OpsService {
     return 'VIC';
   }
 
-  /** Demo policy mutation — Super only + step-up (M1). */
-  async publishPolicyStub(actor: AuthenticatedPrincipal) {
-    this.ensureDatabase();
-    const enabledRegions =
-      typeof (this.prisma.region as { findMany?: unknown })?.findMany === 'function'
-        ? await this.prisma.region.findMany({
-            where: { enabled: true },
-            orderBy: { code: 'asc' },
-            select: { code: true },
-          })
-        : [];
-    const enabledStates =
-      enabledRegions.length > 0 ? enabledRegions.map((r) => r.code) : ['VIC'];
-    const version = await this.prisma.policyVersion.create({
-      data: {
-        key: 'pilot.enabled_states',
-        version: Date.now(),
-        payload: { enabled_states: enabledStates },
-        publishedAt: new Date(),
-        publishedBy: actor.id,
-      },
-    });
-    return { id: version.id, key: version.key, version: version.version };
-  }
-
   /**
    * Scoped Dashboard Stats for Ops Roles:
    * - State Master: Regional metrics (VIC/NSW/etc.), state active jobs, state carriers, 10% gross split.

@@ -164,30 +164,6 @@ describe('OpsService.provisionAdmin paths', () => {
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it('publishPolicyStub creates policy version', async () => {
-    const prisma = {
-      isConnected: () => true,
-      policyVersion: {
-        create: jest.fn().mockResolvedValue({
-          id: 'pv-1',
-          key: 'pilot.enabled_states',
-          version: 123,
-        }),
-      },
-    };
-    const service = new OpsService(
-      prisma as never,
-      { recordPlatform: jest.fn() } as never,
-      { sendAdminProvisionedEmail: jest.fn() } as never,
-      config as never,
-    );
-    await expect(service.publishPolicyStub(superP)).resolves.toEqual({
-      id: 'pv-1',
-      key: 'pilot.enabled_states',
-      version: 123,
-    });
-  });
-
   describe('setRegionEnabled', () => {
     it('updates region enabled status and records audit', async () => {
       const prisma = {
