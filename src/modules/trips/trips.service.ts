@@ -40,6 +40,7 @@ import {
   formatTripSafetyNotes,
   hasAllTripSafetyCheckItems,
   type TripBreakInput,
+  type TripInductionConfirmInput,
   type TripLocationInput,
   type TripMassCheckInput,
   type TripNotifyApproachingInput,
@@ -456,7 +457,7 @@ export class TripsService {
     this.ensureDatabase();
     const assignment = await this.prisma.assignment.findUnique({
       where: { id: assignmentId },
-      include: { job: true, trip: true },
+      include: { job: true, trip: true, proposal: true },
     });
     if (!assignment || assignment.status !== AssignmentStatus.LOCKED) {
       return null;
@@ -489,6 +490,14 @@ export class TripsService {
         assignmentId: assignment.id,
         status: TripStatus.PENDING_GATES,
         declaredMassKg: declared,
+        driverInductionConfirmedAt:
+          assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
+            ? new Date()
+            : null,
+        driverInductionReference:
+          assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
+            ? (assignment.proposal.inductionReference ?? null)
+            : null,
       },
     });
 
@@ -521,6 +530,8 @@ export class TripsService {
     safetyPassedAt: Date | null;
     safetyFailedAt: Date | null;
     safetyNotes: string | null;
+    driverInductionConfirmedAt?: Date | null;
+    driverInductionReference?: string | null;
     declaredMassKg: number | null;
     actualMassKg: number | null;
     massCheckOk: boolean;
@@ -546,6 +557,8 @@ export class TripsService {
       hourlyPattern?: string | null;
       siteManeuverability: string | null;
       siteFacility: string | null;
+      siteInductionUrl?: string | null;
+      siteInductionNotes?: string | null;
       deadWeightKg: number | null;
       chargeableWeightKg: number | null;
       routeFatigueBreakMinutes?: number | null;
@@ -640,6 +653,8 @@ export class TripsService {
       safetyPassedAt: trip.safetyPassedAt,
       safetyFailedAt: trip.safetyFailedAt,
       safetyNotes: trip.safetyNotes,
+      driverInductionConfirmedAt: trip.driverInductionConfirmedAt ?? null,
+      driverInductionReference: trip.driverInductionReference ?? null,
       declaredMassKg: trip.declaredMassKg,
       actualMassKg: trip.actualMassKg,
       massCheckOk: trip.massCheckOk,
@@ -667,6 +682,8 @@ export class TripsService {
         ? {
             maneuverability: trip.job.siteManeuverability,
             facility: trip.job.siteFacility,
+            inductionUrl: trip.job.siteInductionUrl ?? null,
+            inductionNotes: trip.job.siteInductionNotes ?? null,
           }
         : null,
       job: trip.job
@@ -1138,6 +1155,45 @@ export class TripsService {
       entityId: trip.id,
       metadata: { vehicleUnsuspended },
     });
+    return this.mapTrip(updated);
+  }
+
+  async confirmTripInduction(
+    principal: AuthenticatedPrincipal,
+    tripId: string,
+    input: TripInductionConfirmInput,
+  ) {
+    this.ensureDatabase();
+    const user = await this.requireDriver(principal);
+    const trip = await this.loadTripForDriver(user.driver!.id, tripId);
+    if (trip.status === TripStatus.COMPLETED || trip.status === TripStatus.CANCELLED) {
+      throw new BadRequestException('Cannot confirm site induction on a closed trip');
+    }
+    if (!trip.job?.siteInductionUrl) {
+      throw new BadRequestException('This job does not have a site induction link');
+    }
+
+    const ref = input.inductionReference?.trim() || null;
+    const updated = await this.prisma.trip.update({
+      where: { id: trip.id },
+      data: {
+        driverInductionConfirmedAt: trip.driverInductionConfirmedAt ?? new Date(),
+        driverInductionReference: ref ?? trip.driverInductionReference ?? null,
+      },
+      include: this.tripInclude(),
+    });
+
+    await this.audit.recordPlatform({
+      action: AuditAction.TRIP_INDUCTION_CONFIRMED,
+      actorUserId: user.id,
+      entityType: 'Trip',
+      entityId: trip.id,
+      metadata: {
+        jobId: trip.jobId,
+        hasReference: Boolean(updated.driverInductionReference),
+      },
+    });
+
     return this.mapTrip(updated);
   }
 

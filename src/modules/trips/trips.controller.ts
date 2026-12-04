@@ -13,6 +13,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AppRole,
   tripBreakSchema,
+  tripInductionConfirmSchema,
   tripLocationSchema,
   tripMassCheckSchema,
   tripNotifyApproachingSchema,
@@ -22,6 +23,7 @@ import {
   tripSafetyCheckSchema,
   tripStartSchema,
   type TripBreakInput,
+  type TripInductionConfirmInput,
   type TripLocationInput,
   type TripMassCheckInput,
   type TripNotifyApproachingInput,
@@ -191,6 +193,20 @@ export class TripsController {
     @Body(new ZodValidationPipe(tripSafetyCheckSchema)) body: TripSafetyCheckInput,
   ) {
     return this.trips.safetyCheck(principal, tripId, body);
+  }
+
+  @Post(':tripId/induction-confirm')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.DRIVER)
+  @ApiTags('trips', 'driver-app')
+  @ApiOperation({ summary: 'Confirm third-party site induction completed for this trip (non-blocking)' })
+  confirmInduction(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('tripId') tripId: string,
+    @Body(new ZodValidationPipe(tripInductionConfirmSchema)) body: TripInductionConfirmInput,
+  ) {
+    return this.trips.confirmTripInduction(principal, tripId, body);
   }
 
   @Post(':tripId/mass-check')

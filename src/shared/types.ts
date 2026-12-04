@@ -234,6 +234,7 @@ export const AuditAction = {
   COMPANY_SENDER_FEE_OVERRIDE_PUBLISHED: 'company.sender_fee_override.published',
   REFUND_STUB: 'payment.refund_stub',
   TRIP_CREATED: 'trip.created',
+  TRIP_INDUCTION_CONFIRMED: 'trip.induction_confirmed',
   TRIP_SAFETY_PASSED: 'trip.safety_passed',
   TRIP_SAFETY_FAILED: 'trip.safety_failed',
   TRIP_MASS_CHECKED: 'trip.mass_checked',
@@ -1863,6 +1864,27 @@ export const jobCreateSchema = z
       'CRANE',
       'OTHER',
     ]),
+    siteInductionUrl: z
+      .preprocess(
+        (v) => (typeof v === 'string' && v.trim() === '' ? null : typeof v === 'string' ? v.trim() : v),
+        z
+          .string()
+          .max(1000)
+          .refine(
+            (val) => {
+              try {
+                const parsed = new URL(val);
+                return parsed.protocol === 'https:';
+              } catch {
+                return false;
+              }
+            },
+            { message: 'Site induction link must be a valid https:// URL' },
+          )
+          .nullable()
+          .optional(),
+      ),
+    siteInductionNotes: z.string().trim().max(500).optional().nullable(),
     siteDisclaimerAccepted: z.literal(true),
     stops: z.array(jobStopSchema).min(2).max(50),
     /** Wave 2.4 — return-leg / backhaul (optional; default false). */
@@ -2061,9 +2083,18 @@ export const proposalSubmitSchema = z.object({
   amountIncGstCents: z.number().int().positive().max(50_000_000),
   etaMinutes: z.number().int().positive().max(10_000),
   dgDocumentId: z.string().uuid().optional().nullable(),
+  /** Carrier declaration that the nominated driver completed the job's third-party site induction. */
+  driverInducted: z.boolean().optional(),
+  inductionReference: z.string().trim().max(120).optional().nullable(),
 });
 
 export type ProposalSubmitInput = z.infer<typeof proposalSubmitSchema>;
+
+export const tripInductionConfirmSchema = z.object({
+  inductionReference: z.string().trim().max(120).optional().nullable(),
+});
+
+export type TripInductionConfirmInput = z.infer<typeof tripInductionConfirmSchema>;
 
 export const tripSafetyCheckItemIdSchema = z.enum(TRIP_SAFETY_CHECK_ITEM_IDS);
 

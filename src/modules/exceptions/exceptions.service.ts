@@ -1109,6 +1109,8 @@ export class ExceptionsService {
           status: TripStatus.PENDING_GATES,
           safetyPassedAt: null,
           safetyFailedAt: null,
+          driverInductionConfirmedAt: null,
+          driverInductionReference: null,
           startedAt: null,
         },
       });

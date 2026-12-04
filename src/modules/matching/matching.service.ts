@@ -488,6 +488,8 @@ export class MatchingService {
           rateFloorVersionLabel: j.rateFloorVersion?.label ?? null,
           siteManeuverability: j.siteManeuverability,
           siteFacility: j.siteFacility,
+          siteInductionUrl: j.siteInductionUrl ?? null,
+          siteInductionNotes: j.siteInductionNotes ?? null,
           pickupAt: j.pickupAt,
           dropoffWindowStart: j.dropoffWindowStart ?? null,
           dropoffWindowEnd: j.dropoffWindowEnd ?? null,
@@ -901,6 +903,11 @@ export class MatchingService {
           vehicleId: vehicle.id,
           driverId: driver.id,
           dgDocumentId: resolvedDgDocumentId,
+          driverInducted: Boolean(job.siteInductionUrl && input.driverInducted),
+          inductionReference:
+            job.siteInductionUrl && input.driverInducted
+              ? input.inductionReference?.trim() || null
+              : null,
           etaMinutes: input.etaMinutes,
           status: ProposalStatus.SUBMITTED,
           ...amounts,

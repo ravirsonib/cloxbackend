@@ -1402,6 +1402,9 @@ model Job {
   isBackhaul           Boolean         @default(false)
   siteManeuverability  String?
   siteFacility         String?
+  /// Optional third-party site induction link (https://) and brief site instruction
+  siteInductionUrl     String?
+  siteInductionNotes   String?
   siteDisclaimerAcceptedAt DateTime?
   /// Hourly Pattern A | B (null for PER_KM)
   hourlyPattern        String?
@@ -1481,6 +1484,9 @@ model Proposal {
   driver             Driver?        @relation(fields: [driverId], references: [id], onDelete: SetNull)
   dgDocumentId       String?
   dgDocument         ComplianceDocument? @relation("ProposalDgDocument", fields: [dgDocumentId], references: [id], onDelete: SetNull)
+  /// Carrier declaration that nominated driver has completed the job's third-party site induction
+  driverInducted     Boolean        @default(false)
+  inductionReference String?
   etaMinutes         Int?
   /// Bid / quoted total in cents AUD (inc-GST gross when accepted)
   amountExGstCents   Int
@@ -1533,6 +1539,9 @@ model Trip {
   safetyPassedAt   DateTime?
   safetyFailedAt   DateTime?
   safetyNotes      String?
+  /// Optional third-party site induction confirmation (reset if driver is reassigned)
+  driverInductionConfirmedAt DateTime?
+  driverInductionReference   String?
   /// Mass gate (kg) — declared from job; actual from driver
   declaredMassKg   Float?
   actualMassKg     Float?

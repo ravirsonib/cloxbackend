@@ -577,6 +577,8 @@ export class JobsService {
     isBackhaul?: boolean;
     siteManeuverability: string | null;
     siteFacility: string | null;
+    siteInductionUrl?: string | null;
+    siteInductionNotes?: string | null;
     siteDisclaimerAcceptedAt: Date | null;
     hourlyPattern: string | null;
     routeDistanceKm: number | null;
@@ -635,6 +637,8 @@ export class JobsService {
       } | null;
       dgDocumentId?: string | null;
       dgDocument?: { id: string; originalFilename: string | null } | null;
+      driverInducted?: boolean;
+      inductionReference?: string | null;
       createdAt: Date;
     }>;
     _count?: { proposals?: number };
@@ -675,6 +679,8 @@ export class JobsService {
       pricingVehicleClass: job.pricingVehicleClass ?? job.minVehicleClass ?? job.recommendedVehicleClass,
       siteManeuverability: job.siteManeuverability,
       siteFacility: job.siteFacility,
+      siteInductionUrl: job.siteInductionUrl ?? null,
+      siteInductionNotes: job.siteInductionNotes ?? null,
       siteDisclaimerAcceptedAt: job.siteDisclaimerAcceptedAt,
       hourlyPattern: job.hourlyPattern,
       route: {
@@ -762,6 +768,8 @@ export class JobsService {
             dgDocumentId: null,
             dgDocumentFilename: null,
             dgVerified: Boolean(p.dgDocumentId ?? p.dgDocument?.id),
+            driverInducted: Boolean(p.driverInducted),
+            inductionReference: p.inductionReference ?? null,
             // Omitted from sender responses in getJobForSender; kept for admin/internal mapJob callers.
             netToCarrierCents: carrierNetPayoutCents(p.amountIncGstCents),
             createdAt: p.createdAt,
@@ -805,6 +813,8 @@ export class JobsService {
           dgDocumentId: p.dgDocumentId ?? p.dgDocument?.id ?? null,
           dgDocumentFilename: p.dgDocument?.originalFilename ?? null,
           dgVerified: Boolean(p.dgDocumentId ?? p.dgDocument?.id),
+          driverInducted: Boolean(p.driverInducted),
+          inductionReference: p.inductionReference ?? null,
           netToCarrierCents: carrierNetPayoutCents(p.amountIncGstCents),
           createdAt: p.createdAt,
         };
@@ -813,6 +823,10 @@ export class JobsService {
           // Actionable/submitted proposals first
           if (a.status === ProposalStatus.SUBMITTED && b.status !== ProposalStatus.SUBMITTED) return -1;
           if (a.status !== ProposalStatus.SUBMITTED && b.status === ProposalStatus.SUBMITTED) return 1;
+          // Prioritize inducted drivers first when the job has a site induction link (non-inducted still shown)
+          if (job.siteInductionUrl && a.driverInducted !== b.driverInducted) {
+            return a.driverInducted ? -1 : 1;
+          }
 
           // Performance Score weighting: prioritize carriers with higher reliability score (>= 10pt gap)
           const aRel = a.reliabilityScore ?? a.carrierCompany?.reliabilityScore ?? 100;
@@ -927,7 +941,15 @@ export class JobsService {
           orderBy: { createdAt: 'asc' },
         },
         assignment: true,
-        trip: { select: { id: true, status: true, completedAt: true } },
+        trip: {
+          select: {
+            id: true,
+            status: true,
+            completedAt: true,
+            driverInductionConfirmedAt: true,
+            driverInductionReference: true,
+          },
+        },
         paymentEvents: {
           where: { type: PaymentEventType.CHARGE },
           orderBy: { createdAt: 'desc' },
@@ -1005,6 +1027,8 @@ export class JobsService {
             status: job.assignment.status,
             lockedAt: job.assignment.lockedAt,
             paidAndConfirmed: isAssignmentPaidAndConfirmed(job.assignment.status),
+            driverInductionConfirmedAt: job.trip?.driverInductionConfirmedAt ?? null,
+            driverInductionReference: job.trip?.driverInductionReference ?? null,
           }
         : null,
       payment: primaryPayment
@@ -1383,6 +1407,8 @@ export class JobsService {
         pricingVehicleClass,
         siteManeuverability: input.siteManeuverability,
         siteFacility: input.siteFacility,
+        siteInductionUrl: input.siteInductionUrl ?? null,
+        siteInductionNotes: input.siteInductionNotes?.trim() || null,
         siteDisclaimerAcceptedAt: new Date(),
         hourlyPattern: input.hourlyPattern ?? null,
         routeDistanceKm: route.distanceKm,
@@ -1667,6 +1693,8 @@ export class JobsService {
         pricingVehicleClass,
         siteManeuverability: input.siteManeuverability,
         siteFacility: input.siteFacility,
+        siteInductionUrl: input.siteInductionUrl ?? null,
+        siteInductionNotes: input.siteInductionNotes?.trim() || null,
         siteDisclaimerAcceptedAt: new Date(),
         hourlyPattern: input.hourlyPattern ?? null,
         routeDistanceKm: route.distanceKm,

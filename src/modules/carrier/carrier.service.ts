@@ -2453,6 +2453,8 @@ export class CarrierService {
             safetyPassedAt: null,
             safetyFailedAt: null,
             safetyNotes: `[REASSIGN] ${reason}`,
+            driverInductionConfirmedAt: null,
+            driverInductionReference: null,
             startedAt: null,
           },
         });
