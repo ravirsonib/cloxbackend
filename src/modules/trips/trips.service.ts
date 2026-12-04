@@ -471,6 +471,14 @@ export class TripsService {
             safetyPassedAt: null,
             safetyFailedAt: null,
             safetyNotes: null,
+            driverInductionConfirmedAt:
+              assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
+                ? new Date()
+                : null,
+            driverInductionReference:
+              assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
+                ? (assignment.proposal.inductionReference ?? null)
+                : null,
             startedAt: null,
             completedAt: null,
             onBreak: false,

@@ -2611,6 +2611,12 @@ export class CarrierService {
     this.ensureDatabase();
     const user = await this.requireCarrier(principal);
     const company = user.company!;
+    if (
+      company.status === CompanyStatus.SUSPENDED ||
+      company.status === CompanyStatus.REJECTED
+    ) {
+      throw new BadRequestException('Cannot update driver scope while company is suspended or rejected');
+    }
     const driver = await this.prisma.driver.findFirst({
       where: { id: driverId, companyId: company.id },
       select: { id: true, operatingScope: true },
@@ -2619,6 +2625,9 @@ export class CarrierService {
       throw new NotFoundException('Driver not found');
     }
     const nextScope = input.operatingScope as DriverOperatingScope;
+    if (driver.operatingScope === nextScope) {
+      return { id: driver.id, operatingScope: driver.operatingScope };
+    }
     const updated = await this.prisma.driver.update({
       where: { id: driver.id },
       data: { operatingScope: nextScope },
