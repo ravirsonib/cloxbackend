@@ -1161,6 +1161,8 @@ model Driver {
   reliabilityScore Int @default(100)
   baseTimezone     String?      @default("Australia/Sydney")
   fatigueScheme    FatigueScheme @default(STANDARD)
+  /// Carrier-defined operating scope for dispatch & onboarding UX (does not override NHVR 100 km law)
+  operatingScope   DriverOperatingScope @default(BOTH)
   bfmAccreditationNumber String?
   /// Optional face / profile photo (ComplianceDocument SELFIE) — not licence scan
   facePhotoDocumentId String? @unique
@@ -2195,6 +2197,12 @@ enum FatigueScheme {
   STANDARD
   BFM
   AFM
+}
+
+enum DriverOperatingScope {
+  LOCAL
+  LINEHAUL
+  BOTH
 }
 
 enum EwdActivityType {

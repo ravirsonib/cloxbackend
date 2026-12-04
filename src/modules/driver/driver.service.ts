@@ -346,6 +346,7 @@ export class DriverService {
         licenceNo: driver.licenceNo,
         licenceClass: driver.licenceClass,
         licenceExpiry: driver.licenceExpiry,
+        operatingScope: driver.operatingScope,
         nhvrAcknowledgedAt: driver.nhvrAcknowledgedAt,
         inviteAcceptedAt: driver.inviteAcceptedAt,
         emergencyContactName: driver.emergencyContactName,

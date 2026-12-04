@@ -21,6 +21,7 @@ import {
   carrierCapabilitiesSchema,
   carrierDriverInviteSchema,
   carrierDriverResendSchema,
+  carrierDriverScopeUpdateSchema,
   carrierProfileSchema,
   carrierRegisterSchema,
   carrierSubmitVerificationSchema,
@@ -41,6 +42,7 @@ import {
   type CarrierCapabilitiesInput,
   type CarrierDriverInviteInput,
   type CarrierDriverResendInput,
+  type CarrierDriverScopeUpdateInput,
   type CarrierProfileInput,
   type CarrierRegisterInput,
   type CarrierSubmitVerificationInput,
@@ -304,6 +306,20 @@ export class CarrierController {
     @Body(new ZodValidationPipe(carrierDriverInviteSchema)) body: CarrierDriverInviteInput,
   ) {
     return this.carrierService.inviteDriver(principal, body);
+  }
+
+  @Patch('drivers/:id/scope')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.TRANSPORT_COMPANY)
+  @ApiOperation({ summary: 'Update driver operating scope (LOCAL, LINEHAUL, or BOTH)' })
+  updateDriverScope(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodValidationPipe(carrierDriverScopeUpdateSchema))
+    body: CarrierDriverScopeUpdateInput,
+  ) {
+    return this.carrierService.updateDriverScope(principal, id, body);
   }
 
   @Post('drivers/:id/disable')

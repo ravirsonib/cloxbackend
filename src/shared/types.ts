@@ -180,6 +180,7 @@ export const AuditAction = {
   CARRIER_DRIVER_DISABLED: 'carrier.driver_disabled',
   CARRIER_DRIVER_REACTIVATED: 'carrier.driver_reactivated',
   CARRIER_DRIVER_DELETED: 'carrier.driver_deleted',
+  CARRIER_DRIVER_SCOPE_UPDATED: 'carrier.driver.scope_updated',
   CARRIER_CAPABILITIES_UPDATED: 'carrier.capabilities_updated',
   CARRIER_ACTIVATED: 'carrier.activated',
   DRIVER_INVITE_ACCEPTED: 'driver.invite_accepted',
@@ -1407,14 +1408,24 @@ export const tripExceptionReleaseSchema = z.object({
 });
 export type TripExceptionReleaseInput = z.infer<typeof tripExceptionReleaseSchema>;
 
+export const driverOperatingScopeSchema = z.enum(['LOCAL', 'LINEHAUL', 'BOTH']);
+export type DriverOperatingScopeInput = z.infer<typeof driverOperatingScopeSchema>;
+
 export const carrierDriverInviteSchema = z.object({
   email: emailField,
   name: z.string().trim().min(2).max(120),
   phone: z.string().trim().min(8).max(32).optional(),
   licenceNo: z.string().trim().min(3).max(40).optional(),
+  operatingScope: driverOperatingScopeSchema.optional(),
 });
 
 export type CarrierDriverInviteInput = z.infer<typeof carrierDriverInviteSchema>;
+
+export const carrierDriverScopeUpdateSchema = z.object({
+  operatingScope: driverOperatingScopeSchema,
+});
+
+export type CarrierDriverScopeUpdateInput = z.infer<typeof carrierDriverScopeUpdateSchema>;
 
 export const CARRIER_CAPABILITY_CODES = [
   'DG',

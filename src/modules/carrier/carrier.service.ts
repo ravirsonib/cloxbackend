@@ -18,6 +18,7 @@ import {
   ComplianceCaseType,
   ComplianceDocStatus,
   ComplianceDocType,
+  DriverOperatingScope,
   DriverStatus,
   JobStatus,
   NotificationType,
@@ -37,6 +38,7 @@ import {
   type CarrierCapabilitiesInput,
   type CarrierDriverInviteInput,
   type CarrierDriverResendInput,
+  type CarrierDriverScopeUpdateInput,
   type CarrierProfileInput,
   type CarrierRegisterInput,
   type CarrierSubmitVerificationInput,
@@ -1566,6 +1568,7 @@ export class CarrierService {
         return {
           id: d.id,
           status: d.status,
+          operatingScope: d.operatingScope ?? DriverOperatingScope.BOTH,
           activityStatus,
           bidAvailable,
           committedJob: active
@@ -2560,6 +2563,7 @@ export class CarrierService {
           companyId: company.id,
           status: DriverStatus.INVITED,
           licenceNo: input.licenceNo,
+          operatingScope: (input.operatingScope ?? DriverOperatingScope.BOTH) as DriverOperatingScope,
           inviteTokenHash: token.hash,
           inviteExpiresAt: token.expiresAt,
         },
@@ -2571,7 +2575,10 @@ export class CarrierService {
       actorUserId: user.id,
       entityType: 'Driver',
       entityId: driver.id,
-      metadata: { email: input.email },
+      metadata: {
+        email: input.email,
+        operatingScope: input.operatingScope ?? DriverOperatingScope.BOTH,
+      },
     });
     const mail = await this.drivers.sendInviteMail({
       email: input.email,
@@ -2592,6 +2599,40 @@ export class CarrierService {
         debugToken: mail.skipped ? token.raw : undefined,
       },
     };
+  }
+
+  async updateDriverScope(
+    principal: AuthenticatedPrincipal,
+    driverId: string,
+    input: CarrierDriverScopeUpdateInput,
+  ) {
+    this.ensureDatabase();
+    const user = await this.requireCarrier(principal);
+    const company = user.company!;
+    const driver = await this.prisma.driver.findFirst({
+      where: { id: driverId, companyId: company.id },
+      select: { id: true, operatingScope: true },
+    });
+    if (!driver) {
+      throw new NotFoundException('Driver not found');
+    }
+    const nextScope = input.operatingScope as DriverOperatingScope;
+    const updated = await this.prisma.driver.update({
+      where: { id: driver.id },
+      data: { operatingScope: nextScope },
+      select: { id: true, operatingScope: true },
+    });
+    await this.audit.recordPlatform({
+      action: AuditAction.CARRIER_DRIVER_SCOPE_UPDATED,
+      actorUserId: user.id,
+      entityType: 'Driver',
+      entityId: driver.id,
+      metadata: {
+        previousScope: driver.operatingScope,
+        newScope: updated.operatingScope,
+      },
+    });
+    return updated;
   }
 
   async resendDriverInvite(principal: AuthenticatedPrincipal, input: CarrierDriverResendInput) {
