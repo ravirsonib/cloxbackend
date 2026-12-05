@@ -400,6 +400,9 @@ enum NotificationType {
   TRIP_REASSIGNED
   TRIP_APPROACHING
   TRIP_REMINDER
+  INDUCTION_ASSIGNED
+  INDUCTION_REMINDER
+  INDUCTION_OVERDUE
   DETENTION_STARTED
   SURCHARGE_ACTION_REQUIRED
   SCHEDULE_REQUESTED
@@ -597,6 +600,8 @@ model Company {
   prospects           Prospect[]
   disputes            Dispute[]            @relation("DisputeCompany")
   driverSchedules     DriverScheduleEntry[]
+  senderSiteInductions SenderSiteInduction[]
+  driverSiteInductions DriverSiteInduction[]
   fleetPlus           CompanyFleetPlus?
   vehicleFuelLogs     VehicleFuelLog[]
   vehicleCostEntries  VehicleCostEntry[]
@@ -1175,6 +1180,7 @@ model Driver {
   complianceDocuments ComplianceDocument[]
   proposedOnExceptions TripException[] @relation("ExceptionProposedDriver")
   scheduleEntries      DriverScheduleEntry[]
+  siteInductions       DriverSiteInduction[]
   ewdRecords           EwdWorkRestRecord[]
   ewdDailySheets       EwdDailySheet[]
   ewdBreaches          EwdBreachRecord[]
@@ -1231,6 +1237,46 @@ model DriverScheduleEntry {
 
   @@index([driverId, status, startAt, endAt])
   @@index([companyId, startAt, endAt])
+}
+
+/// Phase 2 — Sender saved site inductions (enter once per site → auto-fill on future jobs)
+model SenderSiteInduction {
+  id                   String            @id @default(uuid())
+  companyId            String
+  company              Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// Normalized key from pickup address/suburb/postcode
+  siteKey              String
+  siteLabel            String
+  inductionUrl         String
+  inductionNotes       String?
+  defaultMode          SiteInductionMode @default(REQUIRED_AFTER_AWARD)
+  defaultDeadlineHours Int               @default(24)
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  @@unique([companyId, siteKey])
+  @@index([companyId, updatedAt])
+}
+
+/// Phase 2 — Driver/Carrier stored completed site inductions (auto-complete repeat sites until expiry)
+model DriverSiteInduction {
+  id                     String    @id @default(uuid())
+  driverId               String
+  driver                 Driver    @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  companyId              String
+  company                Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// Normalized https:// URL (lowercase host, trimmed trailing slash) for repeat-site matching
+  inductionUrlNormalized String
+  inductionUrl           String
+  siteLabel              String?
+  reference              String?
+  completedAt            DateTime  @default(now())
+  expiresAt              DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@unique([driverId, inductionUrlNormalized])
+  @@index([companyId, driverId])
 }
 
 model ComplianceDocument {
@@ -1403,8 +1449,11 @@ model Job {
   siteManeuverability  String?
   siteFacility         String?
   /// Optional third-party site induction link (https://) and brief site instruction
-  siteInductionUrl     String?
-  siteInductionNotes   String?
+  siteInductionUrl           String?
+  siteInductionNotes         String?
+  siteInductionMode          SiteInductionMode @default(REQUIRED_AFTER_AWARD)
+  /// Default hours before pickup by which induction should be completed (default 24h)
+  siteInductionDeadlineHours Int               @default(24)
   siteDisclaimerAcceptedAt DateTime?
   /// Hourly Pattern A | B (null for PER_KM)
   hourlyPattern        String?
@@ -1540,8 +1589,13 @@ model Trip {
   safetyFailedAt   DateTime?
   safetyNotes      String?
   /// Optional third-party site induction confirmation (reset if driver is reassigned)
-  driverInductionConfirmedAt DateTime?
-  driverInductionReference   String?
+  driverInductionConfirmedAt         DateTime?
+  driverInductionReference           String?
+  driverInductionPreviouslyCompleted Boolean   @default(false)
+  inductionDeadlineAt                DateTime?
+  inductionAssignedNotifiedAt        DateTime?
+  inductionReminderSentAt            DateTime?
+  inductionOverdueAlertedAt          DateTime?
   /// Mass gate (kg) — declared from job; actual from driver
   declaredMassKg   Float?
   actualMassKg     Float?
@@ -2212,6 +2266,11 @@ enum DriverOperatingScope {
   LOCAL
   LINEHAUL
   BOTH
+}
+
+enum SiteInductionMode {
+  REQUIRED_AFTER_AWARD
+  SHORTLIST_FIRST
 }
 
 enum EwdActivityType {

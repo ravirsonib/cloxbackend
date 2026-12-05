@@ -1103,14 +1103,14 @@ export class ExceptionsService {
     if (row.phase === TripExceptionPhase.MID_TRIP && row.tripId && reassigned.safetyReset) {
       // Keep in sync with carrier.reassignAssignment: PENDING_GATES must clear
       // startedAt or the driver cab hides Gate A/B behind !startedAt.
+      // Note: carrier.reassignAssignment already evaluated replacement driver's
+      // DriverSiteInduction and updated/reset induction fields + dedupe timestamps.
       await this.prisma.trip.update({
         where: { id: row.tripId },
         data: {
           status: TripStatus.PENDING_GATES,
           safetyPassedAt: null,
           safetyFailedAt: null,
-          driverInductionConfirmedAt: null,
-          driverInductionReference: null,
           startedAt: null,
         },
       });

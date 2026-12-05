@@ -50,6 +50,12 @@ import {
   type TripSafetyCheckInput,
   type TripStartInput,
 } from '../../shared/types';
+import {
+  computeInductionDeadlineAt,
+  computeInductionStatus,
+  isDriverInductionValidForPickup,
+  normalizeInductionUrl,
+} from './induction-status.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
@@ -457,11 +463,58 @@ export class TripsService {
     this.ensureDatabase();
     const assignment = await this.prisma.assignment.findUnique({
       where: { id: assignmentId },
-      include: { job: true, trip: true, proposal: true },
+      include: {
+        job: true,
+        trip: true,
+        proposal: true,
+        driver: { select: { userId: true } },
+      },
     });
     if (!assignment || assignment.status !== AssignmentStatus.LOCKED) {
       return null;
     }
+    const computedInductionDeadline = assignment.job.siteInductionUrl
+      ? computeInductionDeadlineAt({
+          pickupAt: assignment.job.pickupAt,
+          deadlineHours: assignment.job.siteInductionDeadlineHours,
+        })
+      : null;
+
+    // Phase 2: check if assigned driver already holds an unexpired saved induction for this site URL
+    let savedDriverInduction: { completedAt: Date; reference: string | null } | null = null;
+    if (assignment.job.siteInductionUrl && assignment.driverId) {
+      const normalizedUrl = normalizeInductionUrl(assignment.job.siteInductionUrl);
+      const rec = await this.prisma.driverSiteInduction.findUnique({
+        where: {
+          driverId_inductionUrlNormalized: {
+            driverId: assignment.driverId,
+            inductionUrlNormalized: normalizedUrl,
+          },
+        },
+        select: { completedAt: true, reference: true, expiresAt: true },
+      });
+      if (rec && isDriverInductionValidForPickup(rec.expiresAt, assignment.job.pickupAt)) {
+        savedDriverInduction = { completedAt: rec.completedAt, reference: rec.reference };
+      }
+    }
+
+    const shortlistDeclared = Boolean(
+      assignment.job.siteInductionUrl &&
+        assignment.job.siteInductionMode === 'SHORTLIST_FIRST' &&
+        assignment.proposal?.driverInducted,
+    );
+    const initialConfirmedAt = savedDriverInduction
+      ? savedDriverInduction.completedAt
+      : shortlistDeclared
+        ? new Date()
+        : null;
+    const initialReference = savedDriverInduction
+      ? savedDriverInduction.reference
+      : shortlistDeclared
+        ? (assignment.proposal?.inductionReference ?? null)
+        : null;
+    const initialPreviouslyCompleted = Boolean(savedDriverInduction);
+
     if (assignment.trip) {
       if (assignment.trip.status === TripStatus.CANCELLED) {
         return this.prisma.trip.update({
@@ -471,14 +524,10 @@ export class TripsService {
             safetyPassedAt: null,
             safetyFailedAt: null,
             safetyNotes: null,
-            driverInductionConfirmedAt:
-              assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
-                ? new Date()
-                : null,
-            driverInductionReference:
-              assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
-                ? (assignment.proposal.inductionReference ?? null)
-                : null,
+            driverInductionConfirmedAt: initialConfirmedAt,
+            driverInductionReference: initialReference,
+            driverInductionPreviouslyCompleted: initialPreviouslyCompleted,
+            inductionDeadlineAt: computedInductionDeadline,
             startedAt: null,
             completedAt: null,
             onBreak: false,
@@ -498,16 +547,51 @@ export class TripsService {
         assignmentId: assignment.id,
         status: TripStatus.PENDING_GATES,
         declaredMassKg: declared,
-        driverInductionConfirmedAt:
-          assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
-            ? new Date()
-            : null,
-        driverInductionReference:
-          assignment.job.siteInductionUrl && assignment.proposal?.driverInducted
-            ? (assignment.proposal.inductionReference ?? null)
-            : null,
+        driverInductionConfirmedAt: initialConfirmedAt,
+        driverInductionReference: initialReference,
+        driverInductionPreviouslyCompleted: initialPreviouslyCompleted,
+        inductionDeadlineAt: computedInductionDeadline,
+        inductionAssignedNotifiedAt:
+          assignment.job.siteInductionUrl && !initialConfirmedAt ? new Date() : null,
       },
     });
+
+    // Phase 3: notify driver & carrier immediately on award when site induction is required and not auto-completed
+    if (this.inbox && assignment.job.siteInductionUrl && !initialConfirmedAt) {
+      const jobLabel = assignment.job.title || assignment.jobId.slice(0, 8);
+      const deadlineText = computedInductionDeadline
+        ? computedInductionDeadline.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+        : 'before pickup';
+      const driverUserId = assignment.driver?.userId;
+      if (driverUserId) {
+        void this.inbox.notifyUsers({
+          userIds: [driverUserId],
+          type: NotificationType.INDUCTION_ASSIGNED,
+          title: `Site induction required: ${jobLabel}`,
+          body: `Open your trip screen to complete the site induction by ${deadlineText}.`,
+          href: `/trips/${trip.id}`,
+          entityType: 'Trip',
+          entityId: trip.id,
+        });
+      }
+      if (assignment.carrierCompanyId) {
+        const carrierUsers = await this.inbox.userIdsForCompanies({
+          companyIds: [assignment.carrierCompanyId],
+          roles: [PlatformRole.TRANSPORT_COMPANY],
+        });
+        if (carrierUsers.length > 0) {
+          void this.inbox.notifyUsers({
+            userIds: carrierUsers,
+            type: NotificationType.INDUCTION_ASSIGNED,
+            title: `Site induction required: ${jobLabel}`,
+            body: `Ensure your assigned driver completes the site induction by ${deadlineText}.`,
+            href: '/carrier/assignments',
+            entityType: 'Trip',
+            entityId: trip.id,
+          });
+        }
+      }
+    }
 
     await this.audit.recordPlatform({
       action: AuditAction.TRIP_CREATED,
@@ -540,6 +624,8 @@ export class TripsService {
     safetyNotes: string | null;
     driverInductionConfirmedAt?: Date | null;
     driverInductionReference?: string | null;
+    driverInductionPreviouslyCompleted?: boolean;
+    inductionDeadlineAt?: Date | null;
     declaredMassKg: number | null;
     actualMassKg: number | null;
     massCheckOk: boolean;
@@ -663,6 +749,13 @@ export class TripsService {
       safetyNotes: trip.safetyNotes,
       driverInductionConfirmedAt: trip.driverInductionConfirmedAt ?? null,
       driverInductionReference: trip.driverInductionReference ?? null,
+      driverInductionPreviouslyCompleted: Boolean(trip.driverInductionPreviouslyCompleted),
+      inductionDeadlineAt: trip.inductionDeadlineAt ?? null,
+      inductionStatus: computeInductionStatus({
+        hasSiteInduction: Boolean(trip.job?.siteInductionUrl),
+        confirmedAt: trip.driverInductionConfirmedAt,
+        deadlineAt: trip.inductionDeadlineAt,
+      }),
       declaredMassKg: trip.declaredMassKg,
       actualMassKg: trip.actualMassKg,
       massCheckOk: trip.massCheckOk,
@@ -1182,14 +1275,54 @@ export class TripsService {
     }
 
     const ref = input.inductionReference?.trim() || null;
+    const confirmedAt = trip.driverInductionConfirmedAt ?? new Date();
     const updated = await this.prisma.trip.update({
       where: { id: trip.id },
       data: {
-        driverInductionConfirmedAt: trip.driverInductionConfirmedAt ?? new Date(),
+        driverInductionConfirmedAt: confirmedAt,
         driverInductionReference: ref ?? trip.driverInductionReference ?? null,
       },
       include: this.tripInclude(),
     });
+
+    // Phase 2: store completed induction on DriverSiteInduction (default 12-month expiry) so repeat sites auto-complete
+    if (user.driver?.companyId && trip.job?.siteInductionUrl) {
+      const normalizedUrl = normalizeInductionUrl(trip.job.siteInductionUrl);
+      const defaultExpiry = new Date(confirmedAt.getTime() + 365 * 24 * 60 * 60 * 1000);
+      const expiresAt = input.expiresAt ? new Date(input.expiresAt) : defaultExpiry;
+      try {
+        await this.prisma.driverSiteInduction.upsert({
+          where: {
+            driverId_inductionUrlNormalized: {
+              driverId: user.driver.id,
+              inductionUrlNormalized: normalizedUrl,
+            },
+          },
+          create: {
+            driverId: user.driver.id,
+            companyId: user.driver.companyId,
+            inductionUrlNormalized: normalizedUrl,
+            inductionUrl: trip.job.siteInductionUrl,
+            siteLabel: trip.job.title?.slice(0, 160) || null,
+            reference: updated.driverInductionReference,
+            completedAt: confirmedAt,
+            expiresAt: Number.isNaN(expiresAt.getTime()) ? defaultExpiry : expiresAt,
+          },
+          update: {
+            inductionUrl: trip.job.siteInductionUrl,
+            reference: updated.driverInductionReference,
+            completedAt: confirmedAt,
+            expiresAt: Number.isNaN(expiresAt.getTime()) ? defaultExpiry : expiresAt,
+          },
+        });
+      } catch (err) {
+        this.logger.warn(
+          `DriverSiteInduction upsert skipped for trip=${trip.id}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
 
     await this.audit.recordPlatform({
       action: AuditAction.TRIP_INDUCTION_CONFIRMED,

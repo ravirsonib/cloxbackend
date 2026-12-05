@@ -26,6 +26,11 @@ import {
   type JobReceiverUpdateInput,
   type JobRouteEstimateInput,
 } from '../../shared/types';
+import {
+  buildSenderSiteKey,
+  computeInductionDeadlineAt,
+  computeInductionStatus,
+} from '../trips/induction-status.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { DEFAULT_GEOFENCE_POLICY, parseGeofencePolicy } from '../trips/geofence.util';
 import { AuditService } from '../audit/audit.service';
@@ -579,6 +584,8 @@ export class JobsService {
     siteFacility: string | null;
     siteInductionUrl?: string | null;
     siteInductionNotes?: string | null;
+    siteInductionMode?: string | null;
+    siteInductionDeadlineHours?: number | null;
     siteDisclaimerAcceptedAt: Date | null;
     hourlyPattern: string | null;
     routeDistanceKm: number | null;
@@ -681,6 +688,8 @@ export class JobsService {
       siteFacility: job.siteFacility,
       siteInductionUrl: job.siteInductionUrl ?? null,
       siteInductionNotes: job.siteInductionNotes ?? null,
+      siteInductionMode: job.siteInductionMode ?? 'REQUIRED_AFTER_AWARD',
+      siteInductionDeadlineHours: job.siteInductionDeadlineHours ?? 24,
       siteDisclaimerAcceptedAt: job.siteDisclaimerAcceptedAt,
       hourlyPattern: job.hourlyPattern,
       route: {
@@ -823,8 +832,12 @@ export class JobsService {
           // Actionable/submitted proposals first
           if (a.status === ProposalStatus.SUBMITTED && b.status !== ProposalStatus.SUBMITTED) return -1;
           if (a.status !== ProposalStatus.SUBMITTED && b.status === ProposalStatus.SUBMITTED) return 1;
-          // Prioritize inducted drivers first when the job has a site induction link (non-inducted still shown)
-          if (job.siteInductionUrl && a.driverInducted !== b.driverInducted) {
+          // Prioritize inducted drivers first ONLY in SHORTLIST_FIRST mode (client spec: default REQUIRED_AFTER_AWARD does not skew bid ranking)
+          if (
+            job.siteInductionUrl &&
+            job.siteInductionMode === 'SHORTLIST_FIRST' &&
+            a.driverInducted !== b.driverInducted
+          ) {
             return a.driverInducted ? -1 : 1;
           }
 
@@ -948,6 +961,8 @@ export class JobsService {
             completedAt: true,
             driverInductionConfirmedAt: true,
             driverInductionReference: true,
+            driverInductionPreviouslyCompleted: true,
+            inductionDeadlineAt: true,
           },
         },
         paymentEvents: {
@@ -1029,6 +1044,29 @@ export class JobsService {
             paidAndConfirmed: isAssignmentPaidAndConfirmed(job.assignment.status),
             driverInductionConfirmedAt: job.trip?.driverInductionConfirmedAt ?? null,
             driverInductionReference: job.trip?.driverInductionReference ?? null,
+            driverInductionPreviouslyCompleted: Boolean(
+              job.trip?.driverInductionPreviouslyCompleted,
+            ),
+            inductionDeadlineAt:
+              job.trip?.inductionDeadlineAt ??
+              (job.siteInductionUrl
+                ? computeInductionDeadlineAt({
+                    pickupAt: job.pickupAt,
+                    deadlineHours: job.siteInductionDeadlineHours,
+                  })
+                : null),
+            inductionStatus: computeInductionStatus({
+              hasSiteInduction: Boolean(job.siteInductionUrl),
+              confirmedAt: job.trip?.driverInductionConfirmedAt,
+              deadlineAt:
+                job.trip?.inductionDeadlineAt ??
+                (job.siteInductionUrl
+                  ? computeInductionDeadlineAt({
+                      pickupAt: job.pickupAt,
+                      deadlineHours: job.siteInductionDeadlineHours,
+                    })
+                  : null),
+            }),
           }
         : null,
       payment: primaryPayment
@@ -1214,6 +1252,82 @@ export class JobsService {
       routeSource: route.routeSource ?? (route.mock ? 'mock' : 'valhalla'),
       encodedPolyline: route.encodedPolyline ?? null,
     };
+  }
+
+  async listSenderSiteInductions(principal: AuthenticatedPrincipal) {
+    this.ensureDatabase();
+    if (principal.kind !== 'user' || principal.role !== 'SENDER') {
+      throw new ForbiddenException('Sender required');
+    }
+    const user = await this.prisma.user.findUnique({
+      where: { id: principal.id },
+      select: { companyId: true },
+    });
+    if (!user?.companyId) {
+      return { items: [] };
+    }
+    const items = await this.prisma.senderSiteInduction.findMany({
+      where: { companyId: user.companyId },
+      orderBy: { updatedAt: 'desc' },
+      take: 100,
+    });
+    return { items };
+  }
+
+  private async upsertSenderSiteInductionIfProvided(
+    companyId: string,
+    stops: Array<{
+      stopType: string;
+      addressLine?: string | null;
+      suburb?: string | null;
+      state?: string | null;
+      postcode?: string | null;
+    }>,
+    input: {
+      siteInductionUrl?: string | null;
+      siteInductionNotes?: string | null;
+      siteInductionMode?: string | null;
+      siteInductionDeadlineHours?: number | null;
+    },
+  ) {
+    const url = input.siteInductionUrl?.trim();
+    if (!url) return;
+    const pickup = stops.find((s) => s.stopType === 'PICKUP') ?? stops[0];
+    const siteKey = buildSenderSiteKey(pickup);
+    if (!siteKey) return;
+    const siteLabel =
+      [pickup?.addressLine, pickup?.suburb, pickup?.state, pickup?.postcode]
+        .map((p) => (p ?? '').trim())
+        .filter(Boolean)
+        .join(', ')
+        .slice(0, 160) || siteKey;
+    try {
+      await this.prisma.senderSiteInduction.upsert({
+        where: { companyId_siteKey: { companyId, siteKey } },
+        create: {
+          companyId,
+          siteKey,
+          siteLabel,
+          inductionUrl: url,
+          inductionNotes: input.siteInductionNotes?.trim() || null,
+          defaultMode: (input.siteInductionMode ?? 'REQUIRED_AFTER_AWARD') as never,
+          defaultDeadlineHours: input.siteInductionDeadlineHours ?? 24,
+        },
+        update: {
+          siteLabel,
+          inductionUrl: url,
+          inductionNotes: input.siteInductionNotes?.trim() || null,
+          defaultMode: (input.siteInductionMode ?? 'REQUIRED_AFTER_AWARD') as never,
+          defaultDeadlineHours: input.siteInductionDeadlineHours ?? 24,
+        },
+      });
+    } catch (err) {
+      this.logger.warn(
+        `SenderSiteInduction upsert skipped for company=${companyId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
   }
 
   async createJob(principal: AuthenticatedPrincipal, input: JobCreateInput) {
@@ -1409,6 +1523,8 @@ export class JobsService {
         siteFacility: input.siteFacility,
         siteInductionUrl: input.siteInductionUrl ?? null,
         siteInductionNotes: input.siteInductionNotes?.trim() || null,
+        siteInductionMode: (input.siteInductionMode ?? 'REQUIRED_AFTER_AWARD') as never,
+        siteInductionDeadlineHours: input.siteInductionDeadlineHours ?? 24,
         siteDisclaimerAcceptedAt: new Date(),
         hourlyPattern: input.hourlyPattern ?? null,
         routeDistanceKm: route.distanceKm,
@@ -1448,6 +1564,8 @@ export class JobsService {
         dgDocument: { select: { id: true, originalFilename: true } },
       },
     });
+
+    await this.upsertSenderSiteInductionIfProvided(job.senderCompanyId, job.stops, input);
 
     await this.audit.recordPlatform({
       action: AuditAction.JOB_CREATED,
@@ -1695,6 +1813,8 @@ export class JobsService {
         siteFacility: input.siteFacility,
         siteInductionUrl: input.siteInductionUrl ?? null,
         siteInductionNotes: input.siteInductionNotes?.trim() || null,
+        siteInductionMode: (input.siteInductionMode ?? 'REQUIRED_AFTER_AWARD') as never,
+        siteInductionDeadlineHours: input.siteInductionDeadlineHours ?? 24,
         siteDisclaimerAcceptedAt: new Date(),
         hourlyPattern: input.hourlyPattern ?? null,
         routeDistanceKm: route.distanceKm,
@@ -1735,6 +1855,8 @@ export class JobsService {
         dgDocument: { select: { id: true, originalFilename: true } },
       },
     });
+
+    await this.upsertSenderSiteInductionIfProvided(job.senderCompanyId, job.stops, input);
 
     await this.audit.recordPlatform({
       action: AuditAction.JOB_UPDATED,

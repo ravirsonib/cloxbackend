@@ -20,6 +20,7 @@ import {
   proposalSubmitSchema,
   carrierCapabilitiesSchema,
   carrierDriverInviteSchema,
+  carrierDriverInductionUpsertSchema,
   carrierDriverResendSchema,
   carrierDriverScopeUpdateSchema,
   carrierProfileSchema,
@@ -41,6 +42,7 @@ import {
   type ProposalSubmitInput,
   type CarrierCapabilitiesInput,
   type CarrierDriverInviteInput,
+  type CarrierDriverInductionUpsertInput,
   type CarrierDriverResendInput,
   type CarrierDriverScopeUpdateInput,
   type CarrierProfileInput,
@@ -320,6 +322,45 @@ export class CarrierController {
     body: CarrierDriverScopeUpdateInput,
   ) {
     return this.carrierService.updateDriverScope(principal, id, body);
+  }
+
+  @Get('drivers/:id/inductions')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.TRANSPORT_COMPANY)
+  @ApiOperation({ summary: 'List stored completed site inductions for a driver' })
+  listDriverInductions(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.carrierService.listDriverInductions(principal, id);
+  }
+
+  @Post('drivers/:id/inductions')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.TRANSPORT_COMPANY)
+  @ApiOperation({ summary: 'Add or update a completed site induction on a driver profile' })
+  upsertDriverInduction(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodValidationPipe(carrierDriverInductionUpsertSchema))
+    body: CarrierDriverInductionUpsertInput,
+  ) {
+    return this.carrierService.upsertDriverInduction(principal, id, body);
+  }
+
+  @Delete('drivers/:id/inductions/:inductionId')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.TRANSPORT_COMPANY)
+  @ApiOperation({ summary: 'Remove a stored site induction from a driver profile' })
+  deleteDriverInduction(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('inductionId', ParseUUIDPipe) inductionId: string,
+  ) {
+    return this.carrierService.deleteDriverInduction(principal, id, inductionId);
   }
 
   @Post('drivers/:id/disable')

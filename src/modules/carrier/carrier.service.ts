@@ -37,6 +37,7 @@ import {
   AuditAction,
   type CarrierCapabilitiesInput,
   type CarrierDriverInviteInput,
+  type CarrierDriverInductionUpsertInput,
   type CarrierDriverResendInput,
   type CarrierDriverScopeUpdateInput,
   type CarrierProfileInput,
@@ -50,6 +51,11 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { DriverService } from '../driver/driver.service';
 import { assertAssignmentCompliance } from '../jobs/assignment-gates';
+import {
+  computeInductionDeadlineAt,
+  isDriverInductionValidForPickup,
+  normalizeInductionUrl,
+} from '../trips/induction-status.util';
 import {
   isVehicleClassAdequate,
   loadVehicleClassMaps,
@@ -2415,7 +2421,7 @@ export class CarrierService {
     const reason = input.reason.trim();
     const note = input.note?.trim() || null;
 
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const updatedTx = await this.prisma.$transaction(async (tx) => {
       const next = await tx.assignment.update({
         where: { id: assignmentId },
         data: {
@@ -2445,7 +2451,49 @@ export class CarrierService {
         },
       });
 
+      let reassignmentNeedsInduction: {
+        jobTitle: string | null;
+        deadlineAt: Date | null;
+      } | null = null;
       if (driverChanged && assignment.trip) {
+        // Phase 2: check whether the replacement driver already has a valid saved induction for this site
+        let replacementInduction: { completedAt: Date; reference: string | null } | null = null;
+        const jobInduction = await tx.job.findUnique({
+          where: { id: assignment.jobId },
+          select: {
+            title: true,
+            siteInductionUrl: true,
+            siteInductionDeadlineHours: true,
+            pickupAt: true,
+          },
+        });
+        if (jobInduction?.siteInductionUrl && input.driverId) {
+          const rec = await tx.driverSiteInduction.findUnique({
+            where: {
+              driverId_inductionUrlNormalized: {
+                driverId: input.driverId,
+                inductionUrlNormalized: normalizeInductionUrl(jobInduction.siteInductionUrl),
+              },
+            },
+            select: { completedAt: true, reference: true, expiresAt: true },
+          });
+          if (rec && isDriverInductionValidForPickup(rec.expiresAt, jobInduction.pickupAt)) {
+            replacementInduction = { completedAt: rec.completedAt, reference: rec.reference };
+          }
+        }
+        const nextDeadline =
+          jobInduction?.siteInductionUrl && !replacementInduction
+            ? computeInductionDeadlineAt({
+                pickupAt: jobInduction.pickupAt,
+                deadlineHours: jobInduction.siteInductionDeadlineHours,
+              })
+            : undefined;
+        if (jobInduction?.siteInductionUrl && !replacementInduction) {
+          reassignmentNeedsInduction = {
+            jobTitle: jobInduction.title,
+            deadlineAt: nextDeadline ?? null,
+          };
+        }
         await tx.trip.update({
           where: { id: assignment.trip.id },
           data: {
@@ -2453,15 +2501,23 @@ export class CarrierService {
             safetyPassedAt: null,
             safetyFailedAt: null,
             safetyNotes: `[REASSIGN] ${reason}`,
-            driverInductionConfirmedAt: null,
-            driverInductionReference: null,
+            driverInductionConfirmedAt: replacementInduction?.completedAt ?? null,
+            driverInductionReference: replacementInduction?.reference ?? null,
+            driverInductionPreviouslyCompleted: Boolean(replacementInduction),
+            ...(nextDeadline ? { inductionDeadlineAt: nextDeadline } : {}),
+            inductionAssignedNotifiedAt: reassignmentNeedsInduction ? new Date() : null,
+            inductionReminderSentAt: null,
+            inductionOverdueAlertedAt: null,
             startedAt: null,
           },
         });
       }
 
-      return next;
+      return { next, reassignmentNeedsInduction };
     });
+
+    const updated = updatedTx.next;
+    const reassignmentNeedsInduction = updatedTx.reassignmentNeedsInduction;
 
     await this.audit.recordPlatform({
       action: AuditAction.ASSIGNMENT_REASSIGNED,
@@ -2500,6 +2556,23 @@ export class CarrierService {
           entityType: 'Trip',
           entityId: tripId,
         });
+        if (reassignmentNeedsInduction) {
+          const deadlineText = reassignmentNeedsInduction.deadlineAt
+            ? reassignmentNeedsInduction.deadlineAt
+                .toISOString()
+                .slice(0, 16)
+                .replace('T', ' ') + ' UTC'
+            : 'before pickup';
+          void this.inbox.notifyUsers({
+            userIds: [newDriverUserId],
+            type: NotificationType.INDUCTION_ASSIGNED,
+            title: `Site induction required: ${jobLabel}`,
+            body: `You have been assigned to this trip. Open your trip screen to complete the site induction by ${deadlineText}.`,
+            href: `/trips/${tripId}`,
+            entityType: 'Trip',
+            entityId: tripId,
+          });
+        }
       }
       if (prevDriverUserId) {
         void this.inbox.notifyUsersLocalized({
@@ -2644,6 +2717,83 @@ export class CarrierService {
       },
     });
     return updated;
+  }
+
+  async listDriverInductions(principal: AuthenticatedPrincipal, driverId: string) {
+    this.ensureDatabase();
+    const user = await this.requireCarrier(principal);
+    const company = user.company!;
+    const driver = await this.prisma.driver.findFirst({
+      where: { id: driverId, companyId: company.id },
+      select: { id: true },
+    });
+    if (!driver) throw new NotFoundException('Driver not found');
+    const items = await this.prisma.driverSiteInduction.findMany({
+      where: { driverId: driver.id, companyId: company.id },
+      orderBy: { updatedAt: 'desc' },
+    });
+    return { items };
+  }
+
+  async upsertDriverInduction(
+    principal: AuthenticatedPrincipal,
+    driverId: string,
+    input: CarrierDriverInductionUpsertInput,
+  ) {
+    this.ensureDatabase();
+    const user = await this.requireCarrier(principal);
+    const company = user.company!;
+    const driver = await this.prisma.driver.findFirst({
+      where: { id: driverId, companyId: company.id },
+      select: { id: true },
+    });
+    if (!driver) throw new NotFoundException('Driver not found');
+    const normalized = normalizeInductionUrl(input.inductionUrl);
+    const completedAt = input.completedAt ? new Date(input.completedAt) : new Date();
+    const expiresAt = input.expiresAt ? new Date(input.expiresAt) : null;
+    const saved = await this.prisma.driverSiteInduction.upsert({
+      where: {
+        driverId_inductionUrlNormalized: {
+          driverId: driver.id,
+          inductionUrlNormalized: normalized,
+        },
+      },
+      create: {
+        driverId: driver.id,
+        companyId: company.id,
+        inductionUrlNormalized: normalized,
+        inductionUrl: input.inductionUrl.trim(),
+        siteLabel: input.siteLabel?.trim() || null,
+        reference: input.reference?.trim() || null,
+        completedAt: Number.isNaN(completedAt.getTime()) ? new Date() : completedAt,
+        expiresAt: expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : null,
+      },
+      update: {
+        inductionUrl: input.inductionUrl.trim(),
+        siteLabel: input.siteLabel?.trim() || null,
+        reference: input.reference?.trim() || null,
+        completedAt: Number.isNaN(completedAt.getTime()) ? new Date() : completedAt,
+        expiresAt: expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : null,
+      },
+    });
+    return saved;
+  }
+
+  async deleteDriverInduction(
+    principal: AuthenticatedPrincipal,
+    driverId: string,
+    inductionId: string,
+  ) {
+    this.ensureDatabase();
+    const user = await this.requireCarrier(principal);
+    const company = user.company!;
+    const rec = await this.prisma.driverSiteInduction.findFirst({
+      where: { id: inductionId, driverId, companyId: company.id },
+      select: { id: true },
+    });
+    if (!rec) throw new NotFoundException('Saved induction record not found');
+    await this.prisma.driverSiteInduction.delete({ where: { id: rec.id } });
+    return { deleted: true, id: rec.id };
   }
 
   async resendDriverInvite(principal: AuthenticatedPrincipal, input: CarrierDriverResendInput) {

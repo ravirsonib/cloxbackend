@@ -488,8 +488,13 @@ export class MatchingService {
           rateFloorVersionLabel: j.rateFloorVersion?.label ?? null,
           siteManeuverability: j.siteManeuverability,
           siteFacility: j.siteFacility,
-          siteInductionUrl: j.siteInductionUrl ?? null,
-          siteInductionNotes: j.siteInductionNotes ?? null,
+          hasSiteInduction: Boolean(j.siteInductionUrl),
+          siteInductionMode: j.siteInductionMode ?? 'REQUIRED_AFTER_AWARD',
+          // Client spec: in default REQUIRED_AFTER_AWARD mode, hide the link until the carrier wins the job.
+          siteInductionUrl:
+            j.siteInductionMode === 'SHORTLIST_FIRST' ? (j.siteInductionUrl ?? null) : null,
+          siteInductionNotes:
+            j.siteInductionMode === 'SHORTLIST_FIRST' ? (j.siteInductionNotes ?? null) : null,
           pickupAt: j.pickupAt,
           dropoffWindowStart: j.dropoffWindowStart ?? null,
           dropoffWindowEnd: j.dropoffWindowEnd ?? null,
@@ -903,9 +908,15 @@ export class MatchingService {
           vehicleId: vehicle.id,
           driverId: driver.id,
           dgDocumentId: resolvedDgDocumentId,
-          driverInducted: Boolean(job.siteInductionUrl && input.driverInducted),
+          driverInducted: Boolean(
+            job.siteInductionUrl &&
+              job.siteInductionMode === 'SHORTLIST_FIRST' &&
+              input.driverInducted,
+          ),
           inductionReference:
-            job.siteInductionUrl && input.driverInducted
+            job.siteInductionUrl &&
+            job.siteInductionMode === 'SHORTLIST_FIRST' &&
+            input.driverInducted
               ? input.inductionReference?.trim() || null
               : null,
           etaMinutes: input.etaMinutes,

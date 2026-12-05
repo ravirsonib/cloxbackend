@@ -1428,6 +1428,30 @@ export const carrierDriverScopeUpdateSchema = z.object({
 
 export type CarrierDriverScopeUpdateInput = z.infer<typeof carrierDriverScopeUpdateSchema>;
 
+export const carrierDriverInductionUpsertSchema = z.object({
+  inductionUrl: z
+    .string()
+    .trim()
+    .min(1)
+    .max(1000)
+    .refine(
+      (val) => {
+        try {
+          return new URL(val).protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Site induction link must be a valid https:// URL' },
+    ),
+  siteLabel: z.string().trim().max(160).optional().nullable(),
+  reference: z.string().trim().max(120).optional().nullable(),
+  completedAt: z.string().datetime().optional().nullable(),
+  expiresAt: z.string().datetime().optional().nullable(),
+});
+
+export type CarrierDriverInductionUpsertInput = z.infer<typeof carrierDriverInductionUpsertSchema>;
+
 export const CARRIER_CAPABILITY_CODES = [
   'DG',
   'REEFER',
@@ -1885,6 +1909,11 @@ export const jobCreateSchema = z
           .optional(),
       ),
     siteInductionNotes: z.string().trim().max(500).optional().nullable(),
+    siteInductionMode: z.enum(['REQUIRED_AFTER_AWARD', 'SHORTLIST_FIRST']).optional(),
+    siteInductionDeadlineHours: z.preprocess(
+      (v) => (v === '' || v === null || (typeof v === 'number' && Number.isNaN(v)) ? undefined : v),
+      z.coerce.number().int().min(1).max(168).optional(),
+    ),
     siteDisclaimerAccepted: z.literal(true),
     stops: z.array(jobStopSchema).min(2).max(50),
     /** Wave 2.4 — return-leg / backhaul (optional; default false). */
@@ -2092,6 +2121,7 @@ export type ProposalSubmitInput = z.infer<typeof proposalSubmitSchema>;
 
 export const tripInductionConfirmSchema = z.object({
   inductionReference: z.string().trim().max(120).optional().nullable(),
+  expiresAt: z.string().datetime().optional().nullable(),
 });
 
 export type TripInductionConfirmInput = z.infer<typeof tripInductionConfirmSchema>;

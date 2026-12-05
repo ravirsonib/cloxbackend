@@ -92,6 +92,15 @@ export class JobsController {
     };
   }
 
+  @Get('site-inductions')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.SENDER)
+  @ApiOperation({ summary: 'List saved per-site induction links for the sender company (auto-fill)' })
+  listSiteInductions(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
+    return this.jobsService.listSenderSiteInductions(principal);
+  }
+
   @Post('route-estimate')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)

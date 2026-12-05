@@ -30,6 +30,10 @@ import {
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import type { AppEnv } from '../../config/env.validation';
 import { AuditAction } from '../../shared/types';
+import {
+  computeInductionDeadlineAt,
+  computeInductionStatus,
+} from '../trips/induction-status.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
@@ -2256,6 +2260,11 @@ export class PaymentsService {
             pricingModel: true,
             estimateIncGstCents: true,
             minVehicleClass: true,
+            pickupAt: true,
+            siteInductionUrl: true,
+            siteInductionNotes: true,
+            siteInductionMode: true,
+            siteInductionDeadlineHours: true,
           },
         },
         proposal: { select: { amountIncGstCents: true, etaMinutes: true } },
@@ -2315,6 +2324,19 @@ export class PaymentsService {
         a.trip.status !== TripStatus.CANCELLED;
       const openTripException = a.tripExceptions?.[0] ?? null;
       const amountIncGstCents = a.proposal.amountIncGstCents;
+      const inductionDeadlineAt =
+        a.trip?.inductionDeadlineAt ??
+        (a.job.siteInductionUrl
+          ? computeInductionDeadlineAt({
+              pickupAt: a.job.pickupAt,
+              deadlineHours: a.job.siteInductionDeadlineHours,
+            })
+          : null);
+      const inductionStatus = computeInductionStatus({
+        hasSiteInduction: Boolean(a.job.siteInductionUrl),
+        confirmedAt: a.trip?.driverInductionConfirmedAt,
+        deadlineAt: inductionDeadlineAt,
+      });
       return {
         id: a.id,
         status: a.status,
@@ -2325,6 +2347,18 @@ export class PaymentsService {
         driver: a.driver,
         trip: a.trip
           ? { id: a.trip.id, status: a.trip.status }
+          : null,
+        induction: a.job.siteInductionUrl
+          ? {
+              url: a.job.siteInductionUrl,
+              notes: a.job.siteInductionNotes ?? null,
+              mode: a.job.siteInductionMode ?? 'REQUIRED_AFTER_AWARD',
+              deadlineAt: inductionDeadlineAt,
+              status: inductionStatus,
+              confirmedAt: a.trip?.driverInductionConfirmedAt ?? null,
+              reference: a.trip?.driverInductionReference ?? null,
+              previouslyCompleted: Boolean(a.trip?.driverInductionPreviouslyCompleted),
+            }
           : null,
         amountIncGstCents,
         /** Expected carrier net from accepted bid (same base as settlement / earnings). */
