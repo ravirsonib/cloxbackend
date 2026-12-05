@@ -1511,6 +1511,9 @@ model JobStop {
   receiverEmail String?
   /// PICKUP = load on; DROPOFF = load off (kg). Null = legacy job-level weight only.
   weightKg      Float?
+  /// Optional per-stop third-party site induction URL (https://) and notes
+  siteInductionUrl   String?
+  siteInductionNotes String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1536,6 +1539,8 @@ model Proposal {
   /// Carrier declaration that nominated driver has completed the job's third-party site induction
   driverInducted     Boolean        @default(false)
   inductionReference String?
+  /// Sender shortlisted this proposal (Shortlist-first induction mode reveals induction link to shortlisted carriers)
+  shortlistedAt      DateTime?
   etaMinutes         Int?
   /// Bid / quoted total in cents AUD (inc-GST gross when accepted)
   amountExGstCents   Int
@@ -1824,6 +1829,10 @@ model TripStopProgress {
   approachingNotifiedAt DateTime?
   /// DRIVER | ETA_AUTO
   approachingSource     String?
+  /// Per-stop site induction confirmation (reset if driver is reassigned)
+  driverInductionConfirmedAt         DateTime?
+  driverInductionReference           String?
+  driverInductionPreviouslyCompleted Boolean   @default(false)
   atDropoffNotifiedAt   DateTime?
   /// M10 — driver-device SOG POD
   /// PENDING | AWAITING_SIGNATURE | SIGNED | FINALIZED

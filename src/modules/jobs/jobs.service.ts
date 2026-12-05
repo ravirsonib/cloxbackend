@@ -18,12 +18,14 @@ import {
   PlatformRole,
   ProposalStatus,
   TripExceptionStatus,
+  TripStatus,
 } from '@prisma/client';
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import {
   AuditAction,
   type JobCreateInput,
   type JobReceiverUpdateInput,
+  type JobSiteInductionUpdateInput,
   type JobRouteEstimateInput,
 } from '../../shared/types';
 import {
@@ -612,6 +614,8 @@ export class JobsService {
       receiverName: string | null;
       receiverEmail: string | null;
       weightKg?: number | null;
+      siteInductionUrl?: string | null;
+      siteInductionNotes?: string | null;
     }>;
     proposals?: Array<{
       id: string;
@@ -646,6 +650,7 @@ export class JobsService {
       dgDocument?: { id: string; originalFilename: string | null } | null;
       driverInducted?: boolean;
       inductionReference?: string | null;
+      shortlistedAt?: Date | null;
       createdAt: Date;
     }>;
     _count?: { proposals?: number };
@@ -748,6 +753,8 @@ export class JobsService {
         receiverName: s.receiverName,
         receiverEmail: s.receiverEmail,
         weightKg: s.weightKg ?? null,
+        siteInductionUrl: s.siteInductionUrl ?? null,
+        siteInductionNotes: s.siteInductionNotes ?? null,
       })),
       proposals: (job.proposals ?? []).map((p, idx) => {
         const reliabilityScore = p.carrierCompany?.reliabilityScore ?? 100;
@@ -779,6 +786,7 @@ export class JobsService {
             dgVerified: Boolean(p.dgDocumentId ?? p.dgDocument?.id),
             driverInducted: Boolean(p.driverInducted),
             inductionReference: p.inductionReference ?? null,
+            shortlistedAt: p.shortlistedAt ?? null,
             // Omitted from sender responses in getJobForSender; kept for admin/internal mapJob callers.
             netToCarrierCents: carrierNetPayoutCents(p.amountIncGstCents),
             createdAt: p.createdAt,
@@ -824,6 +832,7 @@ export class JobsService {
           dgVerified: Boolean(p.dgDocumentId ?? p.dgDocument?.id),
           driverInducted: Boolean(p.driverInducted),
           inductionReference: p.inductionReference ?? null,
+          shortlistedAt: p.shortlistedAt ?? null,
           netToCarrierCents: carrierNetPayoutCents(p.amountIncGstCents),
           createdAt: p.createdAt,
         };
@@ -963,6 +972,14 @@ export class JobsService {
             driverInductionReference: true,
             driverInductionPreviouslyCompleted: true,
             inductionDeadlineAt: true,
+            stopProgress: {
+              select: {
+                jobStopId: true,
+                driverInductionConfirmedAt: true,
+                driverInductionReference: true,
+                driverInductionPreviouslyCompleted: true,
+              },
+            },
           },
         },
         paymentEvents: {
@@ -1056,17 +1073,25 @@ export class JobsService {
                   })
                 : null),
             inductionStatus: computeInductionStatus({
-              hasSiteInduction: Boolean(job.siteInductionUrl),
+              hasSiteInduction: Boolean(
+                job.siteInductionUrl || job.stops.some((s) => Boolean(s.siteInductionUrl)),
+              ),
               confirmedAt: job.trip?.driverInductionConfirmedAt,
               deadlineAt:
                 job.trip?.inductionDeadlineAt ??
-                (job.siteInductionUrl
+                (job.siteInductionUrl || job.stops.some((s) => Boolean(s.siteInductionUrl))
                   ? computeInductionDeadlineAt({
                       pickupAt: job.pickupAt,
                       deadlineHours: job.siteInductionDeadlineHours,
                     })
                   : null),
             }),
+            stopInductions: (job.trip?.stopProgress ?? []).map((sp) => ({
+              jobStopId: sp.jobStopId,
+              confirmedAt: sp.driverInductionConfirmedAt ?? null,
+              reference: sp.driverInductionReference ?? null,
+              previouslyCompleted: Boolean(sp.driverInductionPreviouslyCompleted),
+            })),
           }
         : null,
       payment: primaryPayment
@@ -1330,6 +1355,176 @@ export class JobsService {
     }
   }
 
+  async shortlistProposal(
+    principal: AuthenticatedPrincipal,
+    jobId: string,
+    proposalId: string,
+  ) {
+    this.ensureDatabase();
+    if (principal.kind !== 'user' || principal.role !== 'SENDER') {
+      throw new ForbiddenException('Sender required');
+    }
+    const user = await this.prisma.user.findUnique({
+      where: { id: principal.id },
+      select: { id: true, companyId: true },
+    });
+    if (!user?.companyId) throw new NotFoundException('Sender company not found');
+
+    const job = await this.prisma.job.findFirst({
+      where: { id: jobId, senderCompanyId: user.companyId },
+      include: { stops: { orderBy: { sequence: 'asc' } } },
+    });
+    if (!job) throw new NotFoundException('Job not found');
+
+    const proposal = await this.prisma.proposal.findFirst({
+      where: { id: proposalId, jobId: job.id, status: ProposalStatus.SUBMITTED },
+      select: { id: true, carrierCompanyId: true, shortlistedAt: true },
+    });
+    if (!proposal) throw new NotFoundException('Submitted proposal not found');
+
+    const updated = await this.prisma.proposal.update({
+      where: { id: proposal.id },
+      data: { shortlistedAt: proposal.shortlistedAt ?? new Date() },
+      select: { id: true, shortlistedAt: true },
+    });
+
+    if (this.inbox && !proposal.shortlistedAt) {
+      const carrierUsers = await this.inbox.userIdsForCompanies({
+        companyIds: [proposal.carrierCompanyId],
+        roles: [PlatformRole.TRANSPORT_COMPANY],
+      });
+      if (carrierUsers.length > 0) {
+        const jobLabel = job.title || job.id.slice(0, 8);
+        void this.inbox.notifyUsers({
+          userIds: carrierUsers,
+          type: NotificationType.INDUCTION_ASSIGNED,
+          title: `Shortlisted for ${jobLabel} — site induction link shared`,
+          body: 'The sender shortlisted your bid and shared the site induction link. Open the job board to view it.',
+          href: '/market',
+          entityType: 'Job',
+          entityId: job.id,
+        });
+      }
+    }
+
+    return updated;
+  }
+
+  async updateJobSiteInduction(
+    principal: AuthenticatedPrincipal,
+    jobId: string,
+    input: JobSiteInductionUpdateInput,
+  ) {
+    this.ensureDatabase();
+    if (principal.kind !== 'user' || principal.role !== 'SENDER') {
+      throw new ForbiddenException('Sender required');
+    }
+    const user = await this.prisma.user.findUnique({
+      where: { id: principal.id },
+      select: { id: true, companyId: true },
+    });
+    if (!user?.companyId) throw new NotFoundException('Sender company not found');
+
+    const job = await this.prisma.job.findFirst({
+      where: { id: jobId, senderCompanyId: user.companyId },
+      include: {
+        stops: { orderBy: { sequence: 'asc' } },
+        assignment: {
+          include: {
+            driver: { select: { userId: true } },
+            trip: { select: { id: true, status: true } },
+          },
+        },
+      },
+    });
+    if (!job) throw new NotFoundException('Job not found');
+    if (
+      job.status === JobStatus.COMPLETED ||
+      job.status === JobStatus.CANCELLED ||
+      job.assignment?.trip?.status === TripStatus.COMPLETED ||
+      job.assignment?.trip?.status === TripStatus.CANCELLED
+    ) {
+      throw new BadRequestException('Cannot edit site induction on a completed or cancelled job');
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.job.update({
+        where: { id: job.id },
+        data: {
+          ...(input.siteInductionUrl !== undefined
+            ? { siteInductionUrl: input.siteInductionUrl ?? null }
+            : {}),
+          ...(input.siteInductionNotes !== undefined
+            ? { siteInductionNotes: input.siteInductionNotes?.trim() || null }
+            : {}),
+        },
+      });
+      if (input.stopInductions && input.stopInductions.length > 0) {
+        const validStopIds = new Set(job.stops.map((s) => s.id));
+        for (const st of input.stopInductions) {
+          if (!validStopIds.has(st.stopId)) continue;
+          await tx.jobStop.update({
+            where: { id: st.stopId },
+            data: {
+              ...(st.siteInductionUrl !== undefined
+                ? { siteInductionUrl: st.siteInductionUrl ?? null }
+                : {}),
+              ...(st.siteInductionNotes !== undefined
+                ? { siteInductionNotes: st.siteInductionNotes?.trim() || null }
+                : {}),
+            },
+          });
+        }
+      }
+    });
+
+    if (input.siteInductionUrl) {
+      await this.upsertSenderSiteInductionIfProvided(job.senderCompanyId, job.stops, {
+        siteInductionUrl: input.siteInductionUrl,
+        siteInductionNotes: input.siteInductionNotes,
+        siteInductionMode: job.siteInductionMode,
+        siteInductionDeadlineHours: job.siteInductionDeadlineHours,
+      });
+    }
+
+    // Client spec (#5): if already awarded, immediately notify the assigned driver & carrier
+    if (this.inbox && job.assignment) {
+      const jobLabel = job.title || job.id.slice(0, 8);
+      const driverUserId = job.assignment.driver?.userId;
+      const tripId = job.assignment.trip?.id;
+      if (driverUserId) {
+        void this.inbox.notifyUsers({
+          userIds: [driverUserId],
+          type: NotificationType.INDUCTION_ASSIGNED,
+          title: `Site induction updated: ${jobLabel}`,
+          body: 'The sender updated the site induction link or instructions. Open your trip screen to view the latest details.',
+          href: tripId ? `/trips/${tripId}` : '/trips',
+          entityType: tripId ? 'Trip' : 'Job',
+          entityId: tripId ?? job.id,
+        });
+      }
+      if (job.assignment.carrierCompanyId) {
+        const carrierUsers = await this.inbox.userIdsForCompanies({
+          companyIds: [job.assignment.carrierCompanyId],
+          roles: [PlatformRole.TRANSPORT_COMPANY],
+        });
+        if (carrierUsers.length > 0) {
+          void this.inbox.notifyUsers({
+            userIds: carrierUsers,
+            type: NotificationType.INDUCTION_ASSIGNED,
+            title: `Site induction updated: ${jobLabel}`,
+            body: 'The sender updated the site induction link or instructions on an awarded job.',
+            href: '/carrier/assignments',
+            entityType: 'Job',
+            entityId: job.id,
+          });
+        }
+      }
+    }
+
+    return this.getJobForSender(principal, jobId);
+  }
+
   async createJob(principal: AuthenticatedPrincipal, input: JobCreateInput) {
     this.ensureDatabase();
     const eligibility = await this.senderService.getBookingEligibility(principal);
@@ -1556,6 +1751,9 @@ export class JobsService {
             receiverName: s.receiverName,
             receiverEmail: s.receiverEmail,
             weightKg: s.weightKg ?? null,
+            siteInductionUrl: (s as { siteInductionUrl?: string | null }).siteInductionUrl ?? null,
+            siteInductionNotes:
+              (s as { siteInductionNotes?: string | null }).siteInductionNotes?.trim() || null,
           })),
         },
       },
@@ -1847,6 +2045,9 @@ export class JobsService {
             receiverName: s.receiverName,
             receiverEmail: s.receiverEmail,
             weightKg: s.weightKg ?? null,
+            siteInductionUrl: (s as { siteInductionUrl?: string | null }).siteInductionUrl ?? null,
+            siteInductionNotes:
+              (s as { siteInductionNotes?: string | null }).siteInductionNotes?.trim() || null,
           })),
         },
       },

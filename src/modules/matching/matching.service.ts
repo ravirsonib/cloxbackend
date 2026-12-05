@@ -324,7 +324,7 @@ export class MatchingService {
             carrierCompanyId: company.id,
             status: ProposalStatus.SUBMITTED,
           },
-          select: { id: true, amountIncGstCents: true },
+          select: { id: true, amountIncGstCents: true, shortlistedAt: true },
           take: 1,
         },
       },
@@ -488,13 +488,22 @@ export class MatchingService {
           rateFloorVersionLabel: j.rateFloorVersion?.label ?? null,
           siteManeuverability: j.siteManeuverability,
           siteFacility: j.siteFacility,
-          hasSiteInduction: Boolean(j.siteInductionUrl),
+          hasSiteInduction: Boolean(
+            j.siteInductionUrl || j.stops.some((s) => Boolean(s.siteInductionUrl)),
+          ),
           siteInductionMode: j.siteInductionMode ?? 'REQUIRED_AFTER_AWARD',
-          // Client spec: in default REQUIRED_AFTER_AWARD mode, hide the link until the carrier wins the job.
-          siteInductionUrl:
-            j.siteInductionMode === 'SHORTLIST_FIRST' ? (j.siteInductionUrl ?? null) : null,
-          siteInductionNotes:
-            j.siteInductionMode === 'SHORTLIST_FIRST' ? (j.siteInductionNotes ?? null) : null,
+          isShortlisted: j.proposals.some((p) => Boolean((p as { shortlistedAt?: Date | null }).shortlistedAt)),
+          // Client spec (#4): hide induction link on public board for BOTH modes; reveal only if this carrier is shortlisted.
+          siteInductionUrl: j.proposals.some((p) =>
+            Boolean((p as { shortlistedAt?: Date | null }).shortlistedAt),
+          )
+            ? (j.siteInductionUrl ?? null)
+            : null,
+          siteInductionNotes: j.proposals.some((p) =>
+            Boolean((p as { shortlistedAt?: Date | null }).shortlistedAt),
+          )
+            ? (j.siteInductionNotes ?? null)
+            : null,
           pickupAt: j.pickupAt,
           dropoffWindowStart: j.dropoffWindowStart ?? null,
           dropoffWindowEnd: j.dropoffWindowEnd ?? null,

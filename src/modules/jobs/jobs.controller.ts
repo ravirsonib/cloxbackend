@@ -13,11 +13,13 @@ import {
   AppRole,
   jobCreateSchema,
   jobReceiverUpdateSchema,
+  jobSiteInductionUpdateSchema,
   jobRecommendSchema,
   jobRouteEstimateSchema,
   rateFloorPreviewSchema,
   type JobCreateInput,
   type JobReceiverUpdateInput,
+  type JobSiteInductionUpdateInput,
   type JobRecommendInput,
   type JobRouteEstimateInput,
   type RateFloorPreviewInput,
@@ -237,6 +239,21 @@ export class JobsController {
     return this.jobsService.updateJobReceiver(principal, id, body);
   }
 
+  @Patch(':id/site-induction')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.SENDER)
+  @ApiOperation({
+    summary: 'Update site induction link / instructions (even after award) and notify assigned driver & carrier',
+  })
+  updateSiteInduction(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id') id: string,
+    @Body(new ZodValidationPipe(jobSiteInductionUpdateSchema)) body: JobSiteInductionUpdateInput,
+  ) {
+    return this.jobsService.updateJobSiteInduction(principal, id, body);
+  }
+
   @Post(':id/request-publish')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -272,6 +289,21 @@ export class JobsController {
     @Param('proposalId') proposalId: string,
   ) {
     return this.jobsService.previewProposalCharge(principal, id, proposalId);
+  }
+
+  @Post(':id/proposals/:proposalId/shortlist')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.SENDER)
+  @ApiOperation({
+    summary: 'Shortlist a proposal (Shortlist-first induction mode reveals induction link to shortlisted carrier)',
+  })
+  shortlistProposal(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id') id: string,
+    @Param('proposalId') proposalId: string,
+  ) {
+    return this.jobsService.shortlistProposal(principal, id, proposalId);
   }
 
   @Post(':id/proposals/:proposalId/accept')

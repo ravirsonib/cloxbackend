@@ -2494,6 +2494,14 @@ export class CarrierService {
             deadlineAt: nextDeadline ?? null,
           };
         }
+        await tx.tripStopProgress.updateMany({
+          where: { tripId: assignment.trip.id },
+          data: {
+            driverInductionConfirmedAt: null,
+            driverInductionReference: null,
+            driverInductionPreviouslyCompleted: false,
+          },
+        });
         await tx.trip.update({
           where: { id: assignment.trip.id },
           data: {
@@ -2749,29 +2757,50 @@ export class CarrierService {
     });
     if (!driver) throw new NotFoundException('Driver not found');
     const normalized = normalizeInductionUrl(input.inductionUrl);
-    const completedAt = input.completedAt ? new Date(input.completedAt) : new Date();
-    const expiresAt = input.expiresAt ? new Date(input.expiresAt) : null;
-    const saved = await this.prisma.driverSiteInduction.upsert({
+    const trimmedRef = input.reference?.trim() || null;
+
+    const existingByUrl = await this.prisma.driverSiteInduction.findUnique({
       where: {
         driverId_inductionUrlNormalized: {
           driverId: driver.id,
           inductionUrlNormalized: normalized,
         },
       },
-      create: {
+      select: { id: true, reference: true },
+    });
+    if (existingByUrl) {
+      throw new ConflictException(
+        existingByUrl.reference && trimmedRef && existingByUrl.reference.toLowerCase() === trimmedRef.toLowerCase()
+          ? `An induction for this site with card/reference "${trimmedRef}" is already recorded for this driver.`
+          : 'A site induction for this URL is already recorded for this driver. Delete the existing entry first to replace it.',
+      );
+    }
+
+    if (trimmedRef) {
+      const existingByRef = await this.prisma.driverSiteInduction.findFirst({
+        where: {
+          driverId: driver.id,
+          reference: { equals: trimmedRef, mode: 'insensitive' },
+        },
+        select: { id: true, siteLabel: true, inductionUrl: true },
+      });
+      if (existingByRef) {
+        throw new ConflictException(
+          `An induction with card/reference "${trimmedRef}" is already recorded for this driver.`,
+        );
+      }
+    }
+
+    const completedAt = input.completedAt ? new Date(input.completedAt) : new Date();
+    const expiresAt = input.expiresAt ? new Date(input.expiresAt) : null;
+    const saved = await this.prisma.driverSiteInduction.create({
+      data: {
         driverId: driver.id,
         companyId: company.id,
         inductionUrlNormalized: normalized,
         inductionUrl: input.inductionUrl.trim(),
         siteLabel: input.siteLabel?.trim() || null,
-        reference: input.reference?.trim() || null,
-        completedAt: Number.isNaN(completedAt.getTime()) ? new Date() : completedAt,
-        expiresAt: expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : null,
-      },
-      update: {
-        inductionUrl: input.inductionUrl.trim(),
-        siteLabel: input.siteLabel?.trim() || null,
-        reference: input.reference?.trim() || null,
+        reference: trimmedRef,
         completedAt: Number.isNaN(completedAt.getTime()) ? new Date() : completedAt,
         expiresAt: expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : null,
       },

@@ -1669,6 +1669,26 @@ const jobStopSchema = z
     receiverEmail: z.string().trim().email().optional(),
     /** PICKUP = load on; DROPOFF = load off (kg). Required for PICKUP/DROPOFF. */
     weightKg: z.number().positive().max(MAX_JOB_DEAD_WEIGHT_KG).optional().nullable(),
+    siteInductionUrl: z
+      .preprocess(
+        (v) => (typeof v === 'string' && v.trim() === '' ? null : typeof v === 'string' ? v.trim() : v),
+        z
+          .string()
+          .max(1000)
+          .refine(
+            (val) => {
+              try {
+                return new URL(val).protocol === 'https:';
+              } catch {
+                return false;
+              }
+            },
+            { message: 'Site induction link must be a valid https:// URL' },
+          )
+          .nullable()
+          .optional(),
+      ),
+    siteInductionNotes: z.string().trim().max(500).optional().nullable(),
   })
   .superRefine((stop, ctx) => {
     if (!isValidAuPostcodeForState(stop.postcode, stop.state)) {
@@ -2119,7 +2139,44 @@ export const proposalSubmitSchema = z.object({
 
 export type ProposalSubmitInput = z.infer<typeof proposalSubmitSchema>;
 
+const optionalHttpsInductionUrl = z.preprocess(
+  (v) => (typeof v === 'string' && v.trim() === '' ? null : typeof v === 'string' ? v.trim() : v),
+  z
+    .string()
+    .max(1000)
+    .refine(
+      (val) => {
+        try {
+          return new URL(val).protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Site induction link must be a valid https:// URL' },
+    )
+    .nullable()
+    .optional(),
+);
+
+export const jobSiteInductionUpdateSchema = z.object({
+  siteInductionUrl: optionalHttpsInductionUrl,
+  siteInductionNotes: z.string().trim().max(500).optional().nullable(),
+  stopInductions: z
+    .array(
+      z.object({
+        stopId: z.string().uuid(),
+        siteInductionUrl: optionalHttpsInductionUrl,
+        siteInductionNotes: z.string().trim().max(500).optional().nullable(),
+      }),
+    )
+    .max(50)
+    .optional(),
+});
+
+export type JobSiteInductionUpdateInput = z.infer<typeof jobSiteInductionUpdateSchema>;
+
 export const tripInductionConfirmSchema = z.object({
+  jobStopId: z.string().uuid().optional().nullable(),
   inductionReference: z.string().trim().max(120).optional().nullable(),
   expiresAt: z.string().datetime().optional().nullable(),
 });

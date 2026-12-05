@@ -230,6 +230,9 @@ export class TripsService {
       approachingNotifiedAt?: Date | null;
       approachingSource?: string | null;
       atDropoffNotifiedAt?: Date | null;
+      driverInductionConfirmedAt?: Date | null;
+      driverInductionReference?: string | null;
+      driverInductionPreviouslyCompleted?: boolean;
       podStatus?: string;
       signedAt?: Date | null;
       signerName?: string | null;
@@ -275,6 +278,9 @@ export class TripsService {
       goodsPhotoCount: Array.isArray(p.goodsPhotoRefs) ? p.goodsPhotoRefs.length : 0,
       podFinalizedAt: p.podFinalizedAt ?? null,
       podPackageStorageKey: p.podPackageStorageKey ?? null,
+      driverInductionConfirmedAt: p.driverInductionConfirmedAt ?? null,
+      driverInductionReference: p.driverInductionReference ?? null,
+      driverInductionPreviouslyCompleted: Boolean(p.driverInductionPreviouslyCompleted),
       stop: p.jobStop
         ? {
             sequence: p.jobStop.sequence,
@@ -667,6 +673,8 @@ export class TripsService {
         postcode?: string | null;
         receiverName?: string | null;
         weightKg?: number | null;
+        siteInductionUrl?: string | null;
+        siteInductionNotes?: string | null;
         lat: { toNumber(): number } | number | null;
         lng: { toNumber(): number } | number | null;
       }>;
@@ -697,6 +705,9 @@ export class TripsService {
       freeWaitEndsAt: Date | null;
       waitOverageMinutes: number;
       arrivalRecorded: boolean;
+      driverInductionConfirmedAt?: Date | null;
+      driverInductionReference?: string | null;
+      driverInductionPreviouslyCompleted?: boolean;
       jobStop?: {
         sequence: number;
         stopType: string;
@@ -752,7 +763,10 @@ export class TripsService {
       driverInductionPreviouslyCompleted: Boolean(trip.driverInductionPreviouslyCompleted),
       inductionDeadlineAt: trip.inductionDeadlineAt ?? null,
       inductionStatus: computeInductionStatus({
-        hasSiteInduction: Boolean(trip.job?.siteInductionUrl),
+        hasSiteInduction: Boolean(
+          trip.job?.siteInductionUrl ||
+            (trip.job?.stops ?? []).some((s) => Boolean(s.siteInductionUrl)),
+        ),
         confirmedAt: trip.driverInductionConfirmedAt,
         deadlineAt: trip.inductionDeadlineAt,
       }),
@@ -806,6 +820,8 @@ export class TripsService {
               postcode: s.postcode ?? null,
               receiverName: s.receiverName ?? null,
               weightKg: s.weightKg ?? null,
+              siteInductionUrl: s.siteInductionUrl ?? null,
+              siteInductionNotes: s.siteInductionNotes ?? null,
               lat: s.lat == null ? null : typeof s.lat === 'number' ? s.lat : s.lat.toNumber(),
               lng: s.lng == null ? null : typeof s.lng === 'number' ? s.lng : s.lng.toNumber(),
             })),
@@ -1270,24 +1286,87 @@ export class TripsService {
     if (trip.status === TripStatus.COMPLETED || trip.status === TripStatus.CANCELLED) {
       throw new BadRequestException('Cannot confirm site induction on a closed trip');
     }
-    if (!trip.job?.siteInductionUrl) {
-      throw new BadRequestException('This job does not have a site induction link');
+
+    const stops = trip.job?.stops ?? [];
+    const targetStop = input.jobStopId
+      ? stops.find((s) => s.id === input.jobStopId) ?? null
+      : null;
+    if (input.jobStopId && !targetStop) {
+      throw new BadRequestException('Stop not found on this trip');
+    }
+    const targetUrl = targetStop?.siteInductionUrl ?? trip.job?.siteInductionUrl ?? null;
+    if (!targetUrl) {
+      throw new BadRequestException('This job/stop does not have a site induction link');
     }
 
     const ref = input.inductionReference?.trim() || null;
-    const confirmedAt = trip.driverInductionConfirmedAt ?? new Date();
-    const updated = await this.prisma.trip.update({
+    const confirmedAt = new Date();
+
+    if (targetStop) {
+      // Per-stop confirmation (#6): upsert TripStopProgress for this stop
+      const existingProgress = await this.prisma.tripStopProgress.findFirst({
+        where: { tripId: trip.id, jobStopId: targetStop.id },
+        select: { id: true, driverInductionConfirmedAt: true, driverInductionReference: true },
+      });
+      if (existingProgress) {
+        await this.prisma.tripStopProgress.update({
+          where: { id: existingProgress.id },
+          data: {
+            driverInductionConfirmedAt: existingProgress.driverInductionConfirmedAt ?? confirmedAt,
+            driverInductionReference: ref ?? existingProgress.driverInductionReference ?? null,
+          },
+        });
+      } else {
+        await this.prisma.tripStopProgress.create({
+          data: {
+            tripId: trip.id,
+            jobStopId: targetStop.id,
+            driverInductionConfirmedAt: confirmedAt,
+            driverInductionReference: ref,
+          },
+        });
+      }
+      // If all stops with induction links are now confirmed, also mark trip-level confirmedAt
+      const stopsRequiringInduction = stops.filter((s) => Boolean(s.siteInductionUrl));
+      const allProgress = await this.prisma.tripStopProgress.findMany({
+        where: {
+          tripId: trip.id,
+          jobStopId: { in: stopsRequiringInduction.map((s) => s.id) },
+          driverInductionConfirmedAt: { not: null },
+        },
+        select: { jobStopId: true },
+      });
+      if (
+        stopsRequiringInduction.length > 0 &&
+        allProgress.length >= stopsRequiringInduction.length &&
+        !trip.driverInductionConfirmedAt
+      ) {
+        await this.prisma.trip.update({
+          where: { id: trip.id },
+          data: {
+            driverInductionConfirmedAt: confirmedAt,
+            driverInductionReference: ref ?? trip.driverInductionReference ?? null,
+          },
+        });
+      }
+    } else {
+      await this.prisma.trip.update({
+        where: { id: trip.id },
+        data: {
+          driverInductionConfirmedAt: trip.driverInductionConfirmedAt ?? confirmedAt,
+          driverInductionReference: ref ?? trip.driverInductionReference ?? null,
+        },
+      });
+    }
+
+    const updated = await this.prisma.trip.findUniqueOrThrow({
       where: { id: trip.id },
-      data: {
-        driverInductionConfirmedAt: confirmedAt,
-        driverInductionReference: ref ?? trip.driverInductionReference ?? null,
-      },
       include: this.tripInclude(),
     });
 
     // Phase 2: store completed induction on DriverSiteInduction (default 12-month expiry) so repeat sites auto-complete
-    if (user.driver?.companyId && trip.job?.siteInductionUrl) {
-      const normalizedUrl = normalizeInductionUrl(trip.job.siteInductionUrl);
+    if (user.driver?.companyId && targetUrl) {
+      const normalizedUrl = normalizeInductionUrl(targetUrl);
       const defaultExpiry = new Date(confirmedAt.getTime() + 365 * 24 * 60 * 60 * 1000);
       const expiresAt = input.expiresAt ? new Date(input.expiresAt) : defaultExpiry;
       try {
@@ -1302,15 +1381,15 @@ export class TripsService {
             driverId: user.driver.id,
             companyId: user.driver.companyId,
             inductionUrlNormalized: normalizedUrl,
-            inductionUrl: trip.job.siteInductionUrl,
-            siteLabel: trip.job.title?.slice(0, 160) || null,
-            reference: updated.driverInductionReference,
+            inductionUrl: targetUrl,
+            siteLabel: (targetStop?.suburb || targetStop?.label || trip.job?.title)?.slice(0, 160) || null,
+            reference: ref ?? updated.driverInductionReference,
             completedAt: confirmedAt,
             expiresAt: Number.isNaN(expiresAt.getTime()) ? defaultExpiry : expiresAt,
           },
           update: {
-            inductionUrl: trip.job.siteInductionUrl,
-            reference: updated.driverInductionReference,
+            inductionUrl: targetUrl,
+            reference: ref ?? updated.driverInductionReference,
             completedAt: confirmedAt,
             expiresAt: Number.isNaN(expiresAt.getTime()) ? defaultExpiry : expiresAt,
           },
@@ -1331,7 +1410,8 @@ export class TripsService {
       entityId: trip.id,
       metadata: {
         jobId: trip.jobId,
-        hasReference: Boolean(updated.driverInductionReference),
+        jobStopId: targetStop?.id ?? null,
+        hasReference: Boolean(ref ?? updated.driverInductionReference),
       },
     });
 
