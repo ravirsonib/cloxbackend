@@ -1153,10 +1153,13 @@ export class TripsService {
 
     if (!input.passed) {
       let safetySuspendedVehicle = false;
+      let groundedCompanyId: string | null = null;
+      let groundedVehicleRego: string | null = null;
+      let createdWorkOrderId: string | null = null;
       if (trip.assignment.vehicleId) {
         const vehicle = await this.prisma.vehicle.findUnique({
           where: { id: trip.assignment.vehicleId },
-          select: { status: true, companyId: true },
+          select: { status: true, companyId: true, registration: true, label: true },
         });
         // ACTIVE → MAINTENANCE + durable work order (legal suite §4.1 / BR-18).
         // Never overwrite an existing compliance suspension/retirement.
@@ -1169,7 +1172,7 @@ export class TripsService {
               maintenanceStartedAt: new Date(),
             },
           });
-          await this.prisma.vehicleMaintenanceWorkOrder.create({
+          const wo = await this.prisma.vehicleMaintenanceWorkOrder.create({
             data: {
               vehicleId: trip.assignment.vehicleId,
               companyId: vehicle.companyId,
@@ -1178,6 +1181,10 @@ export class TripsService {
               notes: input.notes ?? 'Pre-trip safety checklist failed',
             },
           });
+          createdWorkOrderId = wo?.id ?? null;
+          groundedCompanyId = vehicle.companyId;
+          groundedVehicleRego =
+            vehicle.registration || vehicle.label || trip.assignment.vehicleId.slice(0, 8);
           safetySuspendedVehicle = true;
         }
       }
@@ -1207,6 +1214,33 @@ export class TripsService {
           maintenance: true,
         },
       });
+      if (safetySuspendedVehicle && groundedCompanyId && this.inbox?.userIdsForCompanies) {
+        try {
+          const carrierUserIds = await this.inbox.userIdsForCompanies({
+            companyIds: [groundedCompanyId],
+            roles: [PlatformRole.TRANSPORT_COMPANY],
+          });
+          if (carrierUserIds.length > 0) {
+            await this.inbox.notifyUsers({
+              userIds: carrierUserIds,
+              type: NotificationType.TRIP_EXCEPTION,
+              title: `Vehicle grounded (${groundedVehicleRego ?? 'Vehicle'}) — pre-trip safety failed`,
+              body:
+                input.notes?.trim() ||
+                'Driver failed the pre-trip safety checklist. Resolve the issue and reactivate the vehicle in Fleet.',
+              href: '/carrier/fleet',
+              entityType: createdWorkOrderId ? 'VehicleMaintenanceWorkOrder' : 'Vehicle',
+              entityId: createdWorkOrderId ?? trip.assignment.vehicleId ?? trip.id,
+            });
+          }
+        } catch (err) {
+          this.logger.warn(
+            `Carrier safety-fail notification failed for trip ${trip.id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
       return this.mapTrip(updated);
     }
 

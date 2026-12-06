@@ -1307,6 +1307,74 @@ export class AdminService {
     };
   }
 
+  async reactivateVehicle(id: string, actorId: string) {
+    this.ensureDatabase();
+
+    const vehicle = await this.prisma.vehicle.findUnique({
+      where: { id },
+      include: {
+        company: { select: { id: true, status: true } },
+      },
+    });
+    if (!vehicle) {
+      throw new NotFoundException('Vehicle not found');
+    }
+    if (
+      vehicle.status !== VehicleStatus.SUSPENDED &&
+      vehicle.status !== VehicleStatus.RETIRED &&
+      vehicle.status !== VehicleStatus.MAINTENANCE
+    ) {
+      throw new BadRequestException('Vehicle is not disabled, retired, or in maintenance');
+    }
+    if (vehicle.company?.status === CompanyStatus.SUSPENDED) {
+      throw new BadRequestException(
+        'Reactivate the carrier company before reactivating its vehicles',
+      );
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const next = await tx.vehicle.update({
+        where: { id },
+        data: {
+          status: VehicleStatus.ACTIVE,
+          disabledAt: null,
+          disabledReason: null,
+          disabledNote: null,
+          maintenanceCause: null,
+          maintenanceStartedAt: null,
+        },
+      });
+      if (vehicle.status === VehicleStatus.MAINTENANCE) {
+        await tx.vehicleMaintenanceWorkOrder.updateMany({
+          where: { vehicleId: id, clearedAt: null },
+          data: {
+            clearedAt: new Date(),
+            clearedNote: 'Reactivated by CLOX Admin',
+          },
+        });
+      }
+      return next;
+    });
+
+    await this.audit.recordPlatform({
+      action: AuditAction.CARRIER_VEHICLE_REACTIVATED,
+      actorAdminId: actorId,
+      entityType: 'Vehicle',
+      entityId: id,
+      metadata: {
+        previousStatus: vehicle.status,
+        previousCause: vehicle.maintenanceCause,
+        companyId: vehicle.companyId,
+      },
+    });
+
+    return {
+      id: updated.id,
+      status: updated.status,
+      companyId: updated.companyId,
+    };
+  }
+
   /** Permanent delete â€” DRAFT companies only. */
   async deleteCompany(id: string, actorId: string) {
     this.ensureDatabase();

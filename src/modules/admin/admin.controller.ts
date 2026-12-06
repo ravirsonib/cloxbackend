@@ -136,6 +136,17 @@ export class AdminController {
     return this.adminService.reactivateCompany(id, admin.id);
   }
 
+  @Post('vehicles/:id/reactivate')
+  @ApiOperation({
+    summary: 'Reactivate a suspended, retired, or maintenance vehicle (Super Admin)',
+  })
+  reactivateVehicle(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentAdmin() admin: AuthenticatedAdmin,
+  ) {
+    return this.adminService.reactivateVehicle(id, admin.id);
+  }
+
   @Delete('companies/:id')
   @ApiOperation({ summary: 'Permanently delete a DRAFT company (Super Admin)' })
   deleteCompany(
