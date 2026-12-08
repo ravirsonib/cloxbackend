@@ -2617,15 +2617,15 @@ export class TripsService {
     const ref = `EWD-${trip.jobId.slice(0, 8).toUpperCase()}`;
 
     return buildBrandedPdf({
-      documentTitle: 'NHVR Electronic Work Diary (Trip EWD)',
-      subtitle: `${ref} | ${completedDate} | HVNL Standard Hours Solo`,
+      documentTitle: 'Electronic Work Diary (Trip EWD)',
+      subtitle: `${ref} | ${completedDate} | Standard Hours Solo`,
       headerRef: `${ref} | Trip ${trip.id.slice(0, 8)}`,
       logo: loadCloxLogoBuffer(),
       footerNote:
-        'CLOX | NHVR EWD Standard v1.0 | Append-only fatigue compliance record (HVNL s319)',
+        'CLOX | Electronic Work Diary v1.0 | Append-only fatigue & work/rest log',
       sections: [
         {
-          title: 'Trip & Regulatory Classification',
+          title: 'Trip & Route Classification',
           rows: [
             { label: 'Job', value: trip.job.title || trip.jobId },
             { label: 'Driver', value: driverName },
@@ -2635,8 +2635,8 @@ export class TripsService {
               label: 'Classification',
               value:
                 states.length > 1
-                  ? `NHVR Regulated (Interstate: ${states.join(' -> ')})`
-                  : `NHVR Regulated (>100 km: ${trip.job.routeDistanceKm ?? '-'} km)`,
+                  ? `Long-Haul (Interstate: ${states.join(' -> ')})`
+                  : `Long-Haul (>100 km: ${trip.job.routeDistanceKm ?? '-'} km)`,
             },
             { label: 'Odometer Start', value: trip.odometerStartKm != null ? `${trip.odometerStartKm} km` : '-' },
             { label: 'Odometer End', value: trip.odometerEndKm != null ? `${trip.odometerEndKm} km` : '-' },
@@ -2644,7 +2644,7 @@ export class TripsService {
           ],
         },
         {
-          title: 'Work & Rest Intervals (HVNL Append-Only Ledger)',
+          title: 'Work & Rest Intervals (Append-Only Ledger)',
           table: {
             headers: ['Activity', 'Type', 'Start', 'End', 'Duration', 'Location', 'Source'],
             rows:
@@ -2654,10 +2654,10 @@ export class TripsService {
           },
         },
         {
-          title: 'Compliance Notice',
+          title: 'Record Notice',
           paragraphs: [
-            'This Trip EWD record is generated under HVNL Standard Hours Solo rules for journeys exceeding 100 km or crossing state/territory borders.',
-            'Electronic Work Diary records are retained in immutable append-only storage for 28-day roadside inspection and 3-year statutory auditability.',
+            'This Trip EWD record is generated for journeys exceeding 100 km or crossing state/territory borders.',
+            'Electronic Work Diary records are retained in immutable append-only storage for 28-day roadside review and 3-year auditability.',
           ],
         },
       ],
