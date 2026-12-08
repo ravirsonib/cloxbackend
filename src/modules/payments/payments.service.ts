@@ -237,9 +237,13 @@ export class PaymentsService {
         const clientSecret = await this.stripe.retrievePaymentIntentClientSecret(
           existing.stripePaymentIntentId,
         );
+        const customerSessionClientSecret = clientSecret
+          ? await this.stripe.createCustomerSessionForPaymentElement?.(stripeCustomerId)
+          : null;
         return {
           ...base,
           clientSecret,
+          ...(customerSessionClientSecret ? { customerSessionClientSecret } : {}),
           publishableKey: this.stripe.publishableKey(),
           ...(replayPiStatus ? { stripeStatus: replayPiStatus } : {}),
           message: 'Idempotent replay — complete SCA with clientSecret if required',
@@ -507,9 +511,15 @@ export class PaymentsService {
       where: { id: created.assignment.id },
     });
 
+    const customerSessionClientSecret =
+      pi.status !== 'succeeded' && pi.clientSecret
+        ? await this.stripe.createCustomerSessionForPaymentElement?.(stripeCustomerId)
+        : null;
+
     return {
       ...this.buildAcceptResponse(paymentEvent, assignment, false),
       clientSecret: pi.clientSecret,
+      ...(customerSessionClientSecret ? { customerSessionClientSecret } : {}),
       publishableKey: this.stripe.publishableKey(),
       stripeStatus: pi.status,
       mock: pi.mock,
@@ -1397,7 +1407,10 @@ export class PaymentsService {
   /** Sender preview: base / fee / charge before accept. */
   async previewProposalCharge(principal: AuthenticatedPrincipal, jobId: string, proposalId: string) {
     this.ensureDatabase();
-    const user = await this.prisma.user.findUnique({ where: { id: principal.id } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: principal.id },
+      include: { company: { select: { stripeCustomerId: true } } },
+    });
     if (!user?.companyId) throw new NotFoundException('Sender company not found');
 
     const job = await this.prisma.job.findFirst({
@@ -2823,7 +2836,10 @@ export class PaymentsService {
     if (principal.role !== 'SENDER') {
       throw new ForbiddenException('Sender required');
     }
-    const user = await this.prisma.user.findUnique({ where: { id: principal.id } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: principal.id },
+      include: { company: { select: { stripeCustomerId: true } } },
+    });
     if (!user?.companyId) throw new NotFoundException('Sender company not found');
 
     const job = await this.prisma.job.findFirst({
@@ -2879,6 +2895,9 @@ export class PaymentsService {
       freshPe?.status === PaymentEventStatus.PENDING
         ? await this.stripe.retrievePaymentIntentClientSecret(pe.stripePaymentIntentId)
         : null;
+    const customerSessionClientSecret = clientSecret
+      ? await this.stripe.createCustomerSessionForPaymentElement?.(user.company?.stripeCustomerId)
+      : null;
 
     return {
       ...this.buildAcceptResponse(
@@ -2887,6 +2906,7 @@ export class PaymentsService {
         true,
       ),
       clientSecret,
+      ...(customerSessionClientSecret ? { customerSessionClientSecret } : {}),
       publishableKey: this.stripe.publishableKey(),
       stripeStatus: status,
       mock: this.stripe.isMockMode(),

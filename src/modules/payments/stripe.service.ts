@@ -486,6 +486,41 @@ export class StripeService {
     };
   }
 
+  /**
+   * Create a Stripe CustomerSession for Payment Element so saved cards on the
+   * customer (e.g. added in Account & Sessions) are shown alongside "Add new card".
+   * Best-effort: returns null in mock mode or on error so checkout never blocks.
+   */
+  async createCustomerSessionForPaymentElement(
+    customerId: string | null | undefined,
+  ): Promise<string | null> {
+    if (!customerId || this.isMockMode() || customerId.startsWith('cus_mock_')) {
+      return null;
+    }
+    try {
+      const session = await this.getClient().customerSessions.create({
+        customer: customerId,
+        components: {
+          payment_element: {
+            enabled: true,
+            features: {
+              payment_method_redisplay: 'enabled',
+              payment_method_allow_redisplay_filters: ['always', 'limited', 'unspecified'],
+              payment_method_save: 'enabled',
+              payment_method_save_usage: 'off_session',
+            },
+          },
+        },
+      });
+      return session.client_secret ?? null;
+    } catch (err) {
+      this.logger.warn(
+        `Failed to create Stripe CustomerSession for ${customerId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
   constructWebhookEvent(rawBody: Buffer, signature: string) {
     if (this.isMockMode()) {
       throw new Error('Webhook construct not used in mock mode');
