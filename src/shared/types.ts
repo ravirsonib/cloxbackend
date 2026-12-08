@@ -1667,7 +1667,7 @@ const jobStopSchema = z
     lng: z.number().min(-180).max(180),
     receiverName: z.string().trim().min(2).max(120).optional(),
     receiverEmail: z.string().trim().email().optional(),
-    /** PICKUP = load on; DROPOFF = load off (kg). Required for PICKUP/DROPOFF. */
+    /** Optional per-stop load (kg): PICKUP = load on, DROPOFF = load off. When omitted, job-level deadWeightKg is used. */
     weightKg: z.number().positive().max(MAX_JOB_DEAD_WEIGHT_KG).optional().nullable(),
     siteInductionUrl: z
       .preprocess(
@@ -1697,15 +1697,6 @@ const jobStopSchema = z
         path: ['postcode'],
         message: `Invalid postcode ${stop.postcode} for state ${stop.state}`,
       });
-    }
-    if (stop.stopType === 'PICKUP' || stop.stopType === 'DROPOFF') {
-      if (stop.weightKg == null || !Number.isFinite(stop.weightKg) || stop.weightKg <= 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['weightKg'],
-          message: `${stop.stopType} requires a positive weightKg`,
-        });
-      }
     }
   });
 
