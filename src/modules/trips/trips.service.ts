@@ -3124,6 +3124,8 @@ export class TripsService {
         surcharges: this.mapSurcharges(trip.surcharges),
         taxInvoiceStorageKey: trip.taxInvoiceStorageKey,
         runSheetStorageKey: trip.runSheetStorageKey,
+        ewdStorageKey: trip.ewdStorageKey,
+        requiresNhvrEwd: Boolean(trip.requiresNhvrEwd),
         podStorageKey: trip.podStorageKey,
       };
     }
@@ -3183,6 +3185,8 @@ export class TripsService {
       surcharges: this.mapSurcharges(trip.surcharges),
       taxInvoiceStorageKey: trip.taxInvoiceStorageKey,
       runSheetStorageKey: trip.runSheetStorageKey,
+      ewdStorageKey: trip.ewdStorageKey,
+      requiresNhvrEwd: Boolean(trip.requiresNhvrEwd),
       podStorageKey: trip.podStorageKey,
     };
   }

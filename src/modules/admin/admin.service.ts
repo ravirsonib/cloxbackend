@@ -1958,6 +1958,8 @@ export class AdminService {
             podStorageKey: true,
             taxInvoiceStorageKey: true,
             runSheetStorageKey: true,
+            ewdStorageKey: true,
+            requiresNhvrEwd: true,
             stopProgress: {
               select: {
                 jobStopId: true,
