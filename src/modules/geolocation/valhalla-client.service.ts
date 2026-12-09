@@ -105,6 +105,7 @@ export class ValhallaClientService {
   async getRoute(
     stops: Array<{ lat: number; lng: number }>,
     costing?: ValhallaCostingType,
+    costingOptions?: ValhallaRouteRequest['costing_options'],
   ): Promise<RouteResult | null> {
     if (!this.isEnabled || stops.length < 2) return null;
     const t0 = Date.now();
@@ -112,6 +113,7 @@ export class ValhallaClientService {
       const body: ValhallaRouteRequest = {
         locations: stops.map((s) => ({ lat: s.lat, lon: s.lng, type: 'break' })),
         costing: costing ?? this.costing,
+        ...(costingOptions ? { costing_options: costingOptions } : {}),
         directions_options: { units: 'kilometers' },
       };
       const data = await this.fetch<ValhallaRouteResponse>('POST', '/route', body);

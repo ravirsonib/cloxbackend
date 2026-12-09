@@ -75,7 +75,9 @@ import {
   classWeightKgFromProfile,
 } from './job-stop-load.util';
 import { RateFloorService } from '../rate-floor/rate-floor.service';
+import { AuLocalityService } from '../geolocation/au-locality.service';
 import { ValhallaClientService } from '../geolocation/valhalla-client.service';
+import { resolveValhallaProfile } from '../geolocation/valhalla-truck-profile.util';
 
 /** Soft cap so one unverified sender cannot flood DRAFT rows. */
 const MAX_OPEN_DRAFT_JOBS_PER_SENDER = 10;
@@ -117,19 +119,57 @@ export class JobsService {
     @Optional() private readonly revenueSplit?: import('../settlements/revenue-split.service').RevenueSplitService,
     @Optional() private readonly rateFloor?: RateFloorService,
     @Optional() private readonly valhalla?: ValhallaClientService,
+    @Optional() private readonly localities?: AuLocalityService,
   ) {}
 
+  private resolveStopPoint(stop: {
+    lat?: number | null;
+    lng?: number | null;
+    suburb?: string | null;
+    state?: string | null;
+    postcode?: string | null;
+  }): { lat: number; lng: number } {
+    if (
+      typeof stop.lat === 'number' &&
+      typeof stop.lng === 'number' &&
+      Number.isFinite(stop.lat) &&
+      Number.isFinite(stop.lng) &&
+      !(stop.lat === 0 && stop.lng === 0)
+    ) {
+      return { lat: stop.lat, lng: stop.lng };
+    }
+    if (this.localities) {
+      const resolved = this.localities.resolveCoordinates({
+        suburb: stop.suburb,
+        state: stop.state,
+        postcode: stop.postcode,
+      });
+      return { lat: resolved.lat, lng: resolved.lng };
+    }
+    return { lat: stop.lat ?? -37.8136, lng: stop.lng ?? 144.9631 };
+  }
+
   /**
-   * Estimate route via self-hosted Valhalla (truck profile) with automatic fallback
-   * to mock haversine when Valhalla is unavailable or disabled.
+   * Estimate route via self-hosted Valhalla (vehicle-class-aware AU profile) with automatic
+   * fallback to mock haversine when Valhalla is unavailable or disabled.
    */
   private async resolveRouteForStops(params: {
     stops: Array<{ lat: number; lng: number }>;
     pricingModel: 'PER_KM' | 'HOURLY';
     hourlyFloorHours: number;
+    vehicleClass?: string | null;
+    requiresDg?: boolean;
   }): Promise<RouteEstimate> {
     if (this.valhalla?.isEnabled && params.stops.length >= 2) {
-      const valRoute = await this.valhalla.getRoute(params.stops);
+      const profile = resolveValhallaProfile({
+        vehicleClass: params.vehicleClass,
+        requiresDg: params.requiresDg,
+      });
+      const valRoute = await this.valhalla.getRoute(
+        params.stops,
+        profile.costing,
+        profile.costingOptions,
+      );
       if (
         valRoute &&
         Number.isFinite(valRoute.distanceKm) &&
@@ -157,6 +197,53 @@ export class JobsService {
       routeSource: 'mock',
       hasToll: null,
     };
+  }
+
+  /**
+   * Authoritative route resolution for createJob / updateJob:
+   * - When Valhalla is enabled and returns a valid road route, Valhalla is ALWAYS the source of
+   *   truth (prevents sender distance tampering on rate-floor / NHVR >100 km checks and preserves
+   *   real driving duration instead of the 60 km/h mock fallback).
+   * - Only when Valhalla is disabled/unavailable does manual `distanceKm` act as a fallback.
+   */
+  private async resolveAuthoritativeRouteForJob(params: {
+    stops: Array<{ lat: number; lng: number }>;
+    pricingModel: 'PER_KM' | 'HOURLY';
+    hourlyFloorHours: number;
+    vehicleClass?: string | null;
+    requiresDg?: boolean;
+    fallbackDistanceKm?: number | null;
+  }): Promise<RouteEstimate> {
+    if (this.valhalla?.isEnabled && params.stops.length >= 2) {
+      const valRoute = await this.resolveRouteForStops({
+        stops: params.stops,
+        pricingModel: params.pricingModel,
+        hourlyFloorHours: params.hourlyFloorHours,
+        vehicleClass: params.vehicleClass,
+        requiresDg: params.requiresDg,
+      });
+      if (!valRoute.mock && valRoute.distanceKm > 0) {
+        return valRoute;
+      }
+    }
+    if (
+      params.fallbackDistanceKm != null &&
+      Number.isFinite(params.fallbackDistanceKm) &&
+      params.fallbackDistanceKm > 0
+    ) {
+      return routeFromDistanceKm(
+        params.fallbackDistanceKm,
+        params.pricingModel,
+        params.hourlyFloorHours,
+      );
+    }
+    return this.resolveRouteForStops({
+      stops: params.stops,
+      pricingModel: params.pricingModel,
+      hourlyFloorHours: params.hourlyFloorHours,
+      vehicleClass: params.vehicleClass,
+      requiresDg: params.requiresDg,
+    });
   }
 
   /**
@@ -1169,16 +1256,18 @@ export class JobsService {
       input.pricingModel === 'HOURLY' && sortedStops.length > 2
         ? orderStopsTspObjects(sortedStops)
         : sortedStops;
-    const route = await this.resolveRouteForStops({
-      stops: orderedStops.map((s) => ({ lat: s.lat, lng: s.lng })),
-      pricingModel: input.pricingModel,
-      hourlyFloorHours: config.hourlyMinFloorHours,
-    });
-
     const pricingClass =
       input.vehicleClass?.trim() ||
       [...classes].sort((a, b) => a.rank - b.rank)[0]?.code ||
       'UTE';
+    const route = await this.resolveRouteForStops({
+      stops: orderedStops.map((s) => this.resolveStopPoint(s)),
+      pricingModel: input.pricingModel,
+      hourlyFloorHours: config.hourlyMinFloorHours,
+      vehicleClass: pricingClass,
+      requiresDg: input.requiresDg,
+    });
+
     const classRow = classes.find((c) => c.code === pricingClass);
     const rates = resolveClassRates(pricingClass, classRow, legacy);
     const globalFloor =
@@ -1639,15 +1728,16 @@ export class JobsService {
         : sortedStops;
     const config = await this.getPricingConfig();
     const legacy = this.toLegacyFallback(config);
-    // Sender-entered km is source of truth when provided; for HOURLY without manual km, derive from stops.
-    const route =
-      input.distanceKm != null && Number.isFinite(input.distanceKm) && input.distanceKm > 0
-        ? routeFromDistanceKm(input.distanceKm, input.pricingModel, config.hourlyMinFloorHours)
-        : await this.resolveRouteForStops({
-            stops: persistedStops.map((s) => ({ lat: s.lat, lng: s.lng })),
-            pricingModel: input.pricingModel,
-            hourlyFloorHours: config.hourlyMinFloorHours,
-          });
+    // Authoritative route: Valhalla road route is source of truth when available;
+    // manual distanceKm is only a degraded fallback when Valhalla is unavailable.
+    const route = await this.resolveAuthoritativeRouteForJob({
+      stops: persistedStops.map((s) => this.resolveStopPoint(s)),
+      pricingModel: input.pricingModel,
+      hourlyFloorHours: config.hourlyMinFloorHours,
+      vehicleClass: minClass,
+      requiresDg,
+      fallbackDistanceKm: input.distanceKm,
+    });
 
     const pricingVehicleClass = minClass;
     const pricingRow = vehicleClasses.find((c) => c.code === pricingVehicleClass);
@@ -1935,14 +2025,14 @@ export class JobsService {
         : sortedStops;
     const config = await this.getPricingConfig();
     const legacy = this.toLegacyFallback(config);
-    const route =
-      input.distanceKm != null && Number.isFinite(input.distanceKm) && input.distanceKm > 0
-        ? routeFromDistanceKm(input.distanceKm, input.pricingModel, config.hourlyMinFloorHours)
-        : await this.resolveRouteForStops({
-            stops: persistedStops.map((s) => ({ lat: s.lat, lng: s.lng })),
-            pricingModel: input.pricingModel,
-            hourlyFloorHours: config.hourlyMinFloorHours,
-          });
+    const route = await this.resolveAuthoritativeRouteForJob({
+      stops: persistedStops.map((s) => this.resolveStopPoint(s)),
+      pricingModel: input.pricingModel,
+      hourlyFloorHours: config.hourlyMinFloorHours,
+      vehicleClass: minClass,
+      requiresDg,
+      fallbackDistanceKm: input.distanceKm,
+    });
 
     const pricingVehicleClass = minClass;
     const pricingRow = vehicleClasses.find((c) => c.code === pricingVehicleClass);

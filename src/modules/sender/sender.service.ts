@@ -35,6 +35,7 @@ import {
 } from '../../shared/types';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { AuLocalityService } from '../geolocation/au-locality.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { companyHasMockSenderPayment } from '../payments/stripe-mock-ids.util';
@@ -60,6 +61,7 @@ export class SenderService {
     private readonly notifications: NotificationsService,
     private readonly attribution: AttributionService,
     @Optional() private readonly inbox?: InAppNotificationsService,
+    @Optional() private readonly localities?: AuLocalityService,
   ) {}
 
   private ensureDatabase() {
@@ -781,6 +783,17 @@ export class SenderService {
     const user = await this.requireSender(principal);
     const companyId = user.company!.id;
     const state = input.state.trim().toUpperCase();
+    let lat = input.lat ?? null;
+    let lng = input.lng ?? null;
+    if ((lat == null || lng == null) && this.localities) {
+      const resolved = this.localities.resolveCoordinates({
+        suburb: input.suburb,
+        state,
+        postcode: input.postcode,
+      });
+      lat = resolved.lat;
+      lng = resolved.lng;
+    }
     const created = await this.prisma.$transaction(async (tx) => {
       if (input.isDefaultPickup) {
         await tx.senderSavedAddress.updateMany({
@@ -797,8 +810,8 @@ export class SenderService {
           suburb: input.suburb.trim(),
           state,
           postcode: input.postcode.trim(),
-          lat: input.lat ?? null,
-          lng: input.lng ?? null,
+          lat,
+          lng,
           defaultContactName: input.defaultContactName?.trim() || null,
           defaultContactPhone: input.defaultContactPhone?.trim() || null,
           defaultContactEmail: input.defaultContactEmail?.trim() || null,

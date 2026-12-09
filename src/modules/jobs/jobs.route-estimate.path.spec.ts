@@ -166,4 +166,50 @@ describe('JobsService previewRoute', () => {
     expect(route.encodedPolyline).toBeNull();
     expect(route.distanceKm).toBeGreaterThan(0);
   });
+
+  it('passes vehicle-class-specific costing and hazmat flag to Valhalla', async () => {
+    const valhalla = {
+      isEnabled: true,
+      getRoute: jest.fn().mockResolvedValue({
+        encodedPolyline: 'semi_dg_poly6',
+        distanceKm: 520,
+        durationMin: 360,
+        hasToll: true,
+      }),
+    };
+    const service = new JobsService(
+      { isConnected: () => true } as never,
+      { recordPlatform: jest.fn() } as never,
+      { getBookingEligibility: jest.fn() } as never,
+      { acceptProposal: jest.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      valhalla as never,
+    );
+
+    await service.previewRoute({
+      pricingModel: 'PER_KM',
+      stops,
+      vehicleClass: 'SEMI',
+      requiresDg: true,
+    });
+    expect(valhalla.getRoute).toHaveBeenCalledWith(
+      expect.any(Array),
+      'truck',
+      expect.objectContaining({
+        truck: expect.objectContaining({ height: 4.3, weight: 42.5, hazmat: true }),
+      }),
+    );
+
+    valhalla.getRoute.mockClear();
+    await service.previewRoute({
+      pricingModel: 'PER_KM',
+      stops,
+      vehicleClass: 'UTE',
+      requiresDg: false,
+    });
+    expect(valhalla.getRoute).toHaveBeenCalledWith(expect.any(Array), 'auto', undefined);
+  });
 });

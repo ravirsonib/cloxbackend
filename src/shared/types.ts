@@ -2008,6 +2008,8 @@ export const jobRouteEstimateSchema = z
     stops: z.array(jobStopSchema).min(2).max(50),
     /** Optional class for class-based estimate preview (defaults to lowest-rank active class). */
     vehicleClass: vehicleClassField.optional(),
+    /** Optional Dangerous Goods flag so Valhalla routes avoid DG-restricted tunnels. */
+    requiresDg: z.boolean().optional(),
   })
   .superRefine((val, ctx) => {
     refineJobStops(val, ctx);

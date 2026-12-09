@@ -281,4 +281,70 @@ describe('JobsService createJob + list/get paths', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe('job-1');
   });
+
+  it('createJob enforces Valhalla road distance over tampered sender distanceKm', async () => {
+    const valhalla = {
+      isEnabled: true,
+      getRoute: jest.fn().mockResolvedValue({
+        encodedPolyline: 'auth_poly6',
+        distanceKm: 542.3,
+        durationMin: 365,
+        hasToll: false,
+      }),
+    };
+    const prisma = {
+      isConnected: () => true,
+      user: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'user-sender',
+          company: { id: 'co-s', type: CompanyType.SENDER, homeRegionId: null },
+        }),
+      },
+      platformSettings: { findUnique: jest.fn().mockResolvedValue(null) },
+      vehicleClassConfig: { findMany: jest.fn().mockResolvedValue([]) },
+      region: { findUnique: jest.fn().mockResolvedValue(null) },
+      job: {
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn().mockImplementation(async ({ data }) => ({
+          id: 'job-valhalla',
+          ...data,
+          publishedAt: null,
+          createdAt: new Date(),
+          stops: [],
+          proposals: [],
+        })),
+      },
+    };
+    const senderService = {
+      getBookingEligibility: jest.fn().mockResolvedValue({
+        canBook: true,
+        canDraft: true,
+        goNoGo: { canBook: true },
+      }),
+    };
+    const service = new JobsService(
+      prisma as never,
+      audit as never,
+      senderService as never,
+      payments as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      valhalla as never,
+    );
+
+    await service.createJob(senderPrincipal, { ...createInput(), distanceKm: 50 });
+
+    expect(valhalla.getRoute).toHaveBeenCalledTimes(1);
+    expect(prisma.job.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          routeDistanceKm: 542.3,
+          routeDurationMinutes: 380, // 365 min driving + 15 min NHVR fatigue break (>5.25 h)
+          routeFatigueBreakMinutes: 15,
+        }),
+      }),
+    );
+  });
 });
