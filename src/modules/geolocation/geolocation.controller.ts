@@ -43,16 +43,18 @@ export class GeolocationController {
   @ApiOperation({ summary: 'Autocomplete Australian suburbs and postcodes with coordinates' })
   @ApiQuery({ name: 'q', type: String, required: true })
   @ApiQuery({ name: 'state', type: String, required: false })
+  @ApiQuery({ name: 'preferState', type: String, required: false })
   @ApiQuery({ name: 'limit', type: Number, required: false })
   searchLocalities(
     @Query('q') q = '',
     @Query('state') state?: string,
+    @Query('preferState') preferState?: string,
     @Query('limit') limitRaw?: string,
   ) {
     if (!this.localities) return { items: [] };
     const parsedLimit = limitRaw ? parseInt(limitRaw, 10) : 10;
     const limit = Number.isFinite(parsedLimit) ? parsedLimit : 10;
-    const items = this.localities.searchLocalities({ q, state, limit });
+    const items = this.localities.searchLocalities({ q, state, preferState, limit });
     return { items };
   }
 

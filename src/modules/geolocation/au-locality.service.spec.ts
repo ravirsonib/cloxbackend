@@ -43,6 +43,15 @@ describe('AuLocalityService', () => {
     const byPostcode = service.searchLocalities({ q: '3175', state: 'VIC' });
     expect(byPostcode.some((r) => r.suburb.toLowerCase().includes('dandenong'))).toBe(true);
   });
+
+  it('supports 1-character search and cross-state preferState ranking', () => {
+    const singleChar = service.searchLocalities({ q: 'M', preferState: 'VIC', limit: 8 });
+    expect(singleChar.length).toBe(8);
+    expect(singleChar[0]?.state).toBe('VIC');
+
+    const crossState = service.searchLocalities({ q: 'Melbourne', preferState: 'QLD', limit: 8 });
+    expect(crossState.some((r) => r.suburb === 'Melbourne' && r.state === 'VIC')).toBe(true);
+  });
 });
 
 describe('resolveValhallaProfile', () => {

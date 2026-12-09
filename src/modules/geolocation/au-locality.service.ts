@@ -155,24 +155,30 @@ export class AuLocalityService {
 
   /**
    * Autocomplete Australian suburbs/postcodes by query text (suburb name, postcode, or both).
+   * - `state`: hard filter to a single state (optional).
+   * - `preferState`: search all Australian states, ranking matches in `preferState` first.
    */
   searchLocalities(params: {
     q: string;
     state?: string | null;
+    preferState?: string | null;
     limit?: number;
   }): AuLocalityRecord[] {
     const raw = params.q.trim();
-    if (raw.length < 2) return [];
+    if (raw.length < 1) return [];
 
     const stateFilter = normalizeText(params.state);
+    const preferState = stateFilter ? '' : normalizeText(params.preferState);
     const limit = Math.min(Math.max(1, params.limit ?? 10), 25);
     const tokens = normalizeText(raw).split(' ').filter(Boolean);
-    const postcodeToken = tokens.find((t) => /^\d{2,4}$/.test(t)) ?? '';
-    const textTokens = tokens.filter((t) => !/^\d{2,4}$/.test(t));
+    const postcodeToken = tokens.find((t) => /^\d{1,4}$/.test(t)) ?? '';
+    const textTokens = tokens.filter((t) => !/^\d{1,4}$/.test(t));
     const textQuery = textTokens.join(' ');
 
-    const exactPrefix: AuLocalityRecord[] = [];
-    const partialMatches: AuLocalityRecord[] = [];
+    const preferredPrefix: AuLocalityRecord[] = [];
+    const otherPrefix: AuLocalityRecord[] = [];
+    const preferredPartial: AuLocalityRecord[] = [];
+    const otherPartial: AuLocalityRecord[] = [];
 
     for (const rec of this.records) {
       if (stateFilter && rec.state !== stateFilter) continue;
@@ -181,26 +187,43 @@ export class AuLocalityService {
         continue;
       }
 
+      const isPreferred = Boolean(preferState && rec.state === preferState);
+      let isPrefix = false;
+      let isMatch = false;
+
       if (textQuery) {
         const normSuburb = normalizeText(rec.suburb);
         if (normSuburb.startsWith(textQuery)) {
-          exactPrefix.push(rec);
+          isMatch = true;
+          isPrefix = true;
         } else if (normSuburb.includes(textQuery)) {
-          partialMatches.push(rec);
+          isMatch = true;
         }
       } else {
-        if (rec.postcode === postcodeToken) {
-          exactPrefix.push(rec);
-        } else {
-          partialMatches.push(rec);
-        }
+        isMatch = true;
+        isPrefix = rec.postcode === postcodeToken;
       }
 
-      if (exactPrefix.length >= limit && partialMatches.length >= limit) {
-        break;
+      if (!isMatch) continue;
+
+      if (isPrefix) {
+        if (isPreferred) {
+          if (preferredPrefix.length < limit) preferredPrefix.push(rec);
+        } else if (otherPrefix.length < limit) {
+          otherPrefix.push(rec);
+        }
+      } else if (isPreferred) {
+        if (preferredPartial.length < limit) preferredPartial.push(rec);
+      } else if (otherPartial.length < limit) {
+        otherPartial.push(rec);
       }
     }
 
-    return [...exactPrefix, ...partialMatches].slice(0, limit);
+    return [
+      ...preferredPrefix,
+      ...otherPrefix,
+      ...preferredPartial,
+      ...otherPartial,
+    ].slice(0, limit);
   }
 }
