@@ -779,14 +779,26 @@ export class RateFloorService {
           })),
         },
         bodyLoadings: {
-          create: (published.bodyLoadings.length
-            ? published.bodyLoadings
-            : DEFAULT_BODY_LOADINGS
-          ).map((b) => ({
-            bodyCode: b.bodyCode,
-            loadingPct: b.loadingPct,
-            minHours: b.minHours,
-          })),
+          create: (() => {
+            const base = published.bodyLoadings.length
+              ? published.bodyLoadings.map((b) => ({
+                  bodyCode: b.bodyCode,
+                  loadingPct: b.loadingPct,
+                  minHours: b.minHours,
+                }))
+              : [];
+            const seen = new Set(base.map((b) => b.bodyCode.toUpperCase()));
+            for (const def of DEFAULT_BODY_LOADINGS) {
+              if (!seen.has(def.bodyCode)) {
+                base.push({
+                  bodyCode: def.bodyCode,
+                  loadingPct: def.loadingPct,
+                  minHours: def.minHours,
+                });
+              }
+            }
+            return base;
+          })(),
         },
       },
       include: { lines: true, labourMultipliers: true, bodyLoadings: true },
