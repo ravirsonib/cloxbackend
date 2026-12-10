@@ -1181,6 +1181,17 @@ export type CarrierSubmitVerificationInput = z.infer<typeof carrierSubmitVerific
 const vehicleUnitRoleSchema = z.enum(['POWERED', 'TRAILER_1', 'TRAILER_2', 'TRAILER_3']);
 const combinationConfigSchema = z.enum(['NONE', 'SEMI', 'BDOUBLE', 'RT_DOUBLE', 'RT_TRIPLE']);
 
+export const TRAILER_BODY_TYPES = [
+  'TAUTLINER',
+  'PANTECH',
+  'DROP_DECK',
+  'FLATBED',
+  'REEFER',
+  'CONTAINER',
+] as const;
+export type TrailerBodyTypeCode = (typeof TRAILER_BODY_TYPES)[number];
+export const trailerBodyTypeSchema = z.enum(TRAILER_BODY_TYPES);
+
 export const carrierVehicleUnitInputSchema = z.object({
   role: vehicleUnitRoleSchema,
   registration: z.string().trim().min(2).max(20),
@@ -1204,6 +1215,10 @@ export const carrierVehicleSchema = z
      * Other classes derive config from vehicleClass when omitted.
      */
     combinationConfig: combinationConfigSchema.optional(),
+    /** Trailer body setup (e.g. TAUTLINER, PANTECH, DROP_DECK for SEMI / BDOUBLE). */
+    trailerBodyType: trailerBodyTypeSchema.optional().nullable(),
+    /** Built-in mezzanine floor (mezz decks) for double-stacked non-crushable pallets. */
+    hasMezzanineFloor: z.boolean().optional(),
     /**
      * Per-unit registrations for articulated combinations.
      * When omitted, POWERED is created from `registration` and trailer slots are empty.
@@ -1929,9 +1944,13 @@ export const jobCreateSchema = z
     stops: z.array(jobStopSchema).min(2).max(50),
     /** Wave 2.4 — return-leg / backhaul (optional; default false). */
     isBackhaul: z.boolean().optional(),
+    /** Required trailer body type for SEMI / BDOUBLE jobs (hard bid gate). */
+    requiredTrailerBodyType: trailerBodyTypeSchema.optional().nullable(),
+    /** Require mezzanine floor (mezz decks) trailer; adds configurable rate-floor loading. */
+    requiresMezzanineFloor: z.boolean().optional(),
     /** Wave 2.3 — specialised body override (otherwise inferred from load types / class). */
     bodyCode: z
-      .enum(['DRY', 'TAILLIFT', 'REEFER', 'TIPPER', 'CRANE', 'TANKER', 'DG', 'LIVESTOCK'])
+      .enum(['DRY', 'TAILLIFT', 'REEFER', 'TIPPER', 'CRANE', 'TANKER', 'DG', 'LIVESTOCK', 'MEZZANINE'])
       .optional()
       .nullable(),
   })
@@ -2033,11 +2052,12 @@ export const rateFloorPreviewSchema = z.object({
     .nullable(),
   pickupState: z.string().trim().toUpperCase().regex(/^[A-Z]{2,3}$/).optional().nullable(),
   bodyCode: z
-    .enum(['DRY', 'TAILLIFT', 'REEFER', 'TIPPER', 'CRANE', 'TANKER', 'DG', 'LIVESTOCK'])
+    .enum(['DRY', 'TAILLIFT', 'REEFER', 'TIPPER', 'CRANE', 'TANKER', 'DG', 'LIVESTOCK', 'MEZZANINE'])
     .optional()
     .nullable(),
   requiresReefer: z.boolean().optional().nullable(),
   requiresDg: z.boolean().optional().nullable(),
+  requiresMezzanineFloor: z.boolean().optional().nullable(),
   backhaul: z.boolean().optional().nullable(),
 });
 

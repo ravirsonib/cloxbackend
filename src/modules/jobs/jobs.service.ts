@@ -260,6 +260,7 @@ export class JobsService {
     bodyCode?: string | null;
     requiresReefer?: boolean | null;
     requiresDg?: boolean | null;
+    requiresMezzanineFloor?: boolean | null;
     backhaul?: boolean | null;
   }) {
     if (!this.rateFloor) return null;
@@ -273,6 +274,7 @@ export class JobsService {
       bodyCode: params.bodyCode,
       requiresReefer: params.requiresReefer,
       requiresDg: params.requiresDg,
+      requiresMezzanineFloor: params.requiresMezzanineFloor,
       backhaul: params.backhaul,
     });
   }
@@ -290,6 +292,7 @@ export class JobsService {
     bodyCode?: string | null;
     requiresReefer?: boolean | null;
     requiresDg?: boolean | null;
+    requiresMezzanineFloor?: boolean | null;
     backhaul?: boolean | null;
   }) {
     const floor = await this.resolveHardFloor({
@@ -302,6 +305,7 @@ export class JobsService {
       bodyCode: params.bodyCode,
       requiresReefer: params.requiresReefer,
       requiresDg: params.requiresDg,
+      requiresMezzanineFloor: params.requiresMezzanineFloor,
       backhaul: params.backhaul,
     });
     const estimateInc = floor
@@ -661,6 +665,8 @@ export class JobsService {
     dgDocument?: { id: string; originalFilename: string | null } | null;
     requiresReefer: boolean;
     requiresOversize: boolean;
+    requiredTrailerBodyType?: string | null;
+    requiresMezzanineFloor?: boolean;
     minVehicleClass: string | null;
     recommendedVehicleClass: string | null;
     pricingVehicleClass?: string | null;
@@ -772,6 +778,8 @@ export class JobsService {
       dgDocumentFilename: job.dgDocument?.originalFilename ?? null,
       requiresReefer: job.requiresReefer,
       requiresOversize: job.requiresOversize,
+      requiredTrailerBodyType: job.requiredTrailerBodyType ?? null,
+      requiresMezzanineFloor: Boolean(job.requiresMezzanineFloor),
       isBackhaul: job.isBackhaul ?? false,
       minVehicleClass: job.minVehicleClass,
       recommendedVehicleClass: job.recommendedVehicleClass,
@@ -1755,6 +1763,9 @@ export class JobsService {
     const gstRatePercent = config.gstPercent;
     const pickupStopForFloor =
       persistedStops.find((s) => s.stopType === 'PICKUP') ?? persistedStops[0] ?? null;
+    const isTrailerClass = minClass === 'SEMI' || minClass === 'BDOUBLE';
+    const requiredTrailerBodyType = isTrailerClass ? (input.requiredTrailerBodyType ?? null) : null;
+    const requiresMezzanineFloor = isTrailerClass && Boolean(input.requiresMezzanineFloor);
     const floored = await this.withHardFloorEstimate({
       marketEstimateIncGstCents: marketEstimateInc,
       gstPercent: gstRatePercent,
@@ -1767,6 +1778,7 @@ export class JobsService {
       bodyCode: input.bodyCode,
       requiresReefer,
       requiresDg,
+      requiresMezzanineFloor,
       backhaul: input.isBackhaul ?? false,
     });
     const estimate = floored.estimate;
@@ -1803,6 +1815,8 @@ export class JobsService {
         requiresOversize,
         minVehicleClass: minClass,
         recommendedVehicleClass: recommended,
+        requiredTrailerBodyType: requiredTrailerBodyType as never,
+        requiresMezzanineFloor,
         pricingVehicleClass,
         siteManeuverability: input.siteManeuverability,
         siteFacility: input.siteFacility,
@@ -2050,6 +2064,9 @@ export class JobsService {
     const gstRatePercent = config.gstPercent;
     const pickupStopForFloor =
       persistedStops.find((s) => s.stopType === 'PICKUP') ?? persistedStops[0] ?? null;
+    const isTrailerClass = minClass === 'SEMI' || minClass === 'BDOUBLE';
+    const requiredTrailerBodyType = isTrailerClass ? (input.requiredTrailerBodyType ?? null) : null;
+    const requiresMezzanineFloor = isTrailerClass && Boolean(input.requiresMezzanineFloor);
     const floored = await this.withHardFloorEstimate({
       marketEstimateIncGstCents: marketEstimateInc,
       gstPercent: gstRatePercent,
@@ -2062,6 +2079,7 @@ export class JobsService {
       bodyCode: input.bodyCode,
       requiresReefer,
       requiresDg,
+      requiresMezzanineFloor,
       backhaul: input.isBackhaul ?? false,
     });
     const estimate = floored.estimate;
@@ -2096,6 +2114,8 @@ export class JobsService {
         requiresOversize,
         minVehicleClass: minClass,
         recommendedVehicleClass: recommended,
+        requiredTrailerBodyType: requiredTrailerBodyType as never,
+        requiresMezzanineFloor,
         pricingVehicleClass,
         siteManeuverability: input.siteManeuverability,
         siteFacility: input.siteFacility,
@@ -2410,6 +2430,7 @@ export class JobsService {
         pickupState,
         requiresReefer: job.requiresReefer,
         requiresDg: job.requiresDg,
+        requiresMezzanineFloor: Boolean(job.requiresMezzanineFloor),
         backhaul: job.isBackhaul ?? false,
       });
       floorUpdate.rateFloorVersionId = floored.rateFloorVersionId;

@@ -15,6 +15,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { utcDateFromLocalDateIso } from '../../shared/timezone';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
+import { resolveAdditiveBodyLoadings } from './rate-floor.body';
 import { calculateRateFloor, exGstToIncGstCents } from './rate-floor.calc';
 import {
   DEFAULT_BODY_LOADINGS,
@@ -22,7 +23,6 @@ import {
   DEFAULT_RATE_FLOOR_LINES,
   DEFAULT_RATE_FLOOR_VERSION_LABEL,
   DEFAULT_RATE_FLOOR_VERSION_PARAMS,
-  inferBodyCode,
 } from './rate-floor.defaults';
 import {
   ageDaysFromWeekStart,
@@ -48,10 +48,11 @@ export type RateFloorCalculateInput = {
   at?: Date | null;
   /** Pickup state for timezone (VIC|NSW|…). */
   pickupState?: string | null;
-  /** Wave 2.3 — specialised body (DRY default; inferred from reefer/DG flags when omitted). */
+  /** Wave 2.3 — specialised body (DRY default; inferred from reefer/DG/mezzanine flags when omitted). */
   bodyCode?: string | null;
   requiresReefer?: boolean | null;
   requiresDg?: boolean | null;
+  requiresMezzanineFloor?: boolean | null;
   /** Wave 2.4 — return-leg discount on PER_KM. */
   backhaul?: boolean | null;
   /** Wave 2.6 — when set, active RateFloorOverride may replace calculated floor. */
@@ -187,7 +188,7 @@ export class RateFloorService {
     const count = await this.prisma.rateFloorBodyLoading.count({
       where: { versionId },
     });
-    if (count > 0) return;
+    if (count >= DEFAULT_BODY_LOADINGS.length) return;
     await this.prisma.rateFloorBodyLoading.createMany({
       data: DEFAULT_BODY_LOADINGS.map((b) => ({
         versionId,
@@ -598,23 +599,21 @@ export class RateFloorService {
         : null;
     const labour = await this.resolveLabourForCalc(version, input.at, input.pickupState);
 
-    const resolvedBodyCode = inferBodyCode({
-      bodyCode: input.bodyCode,
-      vehicleClassCode: code,
-      requiresReefer: input.requiresReefer,
-      requiresDg: input.requiresDg,
-    });
-    const bodyRow =
-      version.bodyLoadings.find((b) => b.bodyCode === resolvedBodyCode) ??
-      DEFAULT_BODY_LOADINGS.find((b) => b.bodyCode === resolvedBodyCode);
-    const body =
-      bodyRow && (bodyRow.loadingPct > 0 || (bodyRow.minHours != null && bodyRow.minHours > 0))
-        ? {
-            bodyCode: resolvedBodyCode,
-            loadingPct: bodyRow.loadingPct,
-            minHours: bodyRow.minHours,
-          }
-        : { bodyCode: resolvedBodyCode, loadingPct: 0, minHours: bodyRow?.minHours ?? null };
+    const resolvedBody = resolveAdditiveBodyLoadings(
+      {
+        bodyCode: input.bodyCode,
+        vehicleClassCode: code,
+        requiresReefer: input.requiresReefer,
+        requiresDg: input.requiresDg,
+        requiresMezzanineFloor: input.requiresMezzanineFloor,
+      },
+      version.bodyLoadings,
+    );
+    const body = {
+      bodyCode: resolvedBody.bodyCode,
+      loadingPct: resolvedBody.loadingPct,
+      minHours: resolvedBody.minHours,
+    };
 
     const labourWalk =
       input.pricingModel === 'HOURLY' &&

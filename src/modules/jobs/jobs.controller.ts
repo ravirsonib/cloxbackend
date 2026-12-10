@@ -166,6 +166,7 @@ export class JobsController {
       bodyCode: body.bodyCode,
       requiresReefer: body.requiresReefer,
       requiresDg: body.requiresDg,
+      requiresMezzanineFloor: body.requiresMezzanineFloor,
       backhaul: body.backhaul,
     });
     return {

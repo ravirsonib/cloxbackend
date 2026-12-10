@@ -5,7 +5,7 @@ import {
   exGstToIncGstCents,
   fuelAdjCentsPerKm,
 } from './rate-floor.calc';
-import { inferBodyCode } from './rate-floor.body';
+import { DEFAULT_BODY_LOADINGS, inferBodyCode, resolveAdditiveBodyLoadings } from './rate-floor.body';
 import { DEFAULT_RATE_FLOOR_LINES } from './rate-floor.defaults';
 import { applyWeeklyDieselCap, mondayOfWeek, percentChange } from './rate-floor.fuel';
 import { DEFAULT_LABOUR_MULTIPLIERS } from './rate-floor.defaults';
@@ -232,6 +232,51 @@ describe('Wave 2.3 body loadings', () => {
     });
     expect(withBody.floorExGstCents).toBe(Math.ceil(base.floorExGstCents * 1.2 - 1e-9));
     expect(withBody.breakdown.modifiersApplied).toContain('BODY');
+  });
+
+  it('resolveAdditiveBodyLoadings: Mezzanine (+10%) alone and stacked additively with Reefer/DG', () => {
+    const mezzOnly = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'BDOUBLE', requiresMezzanineFloor: true },
+      DEFAULT_BODY_LOADINGS,
+    );
+    expect(mezzOnly.bodyCode).toBe('MEZZANINE');
+    expect(mezzOnly.loadingPct).toBe(10);
+
+    const reeferAndMezz = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'SEMI', requiresReefer: true, requiresMezzanineFloor: true },
+      DEFAULT_BODY_LOADINGS,
+    );
+    expect(reeferAndMezz.loadingPct).toBe(30); // 20% + 10%
+    expect(reeferAndMezz.appliedBodyCodes).toEqual(['REEFER', 'MEZZANINE']);
+
+    const dgAndMezz = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'BDOUBLE', requiresDg: true, requiresMezzanineFloor: true },
+      DEFAULT_BODY_LOADINGS,
+    );
+    expect(dgAndMezz.loadingPct).toBe(22.5); // 12.5% + 10%
+    expect(dgAndMezz.appliedBodyCodes).toEqual(['DG', 'MEZZANINE']);
+
+    const tailliftAndMezz = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'SEMI', bodyCode: 'TAILLIFT', requiresMezzanineFloor: true },
+      DEFAULT_BODY_LOADINGS,
+    );
+    expect(tailliftAndMezz.loadingPct).toBe(15); // 5% + 10%
+
+    const customSuperAdminMezz = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'BDOUBLE', requiresDg: true, requiresMezzanineFloor: true },
+      [
+        ...DEFAULT_BODY_LOADINGS.filter((b) => b.bodyCode !== 'MEZZANINE'),
+        { bodyCode: 'MEZZANINE', loadingPct: 15, minHours: null },
+      ],
+    );
+    expect(customSuperAdminMezz.loadingPct).toBe(27.5); // 12.5% + custom 15%
+
+    const dryOnly = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'BDOUBLE', requiresMezzanineFloor: false },
+      DEFAULT_BODY_LOADINGS,
+    );
+    expect(dryOnly.loadingPct).toBe(0);
+    expect(dryOnly.bodyCode).toBe('DRY');
   });
 });
 

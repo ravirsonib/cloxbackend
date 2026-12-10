@@ -785,6 +785,15 @@ enum CombinationConfig {
   RT_TRIPLE
 }
 
+enum TrailerBodyType {
+  TAUTLINER
+  PANTECH
+  DROP_DECK
+  FLATBED
+  REEFER
+  CONTAINER
+}
+
 enum VehicleFuelLogSource {
   MANUAL
   TRIP_ODOMETER
@@ -860,6 +869,10 @@ model Vehicle {
   vehicleClass String?
   /// Articulated multi-unit RWC/COI layout (NONE = single powered unit).
   combinationConfig CombinationConfig @default(NONE)
+  /// Trailer body configuration (e.g. TAUTLINER, PANTECH, DROP_DECK for SEMI / BDOUBLE).
+  trailerBodyType   TrailerBodyType?
+  /// Built-in mezzanine floor (mezz decks) for non-crushable double-stacking under 4.3 m.
+  hasMezzanineFloor Boolean           @default(false)
   tareKg       Int?
   gvmKg        Int?
   gcmKg        Int?
@@ -1434,8 +1447,12 @@ model Job {
   dgDocument           ComplianceDocument? @relation("JobDgDocument", fields: [dgDocumentId], references: [id], onDelete: SetNull)
   requiresReefer       Boolean         @default(false)
   requiresOversize     Boolean         @default(false)
-  minVehicleClass      String?
+  minVehicleClass         String?
   recommendedVehicleClass String?
+  /// Optional required trailer body type (e.g. TAUTLINER, PANTECH, DROP_DECK for SEMI / BDOUBLE).
+  requiredTrailerBodyType TrailerBodyType?
+  /// Whether job requires a mezzanine floor (mezz decks) trailer; adds configurable rate-floor loading.
+  requiresMezzanineFloor  Boolean         @default(false)
   /// Vehicle class whose rates produced estimate* (recommended or sender preferred if larger)
   pricingVehicleClass  String?
   /// Snapshot of hard rate floor used when estimate was computed (Wave 1)

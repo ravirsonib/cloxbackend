@@ -118,6 +118,7 @@ export class MatchingService {
       dropoffWindowEnd?: string | null;
       requiresReefer: boolean;
       requiresDg: boolean;
+      requiresMezzanineFloor?: boolean | null;
       isBackhaul?: boolean | null;
       rateFloorIncGstCents?: number | null;
       rateFloorExGstCents?: number | null;
@@ -156,6 +157,7 @@ export class MatchingService {
           pickupState: pickupStop?.state ?? null,
           requiresReefer: params.job.requiresReefer,
           requiresDg: params.job.requiresDg,
+          requiresMezzanineFloor: Boolean(params.job.requiresMezzanineFloor),
           backhaul: params.job.isBackhaul,
           jobId: params.job.id,
         });
@@ -460,6 +462,8 @@ export class MatchingService {
           dgDocumentFilename: j.dgDocument?.originalFilename ?? null,
           requiresReefer: j.requiresReefer,
           requiresOversize: j.requiresOversize,
+          requiredTrailerBodyType: j.requiredTrailerBodyType ?? null,
+          requiresMezzanineFloor: Boolean(j.requiresMezzanineFloor),
           deadWeightKg: j.deadWeightKg,
           lengthCm: j.lengthCm,
           widthCm: j.widthCm,
@@ -616,6 +620,23 @@ export class MatchingService {
       throw new BadRequestException({
         message: `Vehicle class ${vehicleClass} undersized for min ${job.minVehicleClass}`,
         code: 'VEHICLE_CLASS_UNDERSIZE',
+      });
+    }
+
+    if (job.requiredTrailerBodyType && vehicle.trailerBodyType !== job.requiredTrailerBodyType) {
+      const label = job.requiredTrailerBodyType.replace(/_/g, ' ');
+      throw new BadRequestException({
+        message: `This job requires a ${label} trailer. Add or update this equipment in your Fleet to bid.`,
+        code: 'TRAILER_BODY_MISMATCH',
+        requiredTrailerBodyType: job.requiredTrailerBodyType,
+      });
+    }
+
+    if (job.requiresMezzanineFloor && !vehicle.hasMezzanineFloor) {
+      throw new BadRequestException({
+        message:
+          'This job requires a Mezzanine Floor (mezz decks) trailer. Add or update this equipment in your Fleet to bid.',
+        code: 'MEZZANINE_FLOOR_REQUIRED',
       });
     }
 
@@ -1253,6 +1274,8 @@ export class MatchingService {
         routeDurationMinutes: true,
         routeFatigueBreakMinutes: true,
         minVehicleClass: true,
+        requiredTrailerBodyType: true,
+        requiresMezzanineFloor: true,
       },
     });
     if (!job) throw new NotFoundException('Job not found');
@@ -1267,6 +1290,8 @@ export class MatchingService {
         registration: true,
         label: true,
         vehicleClass: true,
+        trailerBodyType: true,
+        hasMezzanineFloor: true,
         costProfileRate: true,
       },
     });
@@ -1277,6 +1302,10 @@ export class MatchingService {
         const classRank = v.vehicleClass ? (rankMap[v.vehicleClass.toUpperCase()] ?? 999) : 999;
         const classDelta = Math.max(0, classRank - minRank);
         const undersized = classRank < minRank;
+        const trailerMismatch = Boolean(
+          job.requiredTrailerBodyType && v.trailerBodyType !== job.requiredTrailerBodyType,
+        );
+        const mezzanineMissing = Boolean(job.requiresMezzanineFloor && !v.hasMezzanineFloor);
 
         const busyCount = await this.prisma.assignment.count({
           where: {
@@ -1301,7 +1330,11 @@ export class MatchingService {
           registration: v.registration,
           label: v.label,
           vehicleClass: v.vehicleClass,
+          trailerBodyType: v.trailerBodyType ?? null,
+          hasMezzanineFloor: Boolean(v.hasMezzanineFloor),
           undersized,
+          trailerMismatch,
+          mezzanineMissing,
           classDelta,
           idleScore,
           profitScore,
@@ -1310,7 +1343,9 @@ export class MatchingService {
       }),
     );
 
-    const eligible = suggestions.filter((s) => !s.undersized && !s.busy);
+    const eligible = suggestions.filter(
+      (s) => !s.undersized && !s.busy && !s.trailerMismatch && !s.mezzanineMissing,
+    );
     const closest = [...eligible].sort((a, b) => a.classDelta - b.classDelta)[0] ?? null;
     const leastIdle = [...eligible].sort((a, b) => b.idleScore - a.idleScore)[0] ?? null;
     const mostProfitable = [...eligible].sort((a, b) => b.profitScore - a.profitScore)[0] ?? null;
