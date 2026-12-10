@@ -13,13 +13,15 @@ ALTER TABLE "Job"
 
 -- Seed default MEZZANINE (+10%) body loading on DRAFT RateFloorVersion rows only
 -- (PUBLISHED/ARCHIVED versions are strictly immutable via DB trigger; runtime falls back to DEFAULT_BODY_LOADINGS 10% until a new draft is published).
-INSERT INTO "RateFloorBodyLoading" ("id", "versionId", "bodyCode", "loadingPct", "minHours")
+INSERT INTO "RateFloorBodyLoading" ("id", "versionId", "bodyCode", "loadingPct", "minHours", "createdAt", "updatedAt")
 SELECT
   gen_random_uuid()::text,
   v."id",
   'MEZZANINE',
   10,
-  NULL
+  NULL,
+  NOW(),
+  NOW()
 FROM "RateFloorVersion" v
 WHERE v."status" = 'DRAFT'
   AND NOT EXISTS (
