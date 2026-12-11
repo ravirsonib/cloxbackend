@@ -645,6 +645,7 @@ export class JobsService {
     status: JobStatus;
     pricingModel: JobPricingModel;
     title: string | null;
+    poReference?: string | null;
     receiverName: string | null;
     receiverEmail: string | null;
     receiverPhone: string | null;
@@ -758,6 +759,7 @@ export class JobsService {
       status: job.status,
       pricingModel: job.pricingModel,
       title: job.title,
+      poReference: job.poReference ?? null,
       receiverName: job.receiverName,
       receiverEmail: job.receiverEmail,
       receiverPhone: job.receiverPhone,
@@ -1792,6 +1794,7 @@ export class JobsService {
         pricingModel:
           input.pricingModel === 'HOURLY' ? JobPricingModel.HOURLY : JobPricingModel.PER_KM,
         title: input.title ?? `${input.pricingModel} job`,
+        poReference: input.poReference?.trim() || null,
         originRegionId: origin.originRegionId,
         originTerritoryId: origin.originTerritoryId,
         receiverName: input.receiverName,
@@ -2091,6 +2094,10 @@ export class JobsService {
         pricingModel:
           input.pricingModel === 'HOURLY' ? JobPricingModel.HOURLY : JobPricingModel.PER_KM,
         title: input.title ?? existing.title ?? `${input.pricingModel} job`,
+        poReference:
+          input.poReference !== undefined
+            ? input.poReference?.trim() || null
+            : existing.poReference,
         originRegionId: origin.originRegionId,
         originTerritoryId: origin.originTerritoryId,
         receiverName: input.receiverName,

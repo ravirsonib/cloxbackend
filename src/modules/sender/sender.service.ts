@@ -243,6 +243,8 @@ export class SenderService {
         legalName: input.name,
         email: input.email,
         phone: input.phone,
+        alternateEmail: input.alternateEmail ?? null,
+        alternatePhone: input.alternatePhone ?? null,
         homeRegionId,
         referredByAdminUserId: resolved.referredByAdminUserId,
         referredAt: resolved.referredByAdminUserId ? new Date() : null,

@@ -1,12 +1,14 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import {
+  AdminRole,
   AuditAction,
   LeadType,
   type AdminAuditQuery,
@@ -632,7 +634,10 @@ export class AdminService {
   /**
    * Get full company details including company docs, fleet with vehicle docs, and drivers with driver docs.
    */
-  async getCompany(id: string) {
+  async getCompany(
+    id: string,
+    admin?: { id: string; role: string },
+  ) {
     this.ensureDatabase();
 
     const company = await this.prisma.company.findUnique({
@@ -760,6 +765,25 @@ export class AdminService {
 
     if (!company) {
       throw new NotFoundException('Company not found');
+    }
+
+    if (admin && admin.role !== AdminRole.SUPER_ADMIN) {
+      if (admin.role === AdminRole.STATE_MASTER) {
+        const scopes = await this.prisma.adminScope.findMany({
+          where: { adminUserId: admin.id, regionId: { not: null } },
+          select: { regionId: true },
+        });
+        const allowedRegions = new Set(scopes.map((s) => s.regionId).filter(Boolean));
+        if (!company.homeRegionId || !allowedRegions.has(company.homeRegionId)) {
+          throw new ForbiddenException('You can only view companies in your assigned state.');
+        }
+      } else if (admin.role === AdminRole.LOCAL_BDE) {
+        if (company.referredByAdminUserId !== admin.id) {
+          throw new ForbiddenException('You can only view companies attributed to your territory.');
+        }
+      } else {
+        throw new ForbiddenException('Insufficient permissions to view this company.');
+      }
     }
 
     const {

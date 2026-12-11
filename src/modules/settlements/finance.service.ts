@@ -976,6 +976,13 @@ export class FinanceService {
             select: {
               status: true,
               proposal: { select: { amountIncGstCents: true } },
+              trip: {
+                select: {
+                  id: true,
+                  taxInvoiceStorageKey: true,
+                  podStorageKey: true,
+                },
+              },
             },
           },
         },
@@ -1075,12 +1082,16 @@ export class FinanceService {
       return {
         jobId: j.id,
         jobTitle: j.title || 'Shipment',
+        poReference: j.poReference ?? null,
         createdAt: j.createdAt.toISOString(),
         status: j.status,
         baseFareIncGstCents,
         surchargesIncGstCents,
         totalPaidCents: succeeded > 0 ? succeeded + surchargesIncGstCents : baseFareIncGstCents + surchargesIncGstCents,
         paymentStatus: fareCharge?.status || 'PENDING',
+        tripId: j.assignment?.trip?.id ?? null,
+        hasTaxInvoice: Boolean(j.assignment?.trip?.taxInvoiceStorageKey),
+        hasPod: Boolean(j.assignment?.trip?.podStorageKey),
       };
     });
 

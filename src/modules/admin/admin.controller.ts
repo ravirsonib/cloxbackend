@@ -107,12 +107,16 @@ export class AdminController {
   }
 
   @Get('companies/:id')
+  @Roles(AdminRole.SUPER_ADMIN, AdminRole.STATE_MASTER, AdminRole.LOCAL_BDE)
   @ApiOperation({
     summary:
-      'Get full company details including company docs, fleet with vehicle docs, and drivers with driver docs',
+      'Get full company details (Super Admin: all; State Master: assigned state read-only; Local BDE: referred companies read-only)',
   })
-  getCompany(@Param('id', ParseUUIDPipe) id: string) {
-    return this.adminService.getCompany(id);
+  getCompany(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentAdmin() admin: AuthenticatedAdmin,
+  ) {
+    return this.adminService.getCompany(id, admin);
   }
 
   @Post('companies/:id/disable')

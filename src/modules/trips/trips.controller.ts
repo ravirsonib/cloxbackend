@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import {
   AppRole,
   tripBreakSchema,
@@ -252,6 +253,7 @@ export class TripsController {
   }
 
   @Post(':tripId/locations')
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(AppRole.DRIVER)

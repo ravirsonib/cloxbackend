@@ -549,6 +549,8 @@ model Company {
   acn                   String?
   email                 String?
   phone                 String?
+  alternateEmail        String?
+  alternatePhone        String?
   homeRegionId          String?
   homeRegion            Region?       @relation("CompanyHomeRegion", fields: [homeRegionId], references: [id], onDelete: SetNull)
   /// Sender onboarding (M3)
@@ -1414,6 +1416,8 @@ model Job {
   status               JobStatus       @default(DRAFT)
   pricingModel         JobPricingModel
   title                String?
+  /// Optional sender purchase order / consignment reference
+  poReference          String?
   /// Origin attribution for commissions (G0 / origin-based)
   originRegionId       String?
   originRegion         Region?         @relation("JobOriginRegion", fields: [originRegionId], references: [id], onDelete: SetNull)

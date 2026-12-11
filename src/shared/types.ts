@@ -1856,6 +1856,12 @@ function refineJobLoadTypes(
 export const jobCreateSchema = z
   .object({
     title: z.string().trim().min(2).max(160).optional(),
+    poReference: z
+      .preprocess(
+        (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+        z.string().trim().max(80).optional().nullable(),
+      )
+      .optional(),
     pricingModel: z.enum(['PER_KM', 'HOURLY']),
     hourlyPattern: z.enum(['A', 'B']).optional(),
     pickupAt: z.string().datetime({ offset: true }).or(z.string().regex(/^\d{4}-\d{2}-\d{2}T/)),

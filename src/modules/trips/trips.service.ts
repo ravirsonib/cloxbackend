@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -3041,15 +3042,71 @@ export class TripsService {
         code: 'TRIP_NOT_STARTED',
       });
     }
-    if (trip.onBreak) {
-      // Still store sample but mark paused for sender visibility
+    if (trip.status === TripStatus.COMPLETED || trip.status === TripStatus.CANCELLED) {
+      throw new ConflictException({
+        message: 'Location ingest is closed for completed or cancelled trips',
+        code: 'TRIP_ALREADY_TERMINAL',
+      });
     }
+
+    // Clamp client-supplied recordedAt to [now - 5 min, now] to prevent backdating/future-dating.
+    const nowMs = Date.now();
+    const maxPastMs = 5 * 60_000;
+    let recordedAtMs = nowMs;
+    if (input.recordedAt) {
+      const parsed = Date.parse(input.recordedAt);
+      if (Number.isFinite(parsed)) {
+        recordedAtMs = Math.min(nowMs, Math.max(nowMs - maxPastMs, parsed));
+      }
+    }
+    const recordedAt = new Date(recordedAtMs);
+
+    // Non-blocking impossible-speed anomaly check (> 220 km/h over >= 2 km & >= 3 s).
+    const previousSample = await this.prisma.tripLocationSample.findFirst({
+      where: { tripId: trip.id },
+      orderBy: { recordedAt: 'desc' },
+      select: { lat: true, lng: true, recordedAt: true },
+    });
+    let gpsAnomaly:
+      | {
+          kind: 'IMPOSSIBLE_SPEED';
+          distanceKm: number;
+          elapsedSeconds: number;
+          impliedSpeedKmh: number;
+        }
+      | undefined;
+    if (previousSample) {
+      const elapsedSeconds = (recordedAt.getTime() - previousSample.recordedAt.getTime()) / 1000;
+      if (elapsedSeconds >= 3) {
+        const distanceKm =
+          haversineMeters(
+            Number(previousSample.lat),
+            Number(previousSample.lng),
+            input.lat,
+            input.lng,
+          ) / 1000;
+        const impliedSpeedKmh = distanceKm / (elapsedSeconds / 3600);
+        if (distanceKm >= 2 && impliedSpeedKmh > 220) {
+          gpsAnomaly = {
+            kind: 'IMPOSSIBLE_SPEED',
+            distanceKm: Number(distanceKm.toFixed(2)),
+            elapsedSeconds: Math.round(elapsedSeconds),
+            impliedSpeedKmh: Math.round(impliedSpeedKmh),
+          };
+          this.logger.warn(
+            { tripId: trip.id, driverId: user.driver!.id, gpsAnomaly },
+            'GPS impossible-speed anomaly flagged on trip location sample',
+          );
+        }
+      }
+    }
+
     const sample = await this.prisma.tripLocationSample.create({
       data: {
         tripId: trip.id,
         lat: input.lat,
         lng: input.lng,
-        recordedAt: input.recordedAt ? new Date(input.recordedAt) : new Date(),
+        recordedAt,
       },
     });
     await this.audit.recordPlatform({
@@ -3057,7 +3114,12 @@ export class TripsService {
       actorUserId: user.id,
       entityType: 'Trip',
       entityId: trip.id,
-      metadata: { lat: input.lat, lng: input.lng, onBreak: trip.onBreak },
+      metadata: {
+        lat: input.lat,
+        lng: input.lng,
+        onBreak: trip.onBreak,
+        ...(gpsAnomaly ? { gpsAnomaly } : {}),
+      },
     });
 
     const geofence = await this.evaluateGeofence(
@@ -3315,7 +3377,7 @@ export class TripsService {
         assignment: {
           include: {
             vehicle: true,
-            driver: { include: { user: { select: { name: true, email: true } } } },
+            driver: { include: { user: { select: { name: true, email: true, phone: true } } } },
           },
         },
         locations: { orderBy: { recordedAt: 'desc' }, take: 1 },
@@ -3353,6 +3415,7 @@ export class TripsService {
                 id: trip.assignment.driver.id,
                 name: trip.assignment.driver.user?.name ?? null,
                 email: trip.assignment.driver.user?.email ?? null,
+                phone: trip.assignment.driver.user?.phone ?? null,
               }
             : null,
           latest: latestRow
