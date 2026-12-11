@@ -754,7 +754,9 @@ export class TripsService {
     };
     return {
       id: trip.id,
+      refCode: (trip as { refCode?: string | null }).refCode ?? null,
       jobId: trip.jobId,
+      jobRefCode: (trip.job as { refCode?: string | null } | null)?.refCode ?? null,
       status: trip.status,
       safetyPassedAt: trip.safetyPassedAt,
       safetyFailedAt: trip.safetyFailedAt,
@@ -3174,6 +3176,41 @@ export class TripsService {
     });
     if (!trip) throw new NotFoundException('Trip not found');
 
+    const jobSummary = {
+      id: trip.jobId,
+      refCode: (trip.job as { refCode?: string | null }).refCode ?? null,
+      poReference: (trip.job as { poReference?: string | null }).poReference ?? null,
+      title: trip.job.title,
+      pricingModel: trip.job.pricingModel,
+      pickupAt: trip.job.pickupAt,
+      deadWeightKg: trip.job.deadWeightKg,
+      receiverName: trip.job.receiverName,
+      loadTypes: trip.job.loadTypes ?? [],
+      requiresDg: Boolean(trip.job.requiresDg),
+      requiresReefer: Boolean(trip.job.requiresReefer),
+      stops: trip.job.stops.map((s) => ({
+        id: s.id,
+        sequence: s.sequence,
+        stopType: s.stopType,
+        addressLine: s.addressLine,
+        suburb: s.suburb,
+        state: s.state,
+        postcode: s.postcode,
+        lat: s.lat == null ? null : Number(s.lat),
+        lng: s.lng == null ? null : Number(s.lng),
+      })),
+    };
+
+    const vehicleSummary = trip.assignment?.vehicle
+      ? {
+          label: trip.assignment.vehicle.label,
+          registration: trip.assignment.vehicle.registration,
+          vehicleClass: trip.assignment.vehicle.vehicleClass,
+        }
+      : null;
+
+    const tripRefCode = (trip as { refCode?: string | null }).refCode ?? null;
+
     if (!trip.startedAt) {
       return {
         visible: false,
@@ -3181,7 +3218,10 @@ export class TripsService {
         code: 'TRACKING_NOT_LIVE',
         jobId,
         tripId: trip.id,
+        tripRefCode,
         tripStatus: trip.status,
+        job: jobSummary,
+        vehicle: vehicleSummary,
         stopsProgress: this.mapStopProgress(trip.stopProgress),
         surcharges: this.mapSurcharges(trip.surcharges),
         taxInvoiceStorageKey: trip.taxInvoiceStorageKey,
@@ -3217,22 +3257,13 @@ export class TripsService {
     return {
       visible: true,
       tripId: trip.id,
+      tripRefCode,
       onBreak: trip.onBreak,
       etaPaused: trip.onBreak,
       tripStatus: trip.status,
       startedAt: trip.startedAt,
-      job: {
-        id: trip.jobId,
-        title: trip.job.title,
-        stops: trip.job.stops.map((s) => ({
-          id: s.id,
-          sequence: s.sequence,
-          stopType: s.stopType,
-          suburb: s.suburb,
-          lat: s.lat == null ? null : Number(s.lat),
-          lng: s.lng == null ? null : Number(s.lng),
-        })),
-      },
+      job: jobSummary,
+      vehicle: vehicleSummary,
       locations: samples.map((l) => ({
         lat: Number(l.lat),
         lng: Number(l.lng),

@@ -51,6 +51,7 @@ enum AdminUserStatus {
 
 model AdminUser {
   id               String          @id @default(uuid())
+  refCode          String?         @unique
   email            String          @unique
   role             AdminRole       @default(SUPER_ADMIN)
   name             String?
@@ -541,6 +542,7 @@ enum SenderAccountType {
 
 model Company {
   id                    String        @id @default(uuid())
+  refCode               String?       @unique
   type                  CompanyType
   status                CompanyStatus @default(DRAFT)
   legalName             String
@@ -628,6 +630,7 @@ enum SenderAddressRole {
 /// Sender company saved address book for fast repeat bookings (Phase 3)
 model SenderSavedAddress {
   id                  String            @id @default(uuid())
+  refCode             String?           @unique
   companyId           String
   company             Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   label               String
@@ -862,6 +865,7 @@ enum ComplianceCaseStatus {
 
 model Vehicle {
   id           String        @id @default(uuid())
+  refCode      String?       @unique
   companyId    String
   company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
   status       VehicleStatus @default(DRAFT)
@@ -1152,6 +1156,7 @@ model RateFloorLine {
 
 model Driver {
   id        String       @id @default(uuid())
+  refCode   String?      @unique
   userId    String       @unique
   user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   companyId String?
@@ -1338,6 +1343,7 @@ model ComplianceDocument {
 
 model ComplianceCase {
   id               String               @id @default(uuid())
+  refCode          String?              @unique
   companyId        String
   company          Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
   caseType         ComplianceCaseType
@@ -1411,6 +1417,7 @@ enum TripStatus {
 
 model Job {
   id                   String          @id @default(uuid())
+  refCode              String?         @unique
   senderCompanyId      String
   senderCompany        Company         @relation("JobSenderCompany", fields: [senderCompanyId], references: [id], onDelete: Restrict)
   status               JobStatus       @default(DRAFT)
@@ -1605,6 +1612,7 @@ model Assignment {
 
 model Trip {
   id           String     @id @default(uuid())
+  refCode      String?    @unique
   jobId        String     @unique
   job          Job        @relation(fields: [jobId], references: [id], onDelete: Cascade)
   assignmentId String     @unique

@@ -42,6 +42,7 @@ import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard'
 import type { AppEnv } from '../../config/env.validation';
 import { hashValue } from '../../common/utils/crypto';
 import { PrismaService } from '../../prisma/prisma.service';
+import { RefCodeService } from '../../common/ref-code/ref-code.service';
 import { AuditService } from '../audit/audit.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -77,6 +78,7 @@ export class OpsService {
     private readonly notifications: NotificationsService,
     private readonly config: ConfigService<AppEnv, true>,
     @Optional() private readonly inbox?: InAppNotificationsService,
+    @Optional() private readonly refCodes?: RefCodeService,
   ) {}
 
   private ensureDatabase() {
@@ -249,8 +251,13 @@ export class OpsService {
         },
       });
 
+      const adminRefCode = this.refCodes
+        ? await this.refCodes.nextAdminCode(input.role, region.code)
+        : undefined;
+
       const created = await tx.adminUser.create({
         data: {
+          ...(adminRefCode ? { refCode: adminRefCode } : {}),
           email: input.email,
           name: input.name ?? null,
           phone: input.phone ?? null,

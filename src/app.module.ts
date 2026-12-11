@@ -31,6 +31,7 @@ import { TripsModule } from './modules/trips/trips.module';
 import { TranslationsModule } from './modules/translations/translations.module';
 import { NhvrModule } from './modules/nhvr/nhvr.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { RefCodeModule } from './common/ref-code/ref-code.module';
 import { AttributionModule } from './common/services/attribution.module';
 
 @Module({
@@ -58,6 +59,7 @@ import { AttributionModule } from './common/services/attribution.module';
       ],
     }),
     PrismaModule,
+    RefCodeModule,
     AttributionModule,
     HealthModule,
     LeadsModule,

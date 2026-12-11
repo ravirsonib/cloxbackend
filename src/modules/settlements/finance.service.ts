@@ -1081,6 +1081,7 @@ export class FinanceService {
           : 0;
       return {
         jobId: j.id,
+        jobRefCode: j.refCode ?? null,
         jobTitle: j.title || 'Shipment',
         poReference: j.poReference ?? null,
         createdAt: j.createdAt.toISOString(),

@@ -31,6 +31,7 @@ export class IdentityService {
       return {
         kind: 'admin' as const,
         id: admin.id,
+        refCode: (admin as { refCode?: string | null }).refCode ?? null,
         email: admin.email,
         name: admin.name,
         locale: normalizeAppLocale(admin.locale),
@@ -55,9 +56,13 @@ export class IdentityService {
       },
     });
 
+    const companyRefCode = (user.company as { refCode?: string | null } | null)?.refCode ?? null;
+    const driverRefCode = (user.driver as { refCode?: string | null } | null)?.refCode ?? null;
+
     return {
       kind: 'user' as const,
       id: user.id,
+      refCode: driverRefCode ?? companyRefCode ?? null,
       email: user.email,
       phone: user.phone,
       name: user.name,
@@ -67,6 +72,7 @@ export class IdentityService {
       company: user.company
         ? {
             id: user.company.id,
+            refCode: companyRefCode,
             type: user.company.type,
             legalName: user.company.legalName,
             status: user.company.status,
@@ -76,6 +82,7 @@ export class IdentityService {
       driver: user.driver
         ? {
             id: user.driver.id,
+            refCode: driverRefCode,
             status: user.driver.status,
             reliabilityScore: user.driver.reliabilityScore,
           }

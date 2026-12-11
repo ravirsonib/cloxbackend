@@ -682,6 +682,7 @@ export class AdminService {
           orderBy: { createdAt: 'desc' },
           select: {
             id: true,
+            refCode: true,
             label: true,
             registration: true,
             vehicleClass: true,
@@ -753,6 +754,7 @@ export class AdminService {
           orderBy: { createdAt: 'desc' },
           select: {
             id: true,
+            refCode: true,
             caseType: true,
             status: true,
             decisionNote: true,
@@ -827,6 +829,7 @@ export class AdminService {
       const q = query.q;
       const abnQ = q.replace(/\s+/g, '');
       where.OR = [
+        { refCode: { contains: q, mode: 'insensitive' } },
         { legalName: { contains: q, mode: 'insensitive' } },
         { tradingName: { contains: q, mode: 'insensitive' } },
         { email: { contains: q, mode: 'insensitive' } },
@@ -857,6 +860,7 @@ export class AdminService {
         take: query.pageSize,
         select: {
           id: true,
+          refCode: true,
           type: true,
           status: true,
           legalName: true,
@@ -1762,6 +1766,8 @@ export class AdminService {
     if (query.q) {
       const q = query.q;
       where.OR = [
+        { refCode: { contains: q, mode: 'insensitive' } },
+        { poReference: { contains: q, mode: 'insensitive' } },
         { title: { contains: q, mode: 'insensitive' } },
         { receiverName: { contains: q, mode: 'insensitive' } },
         { receiverEmail: { contains: q, mode: 'insensitive' } },
@@ -1780,6 +1786,8 @@ export class AdminService {
         take: query.pageSize,
         select: {
           id: true,
+          refCode: true,
+          poReference: true,
           status: true,
           title: true,
           pricingModel: true,

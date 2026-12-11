@@ -642,6 +642,7 @@ export class JobsService {
 
   private mapJob(job: {
     id: string;
+    refCode?: string | null;
     status: JobStatus;
     pricingModel: JobPricingModel;
     title: string | null;
@@ -756,6 +757,7 @@ export class JobsService {
       (job.proposals ?? []).filter((p) => p.status === ProposalStatus.SUBMITTED).length;
     return {
       id: job.id,
+      refCode: job.refCode ?? null,
       status: job.status,
       pricingModel: job.pricingModel,
       title: job.title,

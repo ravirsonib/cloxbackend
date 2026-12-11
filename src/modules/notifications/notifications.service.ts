@@ -1,9 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
 import type { AppEnv } from '../../config/env.validation';
 import { tNotify } from '../../i18n/notify.util';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   accountTypeLabel,
   EMAIL_BRAND,
@@ -17,7 +18,58 @@ export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
   private transporter: Transporter | null = null;
 
-  constructor(private readonly config: ConfigService<AppEnv, true>) {}
+  constructor(
+    private readonly config: ConfigService<AppEnv, true>,
+    @Optional() private readonly prisma?: PrismaService,
+  ) {}
+
+  /** Resolve human-readable CLOX Job ID (`JOB-26-00017`), falling back to short UUID if DB unavailable. */
+  private async resolveJobRef(jobId: string, provided?: string | null): Promise<string> {
+    if (provided?.trim()) return provided.trim();
+    if (this.prisma && typeof this.prisma.isConnected === 'function' && this.prisma.isConnected()) {
+      try {
+        const row = await this.prisma.job.findUnique({
+          where: { id: jobId },
+          select: { refCode: true },
+        });
+        if (row?.refCode) return row.refCode;
+      } catch {
+        // Non-blocking fallback
+      }
+    }
+    return jobId.slice(0, 8);
+  }
+
+  /** Resolve human-readable CLOX Account ID (`SND-`/`CAR-`/`DRV-`/`STM-`/`BDE-`/`ADM-`) by email. */
+  private async resolveAccountRefByEmail(
+    email: string,
+    provided?: string | null,
+  ): Promise<string | null> {
+    if (provided?.trim()) return provided.trim();
+    const clean = email?.trim();
+    if (!clean) return null;
+    if (this.prisma && typeof this.prisma.isConnected === 'function' && this.prisma.isConnected()) {
+      try {
+        const admin = await this.prisma.adminUser.findUnique({
+          where: { email: clean },
+          select: { refCode: true },
+        });
+        if (admin?.refCode) return admin.refCode;
+        const user = await this.prisma.user.findUnique({
+          where: { email: clean },
+          include: {
+            driver: { select: { refCode: true } },
+            company: { select: { refCode: true } },
+          },
+        });
+        if (user?.driver?.refCode) return user.driver.refCode;
+        if (user?.company?.refCode) return user.company.refCode;
+      } catch {
+        // Non-blocking fallback
+      }
+    }
+    return null;
+  }
 
   private getTransporter(): Transporter | null {
     if (this.transporter) {
@@ -289,14 +341,17 @@ export class NotificationsService {
     to: string;
     name: string;
     accountType: 'SENDER' | 'TRANSPORT_COMPANY';
+    refCode?: string | null;
   }) {
     const typeLabel = accountTypeLabel(params.accountType);
+    const cloxId = await this.resolveAccountRefByEmail(params.to, params.refCode);
     const subject = `Welcome to CLOX — ${typeLabel}`;
     const login = this.loginCta();
     const text = [
       'Welcome to CLOX!',
       '',
       `Thank you for registering as a ${typeLabel}. Your details have been received.`,
+      ...(cloxId ? [`CLOX ID: ${cloxId}`] : []),
       `Account type: ${typeLabel}`,
       `Company / Name: ${params.name}`,
       `Email: ${params.to}`,
@@ -346,6 +401,7 @@ export class NotificationsService {
       title: 'Welcome to CLOX!',
       intro: `Thank you for registering as a ${typeLabel}. Your details have been received — sign in to continue onboarding.`,
       details: [
+        ...(cloxId ? [{ label: 'CLOX ID', value: cloxId }] : []),
         { label: 'Account type', value: typeLabel },
         { label: 'Company / Name', value: params.name },
         { label: 'Email', value: params.to },
@@ -361,12 +417,15 @@ export class NotificationsService {
     companyName: string;
     inviteUrl: string;
     expiresHours: number;
+    refCode?: string | null;
   }) {
+    const cloxId = await this.resolveAccountRefByEmail(params.to, params.refCode);
     const subject = `CLOX driver invite — ${params.companyName}`;
     const text = [
       `Hi ${params.driverName},`,
       '',
       `${params.companyName} invited you to join CLOX as a Driver.`,
+      ...(cloxId ? [`CLOX ID: ${cloxId}`] : []),
       `Account type: Driver`,
       `Accept invite: ${params.inviteUrl}`,
       `This link expires in ${params.expiresHours} hours.`,
@@ -382,6 +441,7 @@ export class NotificationsService {
       title: 'You are invited to CLOX',
       intro: `${params.companyName} invited you to join CLOX as a driver. Accept the invite to create your account.`,
       details: [
+        ...(cloxId ? [{ label: 'CLOX ID', value: cloxId }] : []),
         { label: 'Account type', value: accountTypeLabel('DRIVER') },
         { label: 'Carrier', value: params.companyName },
         { label: 'Driver name', value: params.driverName },
@@ -734,11 +794,14 @@ export class NotificationsService {
     regionCode?: string | null;
     territoryCode?: string | null;
     inviteUrl: string;
+    refCode?: string | null;
   }) {
+    const cloxId = await this.resolveAccountRefByEmail(params.to, params.refCode);
     const typeLabel = accountTypeLabel(params.role);
     const subject = `CLOX admin partner invite — ${typeLabel}`;
     const text = [
       `You are invited to join CLOX as ${typeLabel}.`,
+      ...(cloxId ? [`CLOX ID: ${cloxId}`] : []),
       params.name ? `Name: ${params.name}` : undefined,
       `Email: ${params.to}`,
       params.regionCode ? `Region: ${params.regionCode}` : undefined,
@@ -758,6 +821,7 @@ export class NotificationsService {
       title: 'You are invited to CLOX Ops',
       intro: `CLOX Super Admin invited you as ${typeLabel}. Accept the invite, complete KYB, then wait for Super approval before ops access is enabled.`,
       details: [
+        ...(cloxId ? [{ label: 'CLOX ID', value: cloxId }] : []),
         { label: 'Account type', value: typeLabel },
         ...(params.name ? [{ label: 'Name', value: params.name }] : []),
         { label: 'Email', value: params.to },
@@ -836,7 +900,9 @@ export class NotificationsService {
     to: string;
     role: string;
     name?: string | null;
+    refCode?: string | null;
   }) {
+    const cloxId = await this.resolveAccountRefByEmail(params.to, params.refCode);
     const typeLabel = accountTypeLabel(params.role);
     const login = this.loginCta();
     const subject = 'CLOX admin access approved';
@@ -859,6 +925,7 @@ export class NotificationsService {
       title: 'Your CLOX admin account is active',
       intro: `Super Admin approved your ${typeLabel} KYB. You now have scoped ops access.`,
       details: [
+        ...(cloxId ? [{ label: 'CLOX ID', value: cloxId }] : []),
         { label: 'Account type', value: typeLabel },
         ...(params.name ? [{ label: 'Name', value: params.name }] : []),
         { label: 'Email', value: params.to },
@@ -931,6 +998,8 @@ export class NotificationsService {
   async notifyJobPublishedToCarriers(params: {
     carrierEmails: string[];
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string;
     minVehicleClass: string | null;
     originRegionCode: string | null;
@@ -938,7 +1007,8 @@ export class NotificationsService {
     estimateIncGstCents: number | null;
     requiresDg: boolean;
   }) {
-    const jobLabel = params.jobTitle || params.jobId.slice(0, 8);
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
+    const jobLabel = params.jobTitle || jobRef;
     const amount =
       params.estimateIncGstCents != null
         ? `$${(params.estimateIncGstCents / 100).toFixed(2)}`
@@ -956,7 +1026,7 @@ export class NotificationsService {
         : []),
       ...(amount ? [{ label: 'Estimate (inc GST)', value: amount }] : []),
       ...(params.requiresDg ? [{ label: 'DG', value: 'Required' }] : []),
-      { label: 'Job ID', value: params.jobId },
+      { label: 'Job ID', value: jobRef },
     ];
     const nextPath = '/market';
     const emails = [...new Set(params.carrierEmails.map((e) => e.trim()).filter(Boolean))];
@@ -1004,19 +1074,22 @@ export class NotificationsService {
   async notifyProposalSubmitted(params: {
     senderEmails: string[];
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string;
     amountIncGstCents: number;
     etaMinutes: number | null;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const amount = `$${(params.amountIncGstCents / 100).toFixed(2)}`;
-    const jobLabel = params.jobTitle || params.jobId.slice(0, 8);
+    const jobLabel = params.jobTitle || jobRef;
     const details: EmailDetailRow[] = [
       { label: 'Job', value: jobLabel },
       { label: 'Bid (inc GST)', value: amount },
       ...(params.etaMinutes != null
         ? [{ label: 'ETA', value: `${params.etaMinutes} minutes` }]
         : []),
-      { label: 'Job ID', value: params.jobId },
+      { label: 'Job ID', value: jobRef },
     ];
     const nextPath = `/jobs/${params.jobId}`;
     const emails = [...new Set(params.senderEmails.map((e) => e.trim()).filter(Boolean))];
@@ -1074,14 +1147,17 @@ export class NotificationsService {
       dropAddress?: string | null;
     }>;
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string;
     amountIncGstCents: number;
     vehicleLabel: string;
     driverName: string;
     pickupAt?: Date | null;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const amount = `$${(params.amountIncGstCents / 100).toFixed(2)}`;
-    const jobLabel = params.jobTitle || params.jobId.slice(0, 8);
+    const jobLabel = params.jobTitle || jobRef;
     const pickupLabel = params.pickupAt
       ? params.pickupAt.toLocaleString('en-AU', {
           timeZone: 'Australia/Sydney',
@@ -1094,7 +1170,7 @@ export class NotificationsService {
       { label: 'Paid (inc GST)', value: amount },
       { label: 'Vehicle', value: params.vehicleLabel },
       { label: 'Driver', value: params.driverName },
-      { label: 'Job ID', value: params.jobId },
+      { label: 'Job ID', value: jobRef },
     ];
     if (pickupLabel) {
       details.splice(1, 0, { label: 'Scheduled pickup', value: pickupLabel });
@@ -1198,7 +1274,7 @@ export class NotificationsService {
           ...(receiver.dropAddress
             ? [{ label: 'Drop address', value: receiver.dropAddress }]
             : []),
-          { label: 'Job ID', value: params.jobId },
+          { label: 'Job ID', value: jobRef },
         ];
         return this.sendBranded({
           to: receiver.email,
@@ -1254,14 +1330,18 @@ export class NotificationsService {
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
+
+    jobRefCode?: string | null;
     kind: string;
     phase: string;
     reasonCode?: string | null;
     note: string;
     exceptionId: string;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Kind', value: params.kind },
       { label: 'Phase', value: params.phase },
       ...(params.reasonCode
@@ -1291,7 +1371,7 @@ export class NotificationsService {
         this.sendBranded({
           to,
           subject: 'CLOX — action required: trip exception',
-          text: `Action required: ${params.kind} on job ${params.jobTitle || params.jobId}. Open the exceptions inbox.`,
+          text: `Action required: ${params.kind} on job ${params.jobTitle || jobRef}. Open the exceptions inbox.`,
           eyebrow: 'Action required',
           title: 'Trip exception — act now',
           intro:
@@ -1317,7 +1397,7 @@ export class NotificationsService {
       senderResult = await this.sendBranded({
         to: params.senderEmail,
         subject: 'CLOX — update on your shipment',
-        text: `There is an issue on job ${params.jobTitle || params.jobId} (${params.kind}). Your carrier is handling it.`,
+        text: `There is an issue on job ${params.jobTitle || jobRef} (${params.kind}). Your carrier is handling it.`,
         eyebrow: 'Shipment update',
         title: 'Issue on your shipment',
         intro:
@@ -1354,12 +1434,16 @@ export class NotificationsService {
     senderEmail: string | null;
     jobTitle: string;
     jobId: string;
+
+    jobRefCode?: string | null;
     note: string;
     etaNote: string | null;
     exceptionId: string;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Note', value: params.note },
       ...(params.etaNote ? [{ label: 'ETA update', value: params.etaNote }] : []),
       { label: 'Exception ID', value: params.exceptionId },
@@ -1375,7 +1459,7 @@ export class NotificationsService {
         await this.sendBranded({
           to,
           subject: 'CLOX — trip continuing after issue',
-          text: `Job ${params.jobTitle || params.jobId} will continue. ${params.note}`,
+          text: `Job ${params.jobTitle || jobRef} will continue. ${params.note}`,
           eyebrow: 'Trip update',
           title: 'Repair & continue',
           intro:
@@ -1394,14 +1478,18 @@ export class NotificationsService {
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
+
+    jobRefCode?: string | null;
     kind: string;
     phase: string;
     note: string;
     automatic: boolean;
     exceptionId: string;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Kind', value: params.kind },
       { label: 'Phase', value: params.phase },
       { label: 'Escalation', value: params.automatic ? 'Automatic (SLA)' : 'Carrier requested' },
@@ -1414,7 +1502,7 @@ export class NotificationsService {
       await this.sendBranded({
         to: opsTo,
         subject: 'CLOX Ops — trip exception escalated (action)',
-        text: `Escalated exception ${params.exceptionId} on job ${params.jobTitle || params.jobId}.`,
+        text: `Escalated exception ${params.exceptionId} on job ${params.jobTitle || jobRef}.`,
         eyebrow: 'Ops action required',
         title: 'Exception escalated',
         intro: params.automatic
@@ -1437,7 +1525,7 @@ export class NotificationsService {
       await this.sendBranded({
         to,
         subject: 'CLOX — trip exception escalated',
-        text: `Exception on job ${params.jobTitle || params.jobId} was escalated to Ops.`,
+        text: `Exception on job ${params.jobTitle || jobRef} was escalated to Ops.`,
         eyebrow: 'Shipment update',
         title: 'Exception escalated',
         intro:
@@ -1455,12 +1543,16 @@ export class NotificationsService {
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
+
+    jobRefCode?: string | null;
     note: string;
     exceptionId: string;
     phase: string;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Phase', value: params.phase },
       { label: 'Note', value: params.note },
       { label: 'Exception ID', value: params.exceptionId },
@@ -1477,7 +1569,7 @@ export class NotificationsService {
         await this.sendBranded({
           to,
           subject: 'CLOX — trip released / cancelled (explicit)',
-          text: `Job ${params.jobTitle || params.jobId} was explicitly released from the exception path (not a silent marketplace swap).`,
+          text: `Job ${params.jobTitle || jobRef} was explicitly released from the exception path (not a silent marketplace swap).`,
           eyebrow: 'Explicit release',
           title: 'Trip released from exception',
           intro:
@@ -1494,6 +1586,8 @@ export class NotificationsService {
     senderEmail: string | null;
     jobTitle: string;
     jobId: string;
+
+    jobRefCode?: string | null;
     vehicleLabel: string;
     driverName: string;
     exceptionId: string;
@@ -1501,8 +1595,10 @@ export class NotificationsService {
     /** Recipient email → locale (UGC note stays verbatim). */
     localeByEmail?: Record<string, string | null | undefined>;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Proposed vehicle', value: params.vehicleLabel },
       { label: 'Proposed driver', value: params.driverName },
       { label: 'Exception ID', value: params.exceptionId },
@@ -1539,7 +1635,7 @@ export class NotificationsService {
         await this.sendBranded({
           to,
           subject,
-          text: `Job ${params.jobTitle || params.jobId}: proposed ${params.driverName} / ${params.vehicleLabel}. Sender must approve.`,
+          text: `Job ${params.jobTitle || jobRef}: proposed ${params.driverName} / ${params.vehicleLabel}. Sender must approve.`,
           eyebrow: 'Exception',
           title,
           intro,
@@ -1560,11 +1656,15 @@ export class NotificationsService {
     driverEmail: string | null;
     jobTitle: string;
     jobId: string;
+
+    jobRefCode?: string | null;
     note: string;
     exceptionId: string;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Reason', value: params.note },
       { label: 'Exception ID', value: params.exceptionId },
     ];
@@ -1581,7 +1681,7 @@ export class NotificationsService {
         await this.sendBranded({
           to,
           subject: 'CLOX — replacement rejected · job cancelled',
-          text: `Job ${params.jobTitle || params.jobId} cancelled: sender rejected the proposed replacement.`,
+          text: `Job ${params.jobTitle || jobRef} cancelled: sender rejected the proposed replacement.`,
           eyebrow: 'Exception',
           title: 'Replacement rejected',
           intro:
@@ -1605,12 +1705,16 @@ export class NotificationsService {
     receiverEmails?: string[];
     jobTitle: string;
     jobId: string;
+
+    jobRefCode?: string | null;
     vehicleLabel: string;
     driverName: string;
     exceptionId: string;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'New vehicle', value: params.vehicleLabel },
       { label: 'New driver', value: params.driverName },
       { label: 'Exception ID', value: params.exceptionId },
@@ -1646,7 +1750,7 @@ export class NotificationsService {
         await this.sendBranded({
           to,
           subject: 'CLOX — job reassigned to a replacement crew',
-          text: `Job ${params.jobTitle || params.jobId} has been reassigned to ${params.driverName} (${params.vehicleLabel}).`,
+          text: `Job ${params.jobTitle || jobRef} has been reassigned to ${params.driverName} (${params.vehicleLabel}).`,
           eyebrow: 'Trip update',
           title: 'Job reassigned',
           intro:
@@ -1661,7 +1765,8 @@ export class NotificationsService {
     }
 
     const receiverDetails: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId.slice(0, 8) },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'New vehicle', value: params.vehicleLabel },
       { label: 'New driver', value: params.driverName },
     ];
@@ -1670,7 +1775,7 @@ export class NotificationsService {
         await this.sendBranded({
           to,
           subject: 'CLOX — delivery update: job reassigned',
-          text: `Your incoming delivery (${params.jobTitle || params.jobId}) has been reassigned to ${params.driverName} (${params.vehicleLabel}). No account is needed — we will notify you again when the driver is approaching.`,
+          text: `Your incoming delivery (${params.jobTitle || jobRef}) has been reassigned to ${params.driverName} (${params.vehicleLabel}). No account is needed — we will notify you again when the driver is approaching.`,
           eyebrow: 'Delivery update',
           title: 'Delivery reassigned to a new crew',
           intro:
@@ -1687,6 +1792,8 @@ export class NotificationsService {
     senderEmails: string[];
     receiverEmail: string | null;
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string | null;
     dropSuburb: string | null;
     dropAddress: string | null;
@@ -1700,8 +1807,10 @@ export class NotificationsService {
       contentType?: string;
     } | null;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Driver', value: params.driverName || '—' },
       { label: 'Vehicle', value: params.vehicleRego || '—' },
       { label: 'Drop suburb', value: params.dropSuburb || '—' },
@@ -1735,7 +1844,7 @@ export class NotificationsService {
           to,
           subject: 'CLOX — driver approaching delivery',
           text: [
-            `${driverLabel} is approaching for job ${params.jobTitle || params.jobId} (${params.dropSuburb || 'drop'}).`,
+            `${driverLabel} is approaching for job ${params.jobTitle || jobRef} (${params.dropSuburb || 'drop'}).`,
             params.vehicleRego ? `Vehicle: ${params.vehicleRego}` : null,
             params.facePhoto ? `Driver photo attached: ${params.facePhoto.filename}` : null,
           ]
@@ -1761,12 +1870,16 @@ export class NotificationsService {
     carrierEmails: string[];
     receiverEmail: string | null;
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string | null;
     dropSuburb: string | null;
     dropAddress: string | null;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Drop suburb', value: params.dropSuburb || '—' },
       { label: 'Drop address', value: params.dropAddress || '—' },
     ];
@@ -1785,7 +1898,7 @@ export class NotificationsService {
         await this.sendBranded({
           to,
           subject: 'CLOX — driver at delivery site',
-          text: `Driver has arrived at the delivery site for job ${params.jobTitle || params.jobId}.`,
+          text: `Driver has arrived at the delivery site for job ${params.jobTitle || jobRef}.`,
           eyebrow: 'Delivery update',
           title: 'Driver at delivery site',
           intro:
@@ -1803,6 +1916,8 @@ export class NotificationsService {
     receiverEmail: string | null;
     carrierEmails?: string[];
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string | null;
     dropSuburb: string | null;
     signerName: string;
@@ -1812,8 +1927,10 @@ export class NotificationsService {
       contentType?: string;
     }>;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Drop suburb', value: params.dropSuburb || '—' },
       { label: 'Signed by', value: params.signerName },
       {
@@ -1844,7 +1961,7 @@ export class NotificationsService {
           to,
           subject: 'CLOX — delivery completed (POD attached)',
           text: [
-            `POD finalized for job ${params.jobTitle || params.jobId}, signed by ${params.signerName}.`,
+            `POD finalized for job ${params.jobTitle || jobRef}, signed by ${params.signerName}.`,
             params.attachments?.length
               ? `Attached: ${params.attachments.map((a) => a.filename).join(', ')}`
               : '',
@@ -1883,6 +2000,8 @@ export class NotificationsService {
     carrierEmails: string[];
     receiverEmail?: string | null;
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string | null;
     totalIncGstCents: number;
     taxInvoice?: {
@@ -1901,6 +2020,7 @@ export class NotificationsService {
       contentType?: string;
     } | null;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     type Attach = {
       filename: string;
       content: Buffer;
@@ -1926,7 +2046,8 @@ export class NotificationsService {
         return { sentTo: [] as string[], results: [] as unknown[] };
       }
       const details: EmailDetailRow[] = [
-        { label: 'Job', value: params.jobTitle || params.jobId },
+        { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
         ...(opts.includeTotal
           ? [
               {
@@ -1947,7 +2068,7 @@ export class NotificationsService {
             to,
             subject: opts.subject,
             text: [
-              `Trip completed for job ${params.jobTitle || params.jobId}.`,
+              `Trip completed for job ${params.jobTitle || jobRef}.`,
               `Documents attached: ${opts.attachments.map((a) => a.filename).join(', ')}.`,
             ].join('\n'),
             eyebrow: 'Trip complete',
@@ -2037,6 +2158,8 @@ export class NotificationsService {
     senderEmail: string | null;
     driverEmail: string | null;
     jobId: string;
+
+    jobRefCode?: string | null;
     jobTitle: string | null;
     kind: string;
     exceptionId: string;
@@ -2046,8 +2169,10 @@ export class NotificationsService {
       contentType?: string;
     }>;
   }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
     const details: EmailDetailRow[] = [
-      { label: 'Job', value: params.jobTitle || params.jobId },
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
       { label: 'Exception', value: params.kind },
       { label: 'Report id', value: params.exceptionId.slice(0, 8) },
     ];
@@ -2066,7 +2191,7 @@ export class NotificationsService {
         this.sendBranded({
           to,
           subject: 'CLOX — trip exception report (PDF attached)',
-          text: `Exception report generated for job ${params.jobTitle || params.jobId} (${params.kind}). PDF attached.`,
+          text: `Exception report generated for job ${params.jobTitle || jobRef} (${params.kind}). PDF attached.`,
           eyebrow: 'Exception report',
           title: 'Breakdown / exception report',
           intro:
