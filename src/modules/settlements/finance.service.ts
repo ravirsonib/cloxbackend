@@ -939,6 +939,7 @@ export class FinanceService {
             id: true,
             legalName: true,
             tradingName: true,
+            gstRegistered: true,
           },
         },
       },
@@ -1057,6 +1058,9 @@ export class FinanceService {
       }
     }
 
+    // Include paid surcharges (e.g. Gate B mass / waiting) in total gross spend.
+    totalSpendIncGstCents += surchargesSpendCents;
+
     const totalSpendExGstCents = Math.round(totalSpendIncGstCents / 1.1);
     const totalGstCents = totalSpendIncGstCents - totalSpendExGstCents;
 
@@ -1082,6 +1086,7 @@ export class FinanceService {
 
     return {
       companyName: user?.company?.tradingName || user?.company?.legalName || 'Sender',
+      gstRegistered: Boolean(user?.company?.gstRegistered),
       summary: {
         totalSpendIncGstCents,
         totalSpendExGstCents,

@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
+import { z } from 'zod';
 import {
   AdminRole,
   AppRole,
@@ -32,6 +33,20 @@ import {
   SettlementCyclesService,
 } from './settlement-cycles.service';
 import { ReconciliationService } from './reconciliation.service';
+
+const listCyclesQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+const runDisbursementSchema = z
+  .object({
+    cycleId: z.string().uuid().optional(),
+    dryRun: z.boolean().optional(),
+    notes: z.string().max(1000).optional(),
+  })
+  .optional()
+  .default({});
 
 @ApiTags('settlements')
 @Controller('settlements')
@@ -211,13 +226,13 @@ export class SettlementsController {
   @Roles(AdminRole.SUPER_ADMIN, AdminRole.STATE_MASTER)
   @ApiOperation({ summary: 'List fortnightly settlement cycles' })
   listCycles(
-    @Query('page') pageRaw?: string,
-    @Query('limit') limitRaw?: string,
+    @Query(new ZodValidationPipe(listCyclesQuerySchema))
+    query: { page?: number; limit?: number },
   ) {
     if (!this.cyclesService) throw new Error('SettlementCyclesService unavailable');
     return this.cyclesService.listCycles({
-      page: pageRaw ? Number(pageRaw) : undefined,
-      limit: limitRaw ? Number(limitRaw) : undefined,
+      page: query.page,
+      limit: query.limit,
     });
   }
 
@@ -251,7 +266,8 @@ export class SettlementsController {
   })
   runDisbursement(
     @CurrentPrincipal() principal: AuthenticatedPrincipal,
-    @Body() input?: RunDisbursementInput,
+    @Body(new ZodValidationPipe(runDisbursementSchema))
+    input: RunDisbursementInput,
   ) {
     if (!this.cyclesService) throw new Error('SettlementCyclesService unavailable');
     return this.cyclesService.runDisbursement(principal, input);
