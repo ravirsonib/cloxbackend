@@ -284,7 +284,7 @@ export class DriverService {
     return {
       email: driver.user.email,
       companyName: driver.company?.legalName ?? 'Unknown company',
-      message: 'Invite accepted — request OTP to sign in, then complete licence + NHVR',
+      message: 'Invite accepted — request OTP to sign in, then complete licence & safety acknowledgement',
       next: 'otp_login',
     };
   }

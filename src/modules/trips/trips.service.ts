@@ -2664,12 +2664,12 @@ export class TripsService {
     const ref = `EWD-${trip.jobId.slice(0, 8).toUpperCase()}`;
 
     return buildBrandedPdf({
-      documentTitle: 'Electronic Work Diary (Trip EWD)',
+      documentTitle: 'Trip Work & Rest Log',
       subtitle: `${ref} | ${completedDate} | Standard Hours Solo`,
       headerRef: `${ref} | Trip ${trip.id.slice(0, 8)}`,
       logo: loadCloxLogoBuffer(),
       footerNote:
-        'CLOX | Electronic Work Diary v1.0 | Append-only fatigue & work/rest log',
+        'CLOX | Work & Rest Log | Internal fatigue & work/rest record - not an accredited EWD',
       sections: [
         {
           title: 'Trip & Route Classification',

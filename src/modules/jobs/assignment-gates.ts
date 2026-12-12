@@ -58,7 +58,7 @@ export function evaluateDriverLicenceFields(
     return {
       ok: false,
       code: 'NHVR_REQUIRED',
-      message: 'Driver NHVR acknowledgement required',
+      message: 'Driver heavy vehicle safety acknowledgement required',
     };
   }
   if (!licenceCoversVehicleClass(driver.licenceClass, vehicleClass, minLicenceMap)) {
