@@ -29,7 +29,7 @@ export const manualRecordSchema = z.object({
 export type ManualRecordInput = z.infer<typeof manualRecordSchema>;
 
 export const SCHEDULE_A_STATUTORY_DECLARATION =
-  'I declare that the records in this Electronic Work Diary are a true and correct record of my work and rest hours under the Heavy Vehicle National Law. I understand that giving false or misleading information is a serious offence under section 701 of the HVNL with heavy penalties.';
+  'I declare that the records in this Work & Rest Diary are a true and correct record of my work and rest hours.';
 
 export const signDailySheetSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date format must be YYYY-MM-DD'),

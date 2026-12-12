@@ -2704,7 +2704,7 @@ export class TripsService {
           title: 'Record Notice',
           paragraphs: [
             'This Trip EWD record is generated for journeys exceeding 100 km or crossing state/territory borders.',
-            'Electronic Work Diary records are retained in immutable append-only storage for 28-day roadside review and 3-year auditability.',
+            'Work & rest log records are retained in append-only storage for internal review and 3-year auditability. Drivers must continue to maintain an official written or approved work diary where required by law.',
           ],
         },
       ],
