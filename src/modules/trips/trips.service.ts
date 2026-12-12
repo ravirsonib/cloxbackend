@@ -79,6 +79,8 @@ import {
 } from './geofence.util';
 import {
   buildBrandedPdf,
+  formatPdfEnumLabel,
+  formatPdfPricingModel,
   loadCloxLogoBuffer,
   type BrandedPdfImage,
 } from './branded-pdf.util';
@@ -1078,6 +1080,46 @@ export class TripsService {
       } else {
         storageKey = progress.signaturePdfStorageKey;
         filename = `CLOX-signature-${jobStopId.slice(0, 8)}.pdf`;
+      }
+    }
+
+    if (
+      trip.status === TripStatus.COMPLETED &&
+      (kind === 'tax-invoice' || kind === 'run-sheet' || kind === 'ewd')
+    ) {
+      let fileMissing = !storageKey;
+      if (
+        !fileMissing &&
+        storageKey &&
+        !storageKey.includes('..') &&
+        storageKey.startsWith(`trips/${trip.id}/`)
+      ) {
+        try {
+          await access(join(this.storageRoot(), storageKey));
+        } catch {
+          fileMissing = true;
+        }
+      }
+      if (fileMissing) {
+        try {
+          const actorUserId = principal.kind === 'user' ? principal.id : undefined;
+          const regenerated = await this.generateCompletionDocuments(
+            trip.id,
+            actorUserId,
+            { forceRegenerate: true, sendEmail: false },
+          );
+          if (regenerated) {
+            if (kind === 'tax-invoice') storageKey = regenerated.taxInvoiceStorageKey;
+            else if (kind === 'run-sheet') storageKey = regenerated.runSheetStorageKey;
+            else if (kind === 'ewd') storageKey = regenerated.ewdStorageKey;
+          }
+        } catch (err) {
+          this.logger.warn(
+            `On-demand ${kind} regeneration failed for trip ${trip.id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
       }
     }
 
@@ -2384,11 +2426,13 @@ export class TripsService {
             { label: 'Job ID', value: trip.jobId },
             {
               label: isHourly ? 'Pattern' : 'Pricing model',
-              value: isHourly ? trip.job.hourlyPattern || 'HOURLY' : 'PER_KM',
+              value: isHourly
+                ? formatPdfEnumLabel(trip.job.hourlyPattern || 'HOURLY')
+                : formatPdfPricingModel(trip.job.pricingModel),
             },
             {
               label: 'Site access',
-              value: `${trip.job.siteManeuverability || '-'} / ${trip.job.siteFacility || '-'}`,
+              value: `${formatPdfEnumLabel(trip.job.siteManeuverability)} / ${formatPdfEnumLabel(trip.job.siteFacility)}`,
             },
           ],
         },
@@ -2668,7 +2712,15 @@ export class TripsService {
   }
 
   /** M10 Phase D — tax invoice + hourly run sheet / Trip EWD after COMPLETED. */
-  private async generateCompletionDocuments(tripId: string, actorUserId?: string) {
+  private async generateCompletionDocuments(
+    tripId: string,
+    actorUserId?: string,
+    options?: { forceRegenerate?: boolean; sendEmail?: boolean },
+  ): Promise<{
+    taxInvoiceStorageKey: string;
+    runSheetStorageKey: string | null;
+    ewdStorageKey: string | null;
+  } | null> {
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       include: {
@@ -2719,8 +2771,8 @@ export class TripsService {
         },
       },
     });
-    if (!trip || trip.status !== TripStatus.COMPLETED) return;
-    if (trip.taxInvoiceStorageKey) return;
+    if (!trip || trip.status !== TripStatus.COMPLETED) return null;
+    if (trip.taxInvoiceStorageKey && !options?.forceRegenerate) return null;
 
     const proposal = trip.assignment?.proposal;
     const paidSurcharges = trip.surcharges.filter(
@@ -2854,7 +2906,15 @@ export class TripsService {
             { label: 'Invoice ref', value: invoiceRef },
             { label: 'Job', value: trip.job.title || trip.jobId },
             { label: 'Date', value: completedDate },
-            { label: 'Pricing model', value: trip.job.pricingModel },
+            { label: 'Pricing model', value: formatPdfPricingModel(trip.job.pricingModel) },
+            ...(trip.job.routeDistanceKm != null
+              ? [
+                  {
+                    label: 'Distance',
+                    value: `${Number(trip.job.routeDistanceKm).toFixed(1)} km`,
+                  },
+                ]
+              : []),
             {
               label: 'CLOX platform fee',
               value:
@@ -2978,6 +3038,16 @@ export class TripsService {
       });
     }
 
+    const generated = {
+      taxInvoiceStorageKey: invoiceArtifact.storageKey,
+      runSheetStorageKey: runSheetKey,
+      ewdStorageKey: ewdKey,
+    };
+
+    if (options?.sendEmail === false) {
+      return generated;
+    }
+
     const senderEmails = [
       ...(sender?.users.map((u) => u.email) ?? []),
       ...(sender?.email ? [sender.email] : []),
@@ -3028,6 +3098,7 @@ export class TripsService {
         : null,
       pod: podAttachment,
     });
+    return generated;
   }
 
   async postLocation(
@@ -4476,6 +4547,20 @@ export class TripsService {
       buffer: signaturePdf,
     });
 
+    const pickupStop = trip.job.stops.find((s) => s.stopType === 'PICKUP') ?? null;
+    const pickupAddress = pickupStop
+      ? [pickupStop.addressLine, pickupStop.suburb, pickupStop.state, pickupStop.postcode]
+          .filter(Boolean)
+          .join(', ')
+      : null;
+    const podDistanceKm =
+      trip.job.routeDistanceKm != null ? Number(trip.job.routeDistanceKm) : null;
+    const podVehicleRego = trip.assignment?.vehicle?.registration || null;
+    const podDeadWeightKg =
+      trip.job.deadWeightKg != null && Number(trip.job.deadWeightKg) > 0
+        ? Number(trip.job.deadWeightKg)
+        : null;
+
     const podPdf = await buildBrandedPdf({
       documentTitle: 'Proof of Delivery',
       subtitle: `Job ${jobRef} | ${parties.dropSuburb || 'drop'} | Finalized ${finalizedAtLabel}`,
@@ -4487,11 +4572,19 @@ export class TripsService {
           title: 'Delivery details',
           rows: [
             { label: 'Job', value: jobDisplay },
+            ...(pickupAddress ? [{ label: 'Pickup address', value: pickupAddress }] : []),
             {
               label: 'Drop address',
               value: parties.dropAddress || parties.dropSuburb || '-',
             },
+            ...(podDistanceKm != null
+              ? [{ label: 'Distance', value: `${podDistanceKm.toFixed(1)} km` }]
+              : []),
+            ...(podDeadWeightKg != null
+              ? [{ label: 'Cargo weight', value: `${podDeadWeightKg.toLocaleString('en-AU')} kg` }]
+              : []),
             { label: 'Carrier', value: parties.carrierName },
+            ...(podVehicleRego ? [{ label: 'Vehicle rego', value: podVehicleRego }] : []),
             { label: 'Driver', value: parties.driverName },
             {
               label: 'Goods photos',

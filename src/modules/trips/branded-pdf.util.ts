@@ -82,17 +82,54 @@ function contentBottom() {
   return PAGE.height - FOOTER_ZONE - 8;
 }
 
-/** Helvetica cannot paint many Unicode glyphs — normalize for PDFKit. */
+/** Helvetica (WinAnsi) cannot paint many Unicode glyphs — normalize for PDFKit. */
 export function pdfSafeText(value: string): string {
   return value
+    .replace(/\s*\u2192\s*/g, ' to ') // right arrow →
+    .replace(/\s*\u2190\s*/g, ' from ') // left arrow ←
     .replace(/\s*\u00b7\s*/g, ' | ') // middle dot
     .replace(/\u2022/g, '-') // bullet
-    .replace(/[\u2013\u2014]/g, '-') // en/em dash
+    .replace(/[\u2013\u2014\u2212]/g, '-') // en/em dash, Unicode minus
+    .replace(/\u00d7/g, 'x') // multiplication sign ×
+    .replace(/\u2248/g, '~') // approx ≈
+    .replace(/[\u2713\u2714]/g, 'OK') // checkmarks
+    .replace(/[\u2717\u2718]/g, 'X') // cross marks
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .replace(/\u2026/g, '...')
     .replace(/\u00a0/g, ' ')
     .replace(/\u2011/g, '-');
+}
+
+export function formatPdfPricingModel(model?: string | null): string {
+  if (!model) return '-';
+  if (model === 'PER_KM') return 'Per-km';
+  if (model === 'HOURLY') return 'Hourly';
+  return formatPdfEnumLabel(model);
+}
+
+export function formatPdfEnumLabel(value?: string | null): string {
+  if (!value) return '-';
+  return value
+    .toLowerCase()
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+export function formatPdfAuDateTime(d: Date): string {
+  const formatted = new Intl.DateTimeFormat('en-AU', {
+    timeZone: 'Australia/Sydney',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(d);
+  return `${formatted} AEST`;
 }
 
 /** Resolve default CLOX light logo from api/assets/brand (monorepo layout). */

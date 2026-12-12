@@ -1,4 +1,10 @@
-import { buildBrandedPdf, loadCloxLogoBuffer, pdfSafeText } from './branded-pdf.util';
+import {
+  buildBrandedPdf,
+  formatPdfEnumLabel,
+  formatPdfPricingModel,
+  loadCloxLogoBuffer,
+  pdfSafeText,
+} from './branded-pdf.util';
 
 /** 1x1 PNG */
 const TINY_PNG = Buffer.from(
@@ -18,10 +24,21 @@ function countPdfPages(buf: Buffer): number {
 }
 
 describe('pdfSafeText', () => {
-  it('replaces middle dots and curly quotes for Helvetica', () => {
+  it('replaces middle dots, arrows, and curly quotes for Helvetica', () => {
     expect(pdfSafeText('CLOX · Confidential')).toBe('CLOX | Confidential');
+    expect(pdfSafeText('Melbourne → Tullamarine · PER_KM · 1500kg')).toBe(
+      'Melbourne to Tullamarine | PER_KM | 1500kg',
+    );
     expect(pdfSafeText('driver’s')).toBe("driver's");
     expect(pdfSafeText('wait…')).toBe('wait...');
+    expect(pdfSafeText('120×80×80 −5kg')).toBe('120x80x80 -5kg');
+  });
+
+  it('formats pricing models and enum labels cleanly for PDFs', () => {
+    expect(formatPdfPricingModel('PER_KM')).toBe('Per-km');
+    expect(formatPdfPricingModel('HOURLY')).toBe('Hourly');
+    expect(formatPdfEnumLabel('STANDARD_INDUSTRIAL')).toBe('Standard Industrial');
+    expect(formatPdfEnumLabel('GROUND_LEVEL')).toBe('Ground Level');
   });
 });
 

@@ -52,6 +52,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentsService } from '../payments/payments.service';
 import {
   buildBrandedPdf,
+  formatPdfAuDateTime,
   loadCloxLogoBuffer,
 } from '../trips/branded-pdf.util';
 import { writeTripArtifact } from '../trips/pod-artifacts.util';
@@ -1976,7 +1977,7 @@ export class ExceptionsService {
             { label: 'Job', value: params.jobTitle || exception.jobId },
             { label: 'Kind', value: exception.kind },
             { label: 'Phase', value: exception.phase },
-            { label: 'Opened', value: exception.openedAt.toISOString() },
+            { label: 'Opened', value: formatPdfAuDateTime(exception.openedAt) },
             { label: 'Driver', value: params.driverName },
             { label: 'Carrier', value: params.carrierLegalName },
             {
