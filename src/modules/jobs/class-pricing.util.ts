@@ -69,22 +69,31 @@ export function resolveClassRates(
   };
 }
 
+export function applyGstCents(exGstCents: number, gstPercent: number = 10): number {
+  const rate = Number.isFinite(gstPercent) && gstPercent > 0 ? gstPercent : 0;
+  return Math.round(Math.max(0, exGstCents) * (1 + rate / 100));
+}
+
 export function quotePerKmIncGstCents(
   rates: ResolvedClassRates,
   distanceKm: number,
   globalHardFloorCents: number,
+  gstPercent: number = 10,
 ): number {
   const fromRate = Math.round(distanceKm * rates.perKmRateCents);
-  return Math.max(globalHardFloorCents, rates.perKmMinBaseCents, fromRate);
+  const exGst = Math.max(globalHardFloorCents, rates.perKmMinBaseCents, fromRate);
+  return applyGstCents(exGst, gstPercent);
 }
 
 export function quoteHourlyIncGstCents(
   rates: ResolvedClassRates,
   billableHours: number,
   globalHardFloorCents: number,
+  gstPercent: number = 10,
 ): number {
   const fromRate = Math.round(billableHours * rates.hourlyRateCents);
-  return Math.max(globalHardFloorCents, rates.hourlyMinBaseCents, fromRate);
+  const exGst = Math.max(globalHardFloorCents, rates.hourlyMinBaseCents, fromRate);
+  return applyGstCents(exGst, gstPercent);
 }
 
 export function quoteForModel(params: {
@@ -94,19 +103,27 @@ export function quoteForModel(params: {
   billableHours: number | null | undefined;
   hourlyMinFloorHours: number;
   globalHardFloorCents: number;
+  gstPercent?: number;
 }): number {
+  const gstPercent = params.gstPercent ?? 10;
   if (params.pricingModel === 'PER_KM') {
     return quotePerKmIncGstCents(
       params.rates,
       params.distanceKm,
       params.globalHardFloorCents,
+      gstPercent,
     );
   }
   const hours = params.billableHours ?? params.hourlyMinFloorHours;
-  return quoteHourlyIncGstCents(params.rates, hours, params.globalHardFloorCents);
+  return quoteHourlyIncGstCents(
+    params.rates,
+    hours,
+    params.globalHardFloorCents,
+    gstPercent,
+  );
 }
 
-/** Next larger active class by rank (for sender estimate range). */
+/** Next larger active class by rank (fallback when custom class lacks guidance bounds). */
 export function nextLargerClass(
   classes: readonly VehicleClassSpec[],
   classCode: string,
@@ -129,10 +146,61 @@ export function estimateRangeIncGstCents(params: {
 }): { minIncGstCents: number; maxIncGstCents: number; maxClassCode: string | null } {
   const row = params.classes.find((c) => c.code === params.pricingClass);
   const rates = resolveClassRates(params.pricingClass, row, params.legacy);
+  const gstPercent = params.legacy.gstPercent;
   const globalFloor =
     params.pricingModel === 'HOURLY'
       ? params.legacy.hourlyMinBaseCents
       : params.legacy.perKmMinBaseCents;
+
+  // Prefer the selected vehicle class's own market guidance min–max (from docs/product/vehicle-type-average-pricing.md).
+  if (
+    params.pricingModel === 'PER_KM' &&
+    rates.perKmGuidanceMinCents != null &&
+    rates.perKmGuidanceMaxCents != null &&
+    rates.perKmGuidanceMaxCents >= rates.perKmGuidanceMinCents
+  ) {
+    const minEx = Math.max(
+      globalFloor,
+      rates.perKmGuidanceMinCents * 20,
+      Math.round(params.distanceKm * rates.perKmGuidanceMinCents),
+    );
+    const maxEx = Math.max(
+      globalFloor,
+      rates.perKmGuidanceMaxCents * 20,
+      Math.round(params.distanceKm * rates.perKmGuidanceMaxCents),
+    );
+    return {
+      minIncGstCents: applyGstCents(minEx, gstPercent),
+      maxIncGstCents: applyGstCents(maxEx, gstPercent),
+      maxClassCode: rates.classCode,
+    };
+  }
+
+  if (
+    params.pricingModel === 'HOURLY' &&
+    rates.hourlyGuidanceMinCents != null &&
+    rates.hourlyGuidanceMaxCents != null &&
+    rates.hourlyGuidanceMaxCents >= rates.hourlyGuidanceMinCents
+  ) {
+    const hours = params.billableHours ?? params.legacy.hourlyMinFloorHours;
+    const minEx = Math.max(
+      globalFloor,
+      rates.hourlyGuidanceMinCents * params.legacy.hourlyMinFloorHours,
+      Math.round(hours * rates.hourlyGuidanceMinCents),
+    );
+    const maxEx = Math.max(
+      globalFloor,
+      rates.hourlyGuidanceMaxCents * params.legacy.hourlyMinFloorHours,
+      Math.round(hours * rates.hourlyGuidanceMaxCents),
+    );
+    return {
+      minIncGstCents: applyGstCents(minEx, gstPercent),
+      maxIncGstCents: applyGstCents(maxEx, gstPercent),
+      maxClassCode: rates.classCode,
+    };
+  }
+
+  // Fallback for custom classes without configured guidance bounds.
   const minInc = quoteForModel({
     pricingModel: params.pricingModel,
     rates,
@@ -140,6 +208,7 @@ export function estimateRangeIncGstCents(params: {
     billableHours: params.billableHours,
     hourlyMinFloorHours: params.legacy.hourlyMinFloorHours,
     globalHardFloorCents: globalFloor,
+    gstPercent,
   });
 
   const larger = nextLargerClass(params.classes, params.pricingClass);
@@ -154,6 +223,7 @@ export function estimateRangeIncGstCents(params: {
     billableHours: params.billableHours,
     hourlyMinFloorHours: params.legacy.hourlyMinFloorHours,
     globalHardFloorCents: globalFloor,
+    gstPercent,
   });
   return {
     minIncGstCents: Math.min(minInc, maxInc),

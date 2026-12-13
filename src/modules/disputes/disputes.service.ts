@@ -1,3 +1,4 @@
+import { randomInt } from 'crypto';
 import {
   BadRequestException,
   ForbiddenException,
@@ -75,9 +76,16 @@ export class DisputesService {
       }
     }
 
-    // Generate human-friendly dispute number: D-8801, D-8802, etc.
+    // Generate collision-safe human-friendly dispute number (avoids concurrent count() races)
     const count = await this.prisma.dispute.count();
-    const disputeNumber = `D-${8800 + count + 1}`;
+    let disputeNumber = `D-${8800 + count + 1}`;
+    const existingNumber = await this.prisma.dispute.findUnique({
+      where: { disputeNumber },
+      select: { id: true },
+    });
+    if (existingNumber) {
+      disputeNumber = `D-${Date.now().toString().slice(-5)}${randomInt(10, 99)}`;
+    }
 
     const disputedAmountCents =
       input.disputedAmountCents ?? surcharge?.amountIncGstCents ?? null;
@@ -280,6 +288,7 @@ export class DisputesService {
     }
 
     const dispute = await this.getById(principal, id);
+    this.assertDisputeMutable(dispute);
 
     const contactedSender = input.contactedSender ?? dispute.contactedSender;
     const contactedCarrier = input.contactedCarrier ?? dispute.contactedCarrier;
@@ -331,6 +340,7 @@ export class DisputesService {
    */
   async escalate(principal: AuthenticatedPrincipal, id: string, input: EscalateDisputeInput) {
     const dispute = await this.getById(principal, id);
+    this.assertDisputeMutable(dispute);
 
     const settings = await this.prisma.platformSettings?.findUnique?.({
       where: { id: 'default' },
@@ -404,6 +414,7 @@ export class DisputesService {
     }
 
     const dispute = await this.getById(principal, id);
+    this.assertDisputeMutable(dispute);
 
     const targetAdmin = await this.prisma.adminUser.findUnique({
       where: { id: input.adminUserId },
@@ -444,6 +455,7 @@ export class DisputesService {
     }
 
     const dispute = await this.getById(principal, id);
+    this.assertDisputeMutable(dispute);
 
     // State Master cannot resolve disputes escalated to Super Admin
     if (
@@ -522,6 +534,7 @@ export class DisputesService {
     }
 
     const dispute = await this.getById(principal, id);
+    this.assertDisputeMutable(dispute);
 
     const triageNotes = input.notes
       ? dispute.triageNotes
@@ -551,6 +564,17 @@ export class DisputesService {
   }
 
   // ─── Scoping & Access Helpers ───────────────────────────────────────────────
+
+  private assertDisputeMutable(dispute: { status: string; disputeNumber?: string | null }) {
+    if (
+      dispute.status === DisputeStatus.RESOLVED ||
+      dispute.status === DisputeStatus.CLOSED
+    ) {
+      throw new BadRequestException(
+        `Dispute ${dispute.disputeNumber ?? ''} is already ${dispute.status.toLowerCase()} and cannot be modified`.trim(),
+      );
+    }
+  }
 
   private async buildScopedWhere(
     principal: AuthenticatedPrincipal,
@@ -612,7 +636,11 @@ export class DisputesService {
         where: { id: principal.id },
         select: { companyId: true },
       });
-      where.companyId = user?.companyId ?? '__NONE__';
+      const cid = user?.companyId ?? '__NONE__';
+      where.AND = [
+        ...(Array.isArray(where.AND) ? where.AND : []),
+        { OR: [{ companyId: cid }, { job: { senderCompanyId: cid } }] },
+      ];
       return where;
     }
 
@@ -662,8 +690,10 @@ export class DisputesService {
         where: { id: principal.id },
         select: { companyId: true },
       });
-      if (dispute.companyId !== user?.companyId) {
-        throw new ForbiddenException('Cannot access disputes opened by other companies');
+      const isOpener = dispute.companyId === user?.companyId;
+      const isJobSender = dispute.job?.senderCompanyId === user?.companyId;
+      if (!isOpener && !isJobSender) {
+        throw new ForbiddenException('Cannot access disputes for other companies');
       }
       return;
     }

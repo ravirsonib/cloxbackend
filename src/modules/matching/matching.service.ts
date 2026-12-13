@@ -62,7 +62,7 @@ import {
   proposalBaseFromTargetCarrierNet,
   type SenderPlatformFeeMode,
 } from '../settlements/revenue-split.types';
-import { carrierMatchesJob } from './matching.eligibility';
+import { evaluateCarrierJobMatch } from './matching.eligibility';
 import { resolveProposalMinBaseCents } from './proposal-min-base.util';
 
 @Injectable()
@@ -335,7 +335,12 @@ export class MatchingService {
     });
 
     const vehicleClasses = await this.getActiveVehicleClasses();
-    const visible = jobs.filter((j) => carrierMatchesJob(company, j, vehicleClasses));
+    const evaluated = jobs
+      .map((j) => ({ job: j, match: evaluateCarrierJobMatch(company, j, vehicleClasses) }))
+      .filter((entry) => entry.match.eligible || entry.match.nearMatch)
+      .sort((a, b) => Number(b.match.eligible) - Number(a.match.eligible));
+    const visible = evaluated.map((e) => e.job);
+    const matchByJobId = new Map(evaluated.map((e) => [e.job.id, e.match]));
     const reliabilityScore = company.reliabilityScore ?? 100;
     const reliabilityTier =
       reliabilityScore >= 90
@@ -455,6 +460,8 @@ export class MatchingService {
           id: j.id,
           title: j.title,
           status: j.status,
+          matchStatus: matchByJobId.get(j.id)?.eligible ? ('READY' as const) : ('NEAR_MATCH' as const),
+          nearMatchReason: matchByJobId.get(j.id)?.nearMatchReason ?? null,
           pricingModel: j.pricingModel,
           minVehicleClass: j.minVehicleClass,
           requiresDg: j.requiresDg,
@@ -488,12 +495,12 @@ export class MatchingService {
           minBidIncGstCents,
           /** Carrier-facing minimum payout (net). */
           minBidNetToCarrierCents,
-          rateFloorVersionId: j.rateFloorVersionId ?? j.rateFloorVersion?.id ?? null,
-          rateFloorVersionLabel: j.rateFloorVersion?.label ?? null,
           siteManeuverability: j.siteManeuverability,
           siteFacility: j.siteFacility,
           hasSiteInduction: Boolean(
-            j.siteInductionUrl || j.stops.some((s) => Boolean(s.siteInductionUrl)),
+            j.requiresSiteInduction ||
+              j.siteInductionUrl ||
+              j.stops.some((s) => Boolean(s.siteInductionUrl)),
           ),
           siteInductionMode: j.siteInductionMode ?? 'REQUIRED_AFTER_AWARD',
           isShortlisted: j.proposals.some((p) => Boolean((p as { shortlistedAt?: Date | null }).shortlistedAt)),
@@ -581,7 +588,11 @@ export class MatchingService {
     const job = await this.jobsService.assertJobOpenForBidding(input.jobId);
     const vehicleClasses = await this.getActiveVehicleClasses();
 
-    if (!carrierMatchesJob(company, job, vehicleClasses)) {
+    if (
+      !evaluateCarrierJobMatch(company, job, vehicleClasses, new Date(), {
+        skipEquipmentAndDriver: true,
+      }).eligible
+    ) {
       throw new ForbiddenException({
         message: 'Job not eligible for this carrier (region / DG / REEFER / OVERSIZE / vehicle class)',
         code: 'JOB_NOT_ELIGIBLE',

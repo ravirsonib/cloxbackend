@@ -1920,6 +1920,7 @@ export const jobCreateSchema = z
       'CRANE',
       'OTHER',
     ]),
+    requiresSiteInduction: z.boolean().optional(),
     siteInductionUrl: z
       .preprocess(
         (v) => (typeof v === 'string' && v.trim() === '' ? null : typeof v === 'string' ? v.trim() : v),
@@ -2033,8 +2034,18 @@ export const jobRouteEstimateSchema = z
     stops: z.array(jobStopSchema).min(2).max(50),
     /** Optional class for class-based estimate preview (defaults to lowest-rank active class). */
     vehicleClass: vehicleClassField.optional(),
-    /** Optional Dangerous Goods flag so Valhalla routes avoid DG-restricted tunnels. */
+    /** Optional Dangerous Goods flag so Valhalla routes avoid DG-restricted tunnels and floor applies DG loading. */
     requiresDg: z.boolean().optional(),
+    /** Optional pickup timestamp (ISO) so preview applies after-hours / weekend labour loading. */
+    pickupAt: z.string().max(40).optional().nullable(),
+    /** Optional body code (e.g. REEFER, TAUTLINER, FLATBED) for rate-floor parity with createJob. */
+    bodyCode: z.string().max(40).optional().nullable(),
+    requiresReefer: z.boolean().optional(),
+    requiresMezzanineFloor: z.boolean().optional(),
+    isBackhaul: z.boolean().optional(),
+    /** Optional estimated loading/unloading durations (minutes) factored into HOURLY billable hours. */
+    loadingMinutes: z.number().int().min(0).max(480).optional(),
+    unloadingMinutes: z.number().int().min(0).max(480).optional(),
   })
   .superRefine((val, ctx) => {
     refineJobStops(val, ctx);

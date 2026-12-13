@@ -1090,20 +1090,74 @@ export class ComplianceService {
         where: { caseId },
         data: { status: ComplianceDocStatus.APPROVED, reviewedAt: new Date() },
       });
-      await tx.vehicle.updateMany({
-        where: {
+      if (typeof tx.vehicle?.findMany === 'function') {
+        const pendingVehicles = await tx.vehicle.findMany({
+          where: {
+            companyId: complianceCase.companyId,
+            status: VehicleStatus.PENDING_REVIEW,
+          },
+          select: { id: true },
+        });
+        const readyVehicleIds = await this.resolveReadyVehicleIds(tx, {
+          caseId,
           companyId: complianceCase.companyId,
-          status: VehicleStatus.PENDING_REVIEW,
-        },
-        data: { status: VehicleStatus.ACTIVE },
-      });
-      await tx.driver.updateMany({
-        where: {
-          companyId: complianceCase.companyId,
-          status: DriverStatus.PENDING_REVIEW,
-        },
-        data: { status: DriverStatus.ACTIVE },
-      });
+          vehicleIds: pendingVehicles.map((v) => v.id),
+          caseDocuments: complianceCase.documents,
+          approvedDocMatcher: () => true,
+        });
+        if (readyVehicleIds.length > 0) {
+          await tx.vehicle.updateMany({
+            where: {
+              id: { in: readyVehicleIds },
+              companyId: complianceCase.companyId,
+              status: VehicleStatus.PENDING_REVIEW,
+            },
+            data: { status: VehicleStatus.ACTIVE },
+          });
+        }
+      } else {
+        await tx.vehicle.updateMany({
+          where: {
+            companyId: complianceCase.companyId,
+            status: VehicleStatus.PENDING_REVIEW,
+          },
+          data: { status: VehicleStatus.ACTIVE },
+        });
+      }
+
+      if (typeof tx.driver?.findMany === 'function') {
+        const pendingDrivers = await tx.driver.findMany({
+          where: {
+            companyId: complianceCase.companyId,
+            status: DriverStatus.PENDING_REVIEW,
+          },
+          select: { id: true },
+        });
+        const readyDriverIds = await this.resolveReadyDriverIds(tx, {
+          caseId,
+          driverIds: pendingDrivers.map((d) => d.id),
+          caseDocuments: complianceCase.documents,
+          approvedDocMatcher: () => true,
+        });
+        if (readyDriverIds.length > 0) {
+          await tx.driver.updateMany({
+            where: {
+              id: { in: readyDriverIds },
+              companyId: complianceCase.companyId,
+              status: DriverStatus.PENDING_REVIEW,
+            },
+            data: { status: DriverStatus.ACTIVE },
+          });
+        }
+      } else {
+        await tx.driver.updateMany({
+          where: {
+            companyId: complianceCase.companyId,
+            status: DriverStatus.PENDING_REVIEW,
+          },
+          data: { status: DriverStatus.ACTIVE },
+        });
+      }
       if (!statusUnchanged) {
         await tx.company.update({
           where: { id: complianceCase.companyId },
@@ -1777,10 +1831,16 @@ export class ComplianceService {
     return { id: caseId, status: ComplianceCaseStatus.ESCALATED };
   }
 
-  /** Hourly: mark expired docs + suspend vehicle/company when RWC/insurance lapses. */
+  /** Hourly: mark expired docs + suspend driver/vehicle/company when licence/RWC/insurance lapses. */
   async runExpiryWatchdog() {
     if (!this.prisma.isConnected()) {
-      return { scanned: 0, expired: 0, suspendedCompanies: 0, suspendedVehicles: 0 };
+      return {
+        scanned: 0,
+        expired: 0,
+        suspendedCompanies: 0,
+        suspendedVehicles: 0,
+        suspendedDrivers: 0,
+      };
     }
 
     const now = new Date();
@@ -1793,6 +1853,7 @@ export class ComplianceService {
 
     let suspendedVehicles = 0;
     let suspendedCompanies = 0;
+    let suspendedDrivers = 0;
 
     for (const doc of expiredDocs) {
       await this.prisma.complianceDocument.update({
@@ -1807,7 +1868,25 @@ export class ComplianceService {
         metadata: { docType: doc.docType, expiresAt: doc.expiresAt },
       });
 
-      if (doc.vehicleId && doc.docType === ComplianceDocType.RWC) {
+      if (doc.driverId && doc.docType === ComplianceDocType.DRIVER_LICENCE) {
+        const driver = await this.prisma.driver.findUnique({
+          where: { id: doc.driverId },
+          select: { id: true, status: true },
+        });
+        if (driver && driver.status === DriverStatus.ACTIVE) {
+          await this.prisma.driver.update({
+            where: { id: driver.id },
+            data: { status: DriverStatus.SUSPENDED },
+          });
+          await this.audit.recordPlatform({
+            action: AuditAction.COMPLIANCE_DOC_EXPIRED,
+            entityType: 'Driver',
+            entityId: driver.id,
+            metadata: { reason: 'driver_licence_expired', docId: doc.id },
+          });
+          suspendedDrivers += 1;
+        }
+      } else if (doc.vehicleId && doc.docType === ComplianceDocType.RWC) {
         let unitNote = '';
         if (doc.vehicleUnitId) {
           const unit = await this.prisma.vehicleUnit.findUnique({
@@ -1863,11 +1942,13 @@ export class ComplianceService {
         suspendedVehicles += actives.length;
       }
 
+      // Suspend the entire carrier company only for company-level insurance or company-level RWC
+      // (never for a single vehicle's RWC expiry, which already places only that vehicle in MAINTENANCE).
       if (
         doc.companyId &&
         (doc.docType === ComplianceDocType.PUBLIC_LIABILITY ||
           doc.docType === ComplianceDocType.CARGO_INSURANCE ||
-          doc.docType === ComplianceDocType.RWC)
+          (!doc.vehicleId && doc.docType === ComplianceDocType.RWC))
       ) {
         const company = await this.prisma.company.findUnique({ where: { id: doc.companyId } });
         if (
@@ -1895,6 +1976,7 @@ export class ComplianceService {
       expired: expiredDocs.length,
       suspendedCompanies,
       suspendedVehicles,
+      suspendedDrivers,
     };
   }
 }

@@ -482,7 +482,10 @@ export class TripsService {
     if (!assignment || assignment.status !== AssignmentStatus.LOCKED) {
       return null;
     }
-    const computedInductionDeadline = assignment.job.siteInductionUrl
+    const jobRequiresInduction = Boolean(
+      assignment.job.requiresSiteInduction || assignment.job.siteInductionUrl,
+    );
+    const computedInductionDeadline = jobRequiresInduction
       ? computeInductionDeadlineAt({
           pickupAt: assignment.job.pickupAt,
           deadlineHours: assignment.job.siteInductionDeadlineHours,
@@ -561,12 +564,12 @@ export class TripsService {
         driverInductionPreviouslyCompleted: initialPreviouslyCompleted,
         inductionDeadlineAt: computedInductionDeadline,
         inductionAssignedNotifiedAt:
-          assignment.job.siteInductionUrl && !initialConfirmedAt ? new Date() : null,
+          jobRequiresInduction && !initialConfirmedAt ? new Date() : null,
       },
     });
 
     // Phase 3: notify driver & carrier immediately on award when site induction is required and not auto-completed
-    if (this.inbox && assignment.job.siteInductionUrl && !initialConfirmedAt) {
+    if (this.inbox && jobRequiresInduction && !initialConfirmedAt) {
       const jobLabel = assignment.job.title || assignment.jobId.slice(0, 8);
       const deadlineText = computedInductionDeadline
         ? computedInductionDeadline.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
@@ -660,6 +663,7 @@ export class TripsService {
       hourlyPattern?: string | null;
       siteManeuverability: string | null;
       siteFacility: string | null;
+      requiresSiteInduction?: boolean;
       siteInductionUrl?: string | null;
       siteInductionNotes?: string | null;
       deadWeightKg: number | null;
@@ -769,7 +773,8 @@ export class TripsService {
       inductionDeadlineAt: trip.inductionDeadlineAt ?? null,
       inductionStatus: computeInductionStatus({
         hasSiteInduction: Boolean(
-          trip.job?.siteInductionUrl ||
+          trip.job?.requiresSiteInduction ||
+            trip.job?.siteInductionUrl ||
             (trip.job?.stops ?? []).some((s) => Boolean(s.siteInductionUrl)),
         ),
         confirmedAt: trip.driverInductionConfirmedAt,
@@ -812,6 +817,7 @@ export class TripsService {
             status: trip.job.status,
             pricingModel: trip.job.pricingModel,
             hourlyPattern: trip.job.hourlyPattern,
+            requiresSiteInduction: Boolean(trip.job.requiresSiteInduction),
             deadWeightKg: trip.job.deadWeightKg,
             chargeableWeightKg: trip.job.chargeableWeightKg,
             stops: (trip.job.stops ?? []).map((s) => ({
@@ -1297,6 +1303,25 @@ export class TripsService {
       });
     }
 
+    // CoR safety gate: a vehicle grounded for SAFETY_FAIL must be inspected & cleared
+    // by carrier maintenance or CLOX Ops before the driver can pass pre-trip safety.
+    if (trip.assignment.vehicleId) {
+      const vehicle = await this.prisma.vehicle.findUnique({
+        where: { id: trip.assignment.vehicleId },
+        select: { status: true, maintenanceCause: true },
+      });
+      if (
+        vehicle?.status === VehicleStatus.MAINTENANCE &&
+        vehicle.maintenanceCause === VehicleMaintenanceCause.SAFETY_FAIL
+      ) {
+        throw new ForbiddenException({
+          message:
+            'This vehicle is grounded in maintenance after a failed pre-trip safety check. Your carrier or CLOX Ops must clear the maintenance work order before you can pass safety.',
+          code: 'VEHICLE_SAFETY_MAINTENANCE_REQUIRED',
+        });
+      }
+    }
+
     const updated = await this.prisma.trip.update({
       where: { id: trip.id },
       data: {
@@ -1310,46 +1335,12 @@ export class TripsService {
       },
       include: this.tripInclude(),
     });
-    // Only reverse a MAINTENANCE this trip caused (marker) — never force ACTIVE over compliance.
-    const wasSafetySuspended = Boolean(
-      trip.safetyFailedAt && trip.safetyNotes?.includes('[SAFETY_SUSPEND]'),
-    );
-    let vehicleUnsuspended = false;
-    if (wasSafetySuspended && trip.assignment.vehicleId) {
-      const vehicle = await this.prisma.vehicle.findUnique({
-        where: { id: trip.assignment.vehicleId },
-        select: { status: true, maintenanceCause: true },
-      });
-      if (
-        vehicle?.status === VehicleStatus.MAINTENANCE &&
-        vehicle.maintenanceCause === VehicleMaintenanceCause.SAFETY_FAIL
-      ) {
-        await this.prisma.vehicle.update({
-          where: { id: trip.assignment.vehicleId },
-          data: {
-            status: VehicleStatus.ACTIVE,
-            maintenanceCause: null,
-            maintenanceStartedAt: null,
-          },
-        });
-        await this.prisma.vehicleMaintenanceWorkOrder.updateMany({
-          where: {
-            vehicleId: trip.assignment.vehicleId,
-            tripId: trip.id,
-            clearedAt: null,
-            cause: VehicleMaintenanceCause.SAFETY_FAIL,
-          },
-          data: { clearedAt: new Date(), clearedNote: 'Safety checklist re-passed' },
-        });
-        vehicleUnsuspended = true;
-      }
-    }
     await this.audit.recordPlatform({
       action: AuditAction.TRIP_SAFETY_PASSED,
       actorUserId: user.id,
       entityType: 'Trip',
       entityId: trip.id,
-      metadata: { vehicleUnsuspended },
+      metadata: { vehicleUnsuspended: false },
     });
     return this.mapTrip(updated);
   }
@@ -1374,8 +1365,8 @@ export class TripsService {
       throw new BadRequestException('Stop not found on this trip');
     }
     const targetUrl = targetStop?.siteInductionUrl ?? trip.job?.siteInductionUrl ?? null;
-    if (!targetUrl) {
-      throw new BadRequestException('This job/stop does not have a site induction link');
+    if (!targetUrl && !trip.job?.requiresSiteInduction) {
+      throw new BadRequestException('This job/stop does not require a site induction');
     }
 
     const ref = input.inductionReference?.trim() || null;
@@ -1494,6 +1485,54 @@ export class TripsService {
       },
     });
 
+    // Notify both Sender and Carrier (status only — never expose third-party provider or URL).
+    const driverName = user.name ?? 'Assigned driver';
+    void this.emitTripInbox({
+      tripId: trip.id,
+      type: NotificationType.INDUCTION_ASSIGNED,
+      title: 'Site induction completed',
+      body: `${driverName} has completed the required site induction for ${trip.job?.title || 'this shipment'}.`,
+    });
+
+    void (async () => {
+      try {
+        const companyIds = [
+          trip.job?.senderCompanyId,
+          trip.assignment?.carrierCompanyId,
+        ].filter((id): id is string => Boolean(id));
+        if (companyIds.length === 0) return;
+        const recipients = await this.prisma.user.findMany({
+          where: {
+            companyId: { in: companyIds },
+            role: { in: [PlatformRole.SENDER, PlatformRole.TRANSPORT_COMPANY] },
+          },
+          select: { email: true, role: true },
+        });
+        const senderEmails = recipients
+          .filter((r) => r.role === PlatformRole.SENDER && r.email)
+          .map((r) => r.email);
+        const carrierEmails = recipients
+          .filter((r) => r.role === PlatformRole.TRANSPORT_COMPANY && r.email)
+          .map((r) => r.email);
+        if (senderEmails.length === 0 && carrierEmails.length === 0) return;
+        await this.notifications.notifySiteInductionCompleted({
+          senderEmails,
+          carrierEmails,
+          jobId: trip.jobId,
+          jobRefCode: trip.job?.refCode ?? null,
+          jobTitle: trip.job?.title ?? null,
+          driverName,
+          completedAt: confirmedAt,
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Site induction completion email failed for trip=${trip.id}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    })();
+
     return this.mapTrip(updated);
   }
 
@@ -1516,6 +1555,22 @@ export class TripsService {
     }
     if (trip.startedAt) {
       throw new BadRequestException('Trip already started');
+    }
+
+    // CoR mass limit: never allow departing if actual load mass exceeds the assigned vehicle's legal payload.
+    const vehicleMaxPayloadKg =
+      (trip.assignment.vehicle as { maxPayloadKg?: number | null } | null)?.maxPayloadKg ?? null;
+    if (
+      vehicleMaxPayloadKg != null &&
+      vehicleMaxPayloadKg > 0 &&
+      input.actualMassKg > vehicleMaxPayloadKg
+    ) {
+      throw new ForbiddenException({
+        message: `Actual mass (${input.actualMassKg} kg) exceeds this vehicle's legal payload limit (${vehicleMaxPayloadKg} kg). Contact your carrier to arrange an appropriate vehicle.`,
+        code: 'VEHICLE_PAYLOAD_EXCEEDED',
+        actualMassKg: input.actualMassKg,
+        maxPayloadKg: vehicleMaxPayloadKg,
+      });
     }
 
     const policy = await this.loadGeofencePolicy();
@@ -1719,6 +1774,14 @@ export class TripsService {
       entityId: trip.id,
       metadata: { odometerStartKm: input.odometerStartKm },
     });
+    if (this.nhvr) {
+      await this.nhvr
+        .syncFromTripBreak(user.id, false, {
+          vehicleRego: trip.assignment.vehicle?.registration ?? undefined,
+          odometer: input.odometerStartKm,
+        })
+        .catch(() => undefined);
+    }
     await this.audit.recordPlatform({
       action: AuditAction.PUSH_STUB,
       actorUserId: user.id,

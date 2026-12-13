@@ -11,6 +11,7 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AdminRole,
+  AppRole,
   abrLookupQuerySchema,
   complianceCaseListQuerySchema,
   complianceDecisionSchema,
@@ -56,8 +57,14 @@ export class ComplianceController {
   @Get('compliance/abr')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(AdminRole.SUPER_ADMIN, AdminRole.STATE_MASTER, AdminRole.LOCAL_BDE)
-  @ApiOperation({ summary: 'Optional ABR ABN lookup (assist Ops only — not auto-approve)' })
+  @Roles(
+    AdminRole.SUPER_ADMIN,
+    AdminRole.STATE_MASTER,
+    AdminRole.LOCAL_BDE,
+    AppRole.SENDER,
+    AppRole.TRANSPORT_COMPANY,
+  )
+  @ApiOperation({ summary: 'ABR ABN lookup (validates ABN & auto-fills entity name when ABR_GUID configured)' })
   abrLookup(@Query(new ZodValidationPipe(abrLookupQuerySchema)) query: AbrLookupQuery) {
     return this.abrService.lookupAbn(query.abn);
   }

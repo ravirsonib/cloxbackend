@@ -271,9 +271,11 @@ export class SettlementCyclesService {
     let hqHoldingCents = 0;
     let totalAccruedCents = 0;
 
-    const lineIdsToMarkPaid: string[] = [];
+    const lineIdsWithoutTransfer: string[] = [];
     const transferEvents: Array<{
+      lineId: string;
       jobId: string | null;
+      companyId: string | null;
       recipientType: SettlementRecipientType;
       amountCents: number;
       destinationAccountId: string | null;
@@ -282,14 +284,16 @@ export class SettlementCyclesService {
 
     for (const line of eligibleLines) {
       totalAccruedCents += line.amountCents;
-      lineIdsToMarkPaid.push(line.id);
 
       switch (line.recipientType) {
         case SettlementRecipientType.CARRIER: {
           carrierPayoutCents += line.amountCents;
           const dest = line.job?.assignment?.carrierCompany?.stripeConnectAccountId;
+          const companyId = line.job?.assignment?.carrierCompanyId ?? null;
           transferEvents.push({
+            lineId: line.id,
             jobId: line.jobId,
+            companyId,
             recipientType: line.recipientType,
             amountCents: line.amountCents,
             destinationAccountId: dest ?? null,
@@ -301,7 +305,9 @@ export class SettlementCyclesService {
           adminPayoutCents += line.amountCents;
           const dest = line.adminUser?.company?.stripeConnectAccountId;
           transferEvents.push({
+            lineId: line.id,
             jobId: line.jobId,
+            companyId: null,
             recipientType: line.recipientType,
             amountCents: line.amountCents,
             destinationAccountId: dest ?? null,
@@ -312,6 +318,7 @@ export class SettlementCyclesService {
         case SettlementRecipientType.HQ_HOLDING:
         default: {
           hqHoldingCents += line.amountCents;
+          lineIdsWithoutTransfer.push(line.id);
           break;
         }
       }
@@ -334,43 +341,14 @@ export class SettlementCyclesService {
       };
     }
 
-    // Process actual transfers and ledger commit
-    const now = new Date();
-    await this.prisma.$transaction(async (tx) => {
-      // 1. Mark settlement lines as PAID and attach cycleId
-      if (lineIdsToMarkPaid.length > 0) {
-        await tx.settlementLine.updateMany({
-          where: { id: { in: lineIdsToMarkPaid } },
-          data: {
-            status: SettlementLineStatus.PAID,
-            paidAt: now,
-            cycleId: cycle!.id,
-          },
-        });
-      }
+    // Execute Stripe Transfers BEFORE committing PAID status so failed transfers remain retryable.
+    const lineIdsToMarkPaid: string[] = [...lineIdsWithoutTransfer];
+    const failedTransferLineIds: string[] = [];
 
-      // 2. Update settlement cycle to COMPLETED
-      await tx.settlementCycle.update({
-        where: { id: cycle!.id },
-        data: {
-          status: SettlementCycleStatus.COMPLETED,
-          disbursedAt: now,
-          totalAccruedCents,
-          totalDisbursedCents,
-          carrierPayoutCents,
-          adminPayoutCents,
-          hqHoldingCents,
-          lineCount: lineIdsToMarkPaid.length,
-          notes: input?.notes ?? `Disbursed ${lineIdsToMarkPaid.length} lines on ${now.toISOString()}`,
-        },
-      });
-    });
-
-    // Attempt Stripe Transfers for destinations that have connected accounts
     for (const ev of transferEvents) {
       if (ev.destinationAccountId && ev.amountCents > 0) {
         try {
-          const idempotencyKey = `cycle_${cycle.id}_${ev.recipientType}_${ev.jobId ?? 'global'}_${ev.amountCents}`;
+          const idempotencyKey = `cycle_${cycle.id}_${ev.recipientType}_${ev.lineId}_${ev.amountCents}`;
           const transfer = await this.stripe.createTransfer({
             amountCents: ev.amountCents,
             destinationAccountId: ev.destinationAccountId,
@@ -380,9 +358,11 @@ export class SettlementCyclesService {
               cycleId: cycle.id,
               cycleNumber: cycle.cycleNumber,
               recipientType: ev.recipientType,
+              ...(ev.companyId ? { companyId: ev.companyId } : {}),
             },
           });
           ev.transferId = transfer.id;
+          lineIdsToMarkPaid.push(ev.lineId);
 
           if (ev.jobId) {
             await this.prisma.paymentEvent.create({
@@ -399,17 +379,65 @@ export class SettlementCyclesService {
                   cycleId: cycle.id,
                   recipientType: ev.recipientType,
                   destination: ev.destinationAccountId,
+                  ...(ev.companyId ? { companyId: ev.companyId } : {}),
                 },
               },
             });
           }
         } catch (err) {
+          failedTransferLineIds.push(ev.lineId);
           this.logger.warn(
-            `Transfer failed in cycle ${cycle.id} for destination ${ev.destinationAccountId}: ${err}`,
+            `Transfer failed in cycle ${cycle.id} for line ${ev.lineId} destination ${ev.destinationAccountId}: ${err}`,
           );
+        }
+      } else {
+        // No connected Stripe account on file — do not mark CARRIER line PAID silently; keep retryable.
+        if (ev.recipientType === SettlementRecipientType.CARRIER && ev.amountCents > 0) {
+          failedTransferLineIds.push(ev.lineId);
+          this.logger.warn(
+            `Skipping carrier line ${ev.lineId} in cycle ${cycle.id}: missing Stripe Connect account`,
+          );
+        } else {
+          lineIdsToMarkPaid.push(ev.lineId);
         }
       }
     }
+
+    // Commit ledger updates only for lines whose payout succeeded (or HQ holding lines).
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      if (lineIdsToMarkPaid.length > 0) {
+        await tx.settlementLine.updateMany({
+          where: { id: { in: lineIdsToMarkPaid } },
+          data: {
+            status: SettlementLineStatus.PAID,
+            paidAt: now,
+            cycleId: cycle!.id,
+          },
+        });
+      }
+
+      await tx.settlementCycle.update({
+        where: { id: cycle!.id },
+        data: {
+          status: SettlementCycleStatus.COMPLETED,
+          disbursedAt: now,
+          totalAccruedCents,
+          totalDisbursedCents,
+          carrierPayoutCents,
+          adminPayoutCents,
+          hqHoldingCents,
+          lineCount: lineIdsToMarkPaid.length,
+          notes:
+            input?.notes ??
+            `Disbursed ${lineIdsToMarkPaid.length} lines on ${now.toISOString()}${
+              failedTransferLineIds.length > 0
+                ? ` (${failedTransferLineIds.length} transfer(s) deferred for retry)`
+                : ''
+            }`,
+        },
+      });
+    });
 
     // Record audit event
     await this.audit.recordPlatform({

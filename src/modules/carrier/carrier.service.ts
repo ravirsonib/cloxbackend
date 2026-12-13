@@ -452,29 +452,41 @@ export class CarrierService {
     const initialServiceRegions = Array.from(
       new Set([homeRegion?.code].filter((c): c is string => Boolean(c))),
     );
-    const company = await this.prisma.company.create({
-      data: {
-        type: CompanyType.CARRIER,
-        status: CompanyStatus.DRAFT,
-        legalName: input.name,
-        email: input.email,
-        phone: input.phone,
-        homeRegionId: homeRegionId ?? undefined,
-        serviceRegionCodes: initialServiceRegions,
-        referredByAdminUserId: resolved.referredByAdminUserId,
-        referredAt: resolved.referredByAdminUserId ? new Date() : null,
-      },
-    });
-    const user = await this.prisma.user.create({
-      data: {
-        email: input.email,
-        name: input.name,
-        phone: input.phone,
-        role: PlatformRole.TRANSPORT_COMPANY,
-        status: UserStatus.ACTIVE,
-        companyId: company.id,
-      },
-    });
+    const createCompanyAndUser = async (
+      tx: Pick<PrismaService, 'company' | 'user'>,
+    ) => {
+      const createdCompany = await tx.company.create({
+        data: {
+          type: CompanyType.CARRIER,
+          status: CompanyStatus.DRAFT,
+          legalName: input.name,
+          email: input.email,
+          phone: input.phone,
+          alternateEmail: input.alternateEmail ?? null,
+          alternatePhone: input.alternatePhone ?? null,
+          homeRegionId: homeRegionId ?? undefined,
+          serviceRegionCodes: initialServiceRegions,
+          referredByAdminUserId: resolved.referredByAdminUserId,
+          referredAt: resolved.referredByAdminUserId ? new Date() : null,
+        },
+      });
+      const createdUser = await tx.user.create({
+        data: {
+          email: input.email,
+          name: input.name,
+          phone: input.phone,
+          role: PlatformRole.TRANSPORT_COMPANY,
+          status: UserStatus.ACTIVE,
+          companyId: createdCompany.id,
+        },
+      });
+      return { company: createdCompany, user: createdUser };
+    };
+
+    const { company, user } =
+      typeof this.prisma.$transaction === 'function'
+        ? await this.prisma.$transaction((tx) => createCompanyAndUser(tx as unknown as Pick<PrismaService, 'company' | 'user'>))
+        : await createCompanyAndUser(this.prisma);
     if (resolved.inviteId) {
       await this.attribution.markInviteAccepted(resolved.inviteId, company.id);
       await this.audit.recordPlatform({
@@ -1329,6 +1341,37 @@ export class CarrierService {
     }
     const hasPerVehicleDgDocs = dgByVehicle.size > 0;
 
+    const regoDocs =
+      vehicleIds.length === 0
+        ? []
+        : (await this.prisma.complianceDocument.findMany({
+            where: {
+              companyId: company.id,
+              vehicleId: { in: vehicleIds },
+              docType: ComplianceDocType.VEHICLE_REGO,
+              status: {
+                in: [
+                  ComplianceDocStatus.UPLOADED,
+                  ComplianceDocStatus.UNDER_REVIEW,
+                  ComplianceDocStatus.APPROVED,
+                ],
+              },
+            },
+            orderBy: [{ updatedAt: 'desc' }],
+            select: {
+              id: true,
+              vehicleId: true,
+              status: true,
+              originalFilename: true,
+            },
+          })) ?? [];
+    const regoByVehicle = new Map<string, (typeof regoDocs)[number]>();
+    for (const doc of regoDocs) {
+      if (doc.vehicleId && !regoByVehicle.has(doc.vehicleId)) {
+        regoByVehicle.set(doc.vehicleId, doc);
+      }
+    }
+
     const activeAssignments =
       vehicleIds.length === 0
         ? []
@@ -1421,6 +1464,7 @@ export class CarrierService {
         const vehicleDgDoc =
           dgByVehicle.get(v.id) ??
           (!hasPerVehicleDgDocs && company.capabilities.includes('DG') ? companyDgDoc : null);
+        const vehicleRegoDoc = regoByVehicle.get(v.id) ?? null;
         return {
           ...v,
           maintenanceRatePerKm: toNumberOrNull(v.maintenanceRatePerKm),
@@ -1432,6 +1476,10 @@ export class CarrierService {
           hasDg: Boolean(vehicleDgDoc),
           dgDocumentId: vehicleDgDoc?.id ?? null,
           dgDocumentFilename: vehicleDgDoc?.originalFilename ?? null,
+          hasRego: Boolean(vehicleRegoDoc),
+          regoDocumentId: vehicleRegoDoc?.id ?? null,
+          regoDocumentFilename: vehicleRegoDoc?.originalFilename ?? null,
+          regoDocumentStatus: vehicleRegoDoc?.status ?? null,
           committedJob: active
             ? { id: active.job.id, title: active.job.title }
             : openBid
@@ -2191,6 +2239,16 @@ export class CarrierService {
       driver.status !== DriverStatus.DISABLED
     ) {
       throw new BadRequestException('Driver is not disabled');
+    }
+    if (driver.status === DriverStatus.SUSPENDED && !driver.disabledAt) {
+      throw new BadRequestException(
+        'This driver was suspended by compliance or operations and cannot be reactivated directly. Upload updated compliance documents or contact CLOX Support.',
+      );
+    }
+    if (driver.licenceExpiry && driver.licenceExpiry <= new Date()) {
+      throw new BadRequestException(
+        'Cannot reactivate a driver whose licence has expired. Update the driver licence details and upload a current licence first.',
+      );
     }
 
     const nextDriverStatus = driver.inviteAcceptedAt

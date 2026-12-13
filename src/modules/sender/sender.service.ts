@@ -236,31 +236,41 @@ export class SenderService {
     const defaultRegion = await this.resolveDefaultRegion();
     const homeRegionId = resolved.homeRegionId ?? defaultRegion?.id ?? null;
 
-    const company = await this.prisma.company.create({
-      data: {
-        type: CompanyType.SENDER,
-        status: CompanyStatus.DRAFT,
-        legalName: input.name,
-        email: input.email,
-        phone: input.phone,
-        alternateEmail: input.alternateEmail ?? null,
-        alternatePhone: input.alternatePhone ?? null,
-        homeRegionId,
-        referredByAdminUserId: resolved.referredByAdminUserId,
-        referredAt: resolved.referredByAdminUserId ? new Date() : null,
-      },
-    });
+    const createCompanyAndUser = async (
+      tx: Pick<PrismaService, 'company' | 'user'>,
+    ) => {
+      const createdCompany = await tx.company.create({
+        data: {
+          type: CompanyType.SENDER,
+          status: CompanyStatus.DRAFT,
+          legalName: input.name,
+          email: input.email,
+          phone: input.phone,
+          alternateEmail: input.alternateEmail ?? null,
+          alternatePhone: input.alternatePhone ?? null,
+          homeRegionId,
+          referredByAdminUserId: resolved.referredByAdminUserId,
+          referredAt: resolved.referredByAdminUserId ? new Date() : null,
+        },
+      });
 
-    const user = await this.prisma.user.create({
-      data: {
-        email: input.email,
-        name: input.name,
-        phone: input.phone,
-        role: PlatformRole.SENDER,
-        status: UserStatus.ACTIVE,
-        companyId: company.id,
-      },
-    });
+      const createdUser = await tx.user.create({
+        data: {
+          email: input.email,
+          name: input.name,
+          phone: input.phone,
+          role: PlatformRole.SENDER,
+          status: UserStatus.ACTIVE,
+          companyId: createdCompany.id,
+        },
+      });
+      return { company: createdCompany, user: createdUser };
+    };
+
+    const { company, user } =
+      typeof this.prisma.$transaction === 'function'
+        ? await this.prisma.$transaction((tx) => createCompanyAndUser(tx as unknown as Pick<PrismaService, 'company' | 'user'>))
+        : await createCompanyAndUser(this.prisma);
 
     if (resolved.inviteId) {
       await this.attribution.markInviteAccepted(resolved.inviteId, company.id);

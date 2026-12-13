@@ -1,4 +1,5 @@
 import {
+  applyGstCents,
   estimateRangeIncGstCents,
   quoteForModel,
   quoteHourlyIncGstCents,
@@ -17,7 +18,7 @@ const legacy = {
 };
 
 describe('class-pricing.util', () => {
-  it('resolves UTE vs SEMI with different per-km rates', () => {
+  it('resolves UTE vs SEMI with different per-km rates and adds 10% GST', () => {
     const ute = resolveClassRates(
       'UTE',
       DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'UTE'),
@@ -30,19 +31,26 @@ describe('class-pricing.util', () => {
     );
     expect(ute.perKmRateCents).toBe(250);
     expect(semi.perKmRateCents).toBe(450);
+    // 100 km * $2.50 ex-GST = $250 ex-GST -> $275 inc-GST
+    expect(quotePerKmIncGstCents(ute, 100, legacy.perKmMinBaseCents, 10)).toBe(27_500);
     expect(quotePerKmIncGstCents(ute, 100, legacy.perKmMinBaseCents)).toBeLessThan(
       quotePerKmIncGstCents(semi, 100, legacy.perKmMinBaseCents),
     );
   });
 
-  it('hourly quote respects class rate and 4h floor hours', () => {
+  it('hourly quote respects class rate, 4h floor hours, and adds 10% GST', () => {
     const ute = resolveClassRates(
       'UTE',
       DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'UTE'),
       legacy,
     );
-    const q = quoteHourlyIncGstCents(ute, 4, legacy.hourlyMinBaseCents);
-    expect(q).toBe(Math.max(legacy.hourlyMinBaseCents, ute.hourlyMinBaseCents, 4 * ute.hourlyRateCents));
+    const q = quoteHourlyIncGstCents(ute, 4, legacy.hourlyMinBaseCents, 10);
+    const expectedEx = Math.max(
+      legacy.hourlyMinBaseCents,
+      ute.hourlyMinBaseCents,
+      4 * ute.hourlyRateCents,
+    );
+    expect(q).toBe(applyGstCents(expectedEx, 10));
   });
 
   it('falls back to PlatformSettings globals when class has no rates', () => {
@@ -64,20 +72,22 @@ describe('class-pricing.util', () => {
     expect(rates.usedLegacyFallback).toBe(true);
   });
 
-  it('estimate range uses next larger class as max', () => {
+  it('estimate range uses the selected class market guidance min–max (inc GST)', () => {
     const range = estimateRangeIncGstCents({
       pricingModel: 'PER_KM',
       pricingClass: 'UTE',
       classes: DEFAULT_VEHICLE_CLASSES,
       legacy,
-      distanceKm: 50,
+      distanceKm: 100,
       billableHours: null,
     });
-    expect(range.maxClassCode).toBe('VAN_SWB');
-    expect(range.maxIncGstCents).toBeGreaterThanOrEqual(range.minIncGstCents);
+    // UTE guidance: $2.00–$3.00/km ex-GST -> $220–$330 inc-GST for 100 km
+    expect(range.maxClassCode).toBe('UTE');
+    expect(range.minIncGstCents).toBe(22_000);
+    expect(range.maxIncGstCents).toBe(33_000);
   });
 
-  it('quoteForModel PER_KM uses distance × class rate', () => {
+  it('quoteForModel PER_KM uses distance × class rate + GST', () => {
     const rates = resolveClassRates(
       'VAN',
       DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'VAN'),
@@ -90,7 +100,9 @@ describe('class-pricing.util', () => {
       billableHours: null,
       hourlyMinFloorHours: 4,
       globalHardFloorCents: legacy.perKmMinBaseCents,
+      gstPercent: 10,
     });
-    expect(q).toBe(Math.max(legacy.perKmMinBaseCents, rates.perKmMinBaseCents, 40 * 340));
+    const expectedEx = Math.max(legacy.perKmMinBaseCents, rates.perKmMinBaseCents, 40 * 340);
+    expect(q).toBe(applyGstCents(expectedEx, 10));
   });
 });

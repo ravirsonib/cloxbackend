@@ -771,7 +771,7 @@ export class FinanceService {
     const dateFilter = startDate ? { gte: startDate, lte: endDate } : { lte: endDate };
 
     // Fetch carrier assignments and settlement lines
-    const [assignments, settlementLines, transfers] = await Promise.all([
+    const [assignments, settlementLines, transfers, paidSurcharges] = await Promise.all([
       this.prisma.assignment.findMany({
         where: {
           carrierCompanyId: companyId,
@@ -806,6 +806,7 @@ export class FinanceService {
       this.prisma.settlementLine.findMany({
         where: {
           recipientType: SettlementRecipientType.CARRIER,
+          status: { not: SettlementLineStatus.VOID },
           createdAt: dateFilter,
           job: {
             assignment: { carrierCompanyId: companyId },
@@ -828,6 +829,20 @@ export class FinanceService {
         orderBy: { createdAt: 'desc' },
         take: 20,
       }),
+
+      this.prisma.surcharge.findMany({
+        where: {
+          status: SurchargeStatus.PAID,
+          createdAt: dateFilter,
+          job: {
+            assignment: { carrierCompanyId: companyId },
+          },
+        },
+        select: {
+          jobId: true,
+          amountIncGstCents: true,
+        },
+      }),
     ]);
 
     let totalEarnedCents = 0;
@@ -844,11 +859,27 @@ export class FinanceService {
     }
 
     const completedTripsCount = assignments.filter((a) => a.trip?.status === TripStatus.COMPLETED).length;
-    const activeTripsCount = assignments.filter((a) => a.trip && a.trip.status !== TripStatus.COMPLETED && a.trip.status !== TripStatus.CANCELLED).length;
+    const activeAssignments = assignments.filter(
+      (a) => a.trip && a.trip.status !== TripStatus.COMPLETED && a.trip.status !== TripStatus.CANCELLED,
+    );
+    const activeTripsCount = activeAssignments.length;
 
     const clearingDays = await this.getCarrierClearingDays();
     const revenueSettings = this.revenueSplit ? await this.revenueSplit.getSettings() : null;
     const carrierPercent = revenueSettings?.effective.percents.carrierPercent ?? 70;
+
+    const paidSurchargesByJobId = new Map<string, number>();
+    let surchargesEarnedCents = 0;
+    for (const s of paidSurcharges ?? []) {
+      const carrierShare = Math.round((s.amountIncGstCents * carrierPercent) / 100);
+      surchargesEarnedCents += carrierShare;
+      if (s.jobId) {
+        paidSurchargesByJobId.set(
+          s.jobId,
+          (paidSurchargesByJobId.get(s.jobId) ?? 0) + carrierShare,
+        );
+      }
+    }
 
     /** Prefer settlement/agreed bid — never recompute ledger from sender estimate alone. */
     const carrierLinesByJobId = new Map<
@@ -861,6 +892,14 @@ export class FinanceService {
       list.push(line);
       carrierLinesByJobId.set(line.jobId, list);
     }
+
+    const inProgressCents = activeAssignments.reduce((sum, a) => {
+      const lines = carrierLinesByJobId.get(a.job.id) ?? [];
+      const fromLines = lines.reduce((acc, l) => acc + l.amountCents, 0);
+      if (fromLines > 0) return sum + fromLines;
+      const agreedGross = a.proposal?.amountIncGstCents ?? a.job.estimateIncGstCents ?? 0;
+      return sum + Math.round((agreedGross * carrierPercent) / 100);
+    }, 0);
 
     const tripLedger = assignments
       .filter(
@@ -895,7 +934,7 @@ export class FinanceService {
             : null,
           grossFareCents: gross,
           carrierNetCents: net,
-          surchargesCents: 0,
+          surchargesCents: paidSurchargesByJobId.get(a.job.id) ?? 0,
           status: allPaid ? ('PAID' as const) : ('ACCRUED' as const),
         };
       });
@@ -909,8 +948,8 @@ export class FinanceService {
         totalEarnedCents,
         clearingCents,
         paidOutCents,
-        inProgressCents: activeTripsCount * 50000,
-        surchargesEarnedCents: 0,
+        inProgressCents,
+        surchargesEarnedCents,
         completedTripsCount,
         activeTripsCount,
       },
@@ -1044,28 +1083,34 @@ export class FinanceService {
     };
 
     for (const j of jobs) {
-      const inc = resolveSenderJobFareCents(j);
-      // Drafts / cancelled with no charge do not inflate Gross Spend.
-      const hasMoney =
-        Boolean(pickPrimaryFarePaymentEvent(j.paymentEvents)) ||
-        Boolean(j.assignment?.proposal?.amountIncGstCents);
-      if (!hasMoney && (j.status === 'DRAFT' || j.status === 'CANCELLED')) {
+      const fareCharge = pickPrimaryFarePaymentEvent(j.paymentEvents);
+      const succeededChargeCents =
+        fareCharge?.status === PaymentEventStatus.SUCCEEDED &&
+        fareCharge.amountIncGstCents > 0
+          ? fareCharge.amountIncGstCents
+          : 0;
+      const refundedCents = (j.paymentEvents ?? [])
+        .filter(
+          (ev) =>
+            ev.type === PaymentEventType.REFUND &&
+            ev.status === PaymentEventStatus.SUCCEEDED,
+        )
+        .reduce((sum, ev) => sum + (ev.amountIncGstCents || 0), 0);
+      const netFarePaidCents = Math.max(0, succeededChargeCents - refundedCents);
+      if (netFarePaidCents <= 0) {
         continue;
       }
-      if (hasMoney || j.status === 'COMPLETED' || j.status === 'ASSIGNED' || j.status === 'IN_TRANSIT') {
-        totalSpendIncGstCents += inc;
-      }
+      totalSpendIncGstCents += netFarePaidCents;
       if (
         j.status !== 'COMPLETED' &&
         j.status !== 'CANCELLED' &&
-        j.status !== 'DRAFT' &&
-        hasMoney
+        j.status !== 'DRAFT'
       ) {
-        inEscrowCents += inc;
+        inEscrowCents += netFarePaidCents;
       }
     }
 
-    // Include paid surcharges (e.g. Gate B mass / waiting) in total gross spend.
+    // Include paid surcharges (e.g. mass / waiting) in total gross spend.
     totalSpendIncGstCents += surchargesSpendCents;
 
     const totalSpendExGstCents = Math.round(totalSpendIncGstCents / 1.1);
@@ -1079,6 +1124,14 @@ export class FinanceService {
         fareCharge?.status === PaymentEventStatus.SUCCEEDED
           ? fareCharge.amountIncGstCents
           : 0;
+      const refundedCents = (j.paymentEvents ?? [])
+        .filter(
+          (ev) =>
+            ev.type === PaymentEventType.REFUND &&
+            ev.status === PaymentEventStatus.SUCCEEDED,
+        )
+        .reduce((sum, ev) => sum + (ev.amountIncGstCents || 0), 0);
+      const netPaidCents = Math.max(0, succeeded - refundedCents);
       return {
         jobId: j.id,
         jobRefCode: j.refCode ?? null,
@@ -1088,8 +1141,11 @@ export class FinanceService {
         status: j.status,
         baseFareIncGstCents,
         surchargesIncGstCents,
-        totalPaidCents: succeeded > 0 ? succeeded + surchargesIncGstCents : baseFareIncGstCents + surchargesIncGstCents,
-        paymentStatus: fareCharge?.status || 'PENDING',
+        totalPaidCents: netPaidCents + surchargesIncGstCents,
+        paymentStatus:
+          refundedCents > 0 && netPaidCents === 0
+            ? 'REFUNDED'
+            : fareCharge?.status || 'PENDING',
         tripId: j.assignment?.trip?.id ?? null,
         hasTaxInvoice: Boolean(j.assignment?.trip?.taxInvoiceStorageKey),
         hasPod: Boolean(j.assignment?.trip?.podStorageKey),

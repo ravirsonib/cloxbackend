@@ -905,6 +905,23 @@ export class ExceptionsService {
       });
     }
 
+    const licenceCheck = evaluateDriverLicenceFields(
+      {
+        id: driver.id,
+        status: driver.status,
+        licenceClass: driver.licenceClass,
+        licenceExpiry: driver.licenceExpiry,
+        nhvrAcknowledgedAt: driver.nhvrAcknowledgedAt,
+      },
+      vehicle.vehicleClass,
+    );
+    if (!licenceCheck.ok) {
+      throw new BadRequestException({
+        message: `Replacement driver licence is not eligible for ${vehicle.vehicleClass ?? 'this vehicle'}: ${licenceCheck.message}`,
+        code: licenceCheck.code ?? 'DRIVER_LICENCE_INCOMPATIBLE',
+      });
+    }
+
     const proposed = await this.prisma.tripException.update({
       where: { id },
       data: {
@@ -1101,7 +1118,10 @@ export class ExceptionsService {
       include: this.detailInclude(),
     });
 
-    if (row.phase === TripExceptionPhase.MID_TRIP && row.tripId && reassigned.safetyReset) {
+    const needsSafetyReset =
+      Boolean(reassigned.safetyReset) ||
+      (Boolean(row.proposedVehicleId) && row.proposedVehicleId !== row.assignment.vehicle?.id);
+    if (row.phase === TripExceptionPhase.MID_TRIP && row.tripId && needsSafetyReset) {
       // Keep in sync with carrier.reassignAssignment: PENDING_GATES must clear
       // startedAt or the driver cab hides Gate A/B behind !startedAt.
       // Note: carrier.reassignAssignment already evaluated replacement driver's
@@ -1118,7 +1138,7 @@ export class ExceptionsService {
     } else if (
       row.phase === TripExceptionPhase.MID_TRIP &&
       row.tripId &&
-      !reassigned.safetyReset
+      !needsSafetyReset
     ) {
       await this.prisma.trip.update({
         where: { id: row.tripId },

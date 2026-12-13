@@ -440,9 +440,9 @@ describe('FinanceService', () => {
       const result = await service.getSenderFinance(senderPrincipal, { period: 'month' });
 
       expect(result.companyName).toBe('Alpha Freight');
-      expect(result.summary.totalSpendIncGstCents).toBe(110000);
-      expect(result.summary.totalSpendExGstCents).toBe(100000);
-      expect(result.summary.totalGstCents).toBe(10000);
+      expect(result.summary.totalSpendIncGstCents).toBe(115500);
+      expect(result.summary.totalSpendExGstCents).toBe(105000);
+      expect(result.summary.totalGstCents).toBe(10500);
       expect(result.summary.surchargesSpendCents).toBe(5500);
       expect(result.jobSpendHistory).toHaveLength(1);
       expect(result.jobSpendHistory[0].baseFareIncGstCents).toBe(110000);

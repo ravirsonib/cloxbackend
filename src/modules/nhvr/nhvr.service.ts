@@ -59,14 +59,23 @@ export class NhvrService {
   async getIntervalsLastHours(driverId: string, hours: number): Promise<ActivityInterval[]> {
     const since = new Date(Date.now() - hours * 60 * 60 * 1000);
     const records = await this.prisma.ewdWorkRestRecord.findMany({
-      where: { driverId, startTime: { gte: since } },
+      where: {
+        driverId,
+        OR: [{ endTime: null }, { endTime: { gte: since } }],
+      },
       orderBy: { startTime: 'asc' },
     });
     const now = new Date();
     return records.map((r) => {
+      const effectiveStart = r.startTime < since ? since : r.startTime;
       const end = r.endTime ?? now;
-      const duration = this.calculator.calculateIntervalDuration(r.startTime, end);
-      return { activity: r.activity, startTime: r.startTime, endTime: end, durationMinutes: duration };
+      const duration = this.calculator.calculateIntervalDuration(effectiveStart, end);
+      return {
+        activity: r.activity,
+        startTime: effectiveStart,
+        endTime: end,
+        durationMinutes: duration,
+      };
     });
   }
 
@@ -297,8 +306,15 @@ export class NhvrService {
     const now = new Date();
     await this.closeActiveRecord(driver.id, now, input);
     const record = await this.insertNewRecord(driver.id, now, input);
-    const intervals = await this.getIntervalsLast24h(driver.id);
-    const breaches = this.calculator.evaluateBreaches(intervals);
+    const [intervals24h, intervals14d] = await Promise.all([
+      this.getIntervalsLast24h(driver.id),
+      this.getIntervalsLastHours(driver.id, 14 * 24),
+    ]);
+    const breaches = this.calculator.evaluateBreaches(
+      intervals24h,
+      intervals14d,
+      driver.fatigueScheme,
+    );
     if (breaches.length > 0) await this.persistBreaches(driver.id, breaches);
     await this.recomputeSheetTotals(driver.id, this.driverTimezone(driver), now);
     return { record, breaches };

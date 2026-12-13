@@ -474,9 +474,17 @@ export class DriverService {
       isCarrierCompany &&
       (company.status === CompanyStatus.BID_ELIGIBLE ||
         company.status === CompanyStatus.ACTIVE);
-    const nextStatus = isPostKybCarrier
-      ? DriverStatus.PENDING_REVIEW
-      : DriverStatus.ACTIVE;
+    // Proactive licence renewal: keep an already-ACTIVE driver with an unexpired licence
+    // ACTIVE while Ops reviews the newly uploaded renewal document (do not lock them out of work).
+    const isProactiveRenewal = Boolean(
+      driver.status === DriverStatus.ACTIVE &&
+        driver.licenceExpiry &&
+        driver.licenceExpiry > new Date(),
+    );
+    const nextStatus =
+      isPostKybCarrier && !isProactiveRenewal
+        ? DriverStatus.PENDING_REVIEW
+        : DriverStatus.ACTIVE;
 
     const [updated] = await this.prisma.$transaction([
       this.prisma.driver.update({

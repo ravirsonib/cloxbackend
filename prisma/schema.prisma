@@ -1476,6 +1476,8 @@ model Job {
   isBackhaul           Boolean         @default(false)
   siteManeuverability  String?
   siteFacility         String?
+  /// Sender flagged that pickup/delivery requires a driver site induction (URL may be added at/after bid accept)
+  requiresSiteInduction      Boolean           @default(false)
   /// Optional third-party site induction link (https://) and brief site instruction
   siteInductionUrl           String?
   siteInductionNotes         String?

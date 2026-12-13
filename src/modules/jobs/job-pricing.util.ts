@@ -279,7 +279,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
   },
   {
     code: 'SEMI',
-    name: 'Semi-Trailer (up to 24t)',
+    name: 'Prime Mover / Semi-Trailer (up to 24t)',
     rank: 16,
     maxChargeableWeightKg: 24000,
     maxLengthCm: 1360,
@@ -293,7 +293,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
   },
   {
     code: 'CONTAINER',
-    name: 'Container (up to 28t)',
+    name: 'Container (legacy — use Prime Mover + Skel Trailer)',
     rank: 17,
     maxChargeableWeightKg: 28000,
     maxLengthCm: 1220,
@@ -302,7 +302,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     minLicenceClass: 'HC',
     suggestedGvmKg: 45000,
     suggestedTareKg: 16000,
-    isActive: true,
+    isActive: false,
     ...classRates({ perKmMin: 4.5, perKmMax: 6.0, hourlyMin: 240, hourlyMax: 300 }),
   },
   {

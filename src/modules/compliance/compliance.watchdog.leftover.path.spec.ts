@@ -61,7 +61,8 @@ describe('ComplianceService.runExpiryWatchdog leftover edges', () => {
       scanned: 1,
       expired: 1,
       suspendedVehicles: 1,
-      suspendedCompanies: 1,
+      suspendedCompanies: 0,
+      suspendedDrivers: 0,
     });
     expect(prisma.vehicle.update).toHaveBeenCalledWith({
       where: { id: 'veh-1' },
@@ -69,6 +70,7 @@ describe('ComplianceService.runExpiryWatchdog leftover edges', () => {
     });
     expect(prisma.vehicleMaintenanceWorkOrder.create).toHaveBeenCalled();
     expect(prisma.vehicle.updateMany).not.toHaveBeenCalled();
+    expect(prisma.company.update).not.toHaveBeenCalled();
   });
 
   it('suspends company for expired PUBLIC_LIABILITY when BID_ELIGIBLE', async () => {

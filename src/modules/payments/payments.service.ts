@@ -1935,14 +1935,13 @@ export class PaymentsService {
   }) {
     if (!this.inbox) return;
     try {
-      const userIds: string[] = [];
-      if (params.senderCompanyId) {
-        const senderIds = await this.inbox.userIdsForCompanies({
-          companyIds: [params.senderCompanyId],
-          roles: [PlatformRole.SENDER],
-        });
-        userIds.push(...senderIds);
-      }
+      const senderIds = params.senderCompanyId
+        ? await this.inbox.userIdsForCompanies({
+            companyIds: [params.senderCompanyId],
+            roles: [PlatformRole.SENDER],
+          })
+        : [];
+      let driverUserId: string | null = null;
       if (this.prisma.trip?.findUnique) {
         const tripRow = await this.prisma.trip.findUnique({
           where: { id: params.tripId },
@@ -1950,21 +1949,33 @@ export class PaymentsService {
             assignment: { select: { driver: { select: { userId: true } } } },
           },
         });
-        const driverUserId = tripRow?.assignment?.driver?.userId;
-        if (driverUserId) userIds.push(driverUserId);
+        driverUserId = tripRow?.assignment?.driver?.userId ?? null;
       }
-      if (userIds.length === 0) return;
       const jobLabel = params.jobTitle || params.jobId.slice(0, 8);
-      await this.inbox.notifyUsersLocalized({
-        userIds,
-        type: NotificationType.DETENTION_STARTED,
-        titleKey: 'surcharge.detention.title',
-        bodyKey: 'surcharge.detention.body',
-        vars: { jobTitle: jobLabel },
-        href: `/jobs/${params.jobId}`,
-        entityType: 'Trip',
-        entityId: params.tripId,
-      });
+      if (senderIds.length > 0) {
+        await this.inbox.notifyUsersLocalized({
+          userIds: senderIds,
+          type: NotificationType.DETENTION_STARTED,
+          titleKey: 'surcharge.detention.title',
+          bodyKey: 'surcharge.detention.body',
+          vars: { jobTitle: jobLabel },
+          href: `/surcharges`,
+          entityType: 'Trip',
+          entityId: params.tripId,
+        });
+      }
+      if (driverUserId) {
+        await this.inbox.notifyUsersLocalized({
+          userIds: [driverUserId],
+          type: NotificationType.DETENTION_STARTED,
+          titleKey: 'surcharge.detention.title',
+          bodyKey: 'surcharge.detention.body',
+          vars: { jobTitle: jobLabel },
+          href: `/trips/${params.tripId}`,
+          entityType: 'Trip',
+          entityId: params.tripId,
+        });
+      }
     } catch (err) {
       this.logger.warn(
         `Detention notify failed for trip ${params.tripId}: ${
@@ -1996,7 +2007,7 @@ export class PaymentsService {
         titleKey: 'surcharge.actionRequired.title',
         bodyKey: 'surcharge.actionRequired.body',
         vars: { jobTitle: jobLabel, amount },
-        href: `/jobs/${params.jobId}`,
+        href: `/surcharges`,
         entityType: 'Trip',
         entityId: params.tripId,
       });
@@ -2274,6 +2285,7 @@ export class PaymentsService {
             estimateIncGstCents: true,
             minVehicleClass: true,
             pickupAt: true,
+            requiresSiteInduction: true,
             siteInductionUrl: true,
             siteInductionNotes: true,
             siteInductionMode: true,
@@ -2339,14 +2351,14 @@ export class PaymentsService {
       const amountIncGstCents = a.proposal.amountIncGstCents;
       const inductionDeadlineAt =
         a.trip?.inductionDeadlineAt ??
-        (a.job.siteInductionUrl
+        (a.job.requiresSiteInduction || a.job.siteInductionUrl
           ? computeInductionDeadlineAt({
               pickupAt: a.job.pickupAt,
               deadlineHours: a.job.siteInductionDeadlineHours,
             })
           : null);
       const inductionStatus = computeInductionStatus({
-        hasSiteInduction: Boolean(a.job.siteInductionUrl),
+        hasSiteInduction: Boolean(a.job.requiresSiteInduction || a.job.siteInductionUrl),
         confirmedAt: a.trip?.driverInductionConfirmedAt,
         deadlineAt: inductionDeadlineAt,
       });
@@ -2606,9 +2618,47 @@ export class PaymentsService {
       jobWhere = { id: jobId, senderCompanyId: user.companyId };
     }
 
-    const job = await this.prisma.job.findFirst({ where: jobWhere });
+    const job = await this.prisma.job.findFirst({
+      where: jobWhere,
+      include: {
+        trip: {
+          select: {
+            id: true,
+            status: true,
+            startedAt: true,
+            completedAt: true,
+            podStorageKey: true,
+          },
+        },
+      },
+    });
     if (!job) {
       throw new NotFoundException('Job not found');
+    }
+
+    // Senders cannot self-refund once a trip has started, is in transit, or has been completed/POD-finalized.
+    // Admins may still issue refunds as part of dispute resolution.
+    if (principal.kind !== 'admin') {
+      const tripActiveOrDone = Boolean(
+        job.trip &&
+          (job.trip.startedAt ||
+            job.trip.completedAt ||
+            job.trip.podStorageKey ||
+            job.trip.status === TripStatus.EN_ROUTE_PICKUP ||
+            job.trip.status === TripStatus.AT_PICKUP ||
+            job.trip.status === TripStatus.IN_TRANSIT ||
+            job.trip.status === TripStatus.AT_DROPOFF ||
+            job.trip.status === TripStatus.COMPLETED),
+      );
+      if (
+        tripActiveOrDone ||
+        job.status === JobStatus.IN_TRANSIT ||
+        job.status === JobStatus.COMPLETED
+      ) {
+        throw new BadRequestException(
+          'Cannot self-refund a job once the trip has started or been completed. Please open a dispute or contact CLOX Support.',
+        );
+      }
     }
 
     const pe = await this.prisma.paymentEvent.findFirst({

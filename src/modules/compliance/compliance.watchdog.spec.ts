@@ -17,6 +17,7 @@ describe('ComplianceService.runExpiryWatchdog paths', () => {
       expired: 0,
       suspendedCompanies: 0,
       suspendedVehicles: 0,
+      suspendedDrivers: 0,
     });
   });
 

@@ -98,7 +98,18 @@ export class ReconciliationService {
         where: { createdAt: { gte: from, lte: to } },
         include: {
           job: {
-            select: { id: true, title: true, estimateIncGstCents: true },
+            select: {
+              id: true,
+              title: true,
+              estimateIncGstCents: true,
+              assignment: {
+                select: {
+                  proposal: {
+                    select: { amountIncGstCents: true },
+                  },
+                },
+              },
+            },
           },
         },
       }),
@@ -186,7 +197,8 @@ export class ReconciliationService {
       if (activeLines.length === 0) continue;
 
       const job = activeLines[0]?.job;
-      const expectedGross = job?.estimateIncGstCents ?? null;
+      const expectedGross =
+        job?.assignment?.proposal?.amountIncGstCents ?? job?.estimateIncGstCents ?? null;
 
       if (expectedGross != null && expectedGross > 0) {
         const sumLines = activeLines.reduce((acc, l) => acc + l.amountCents, 0);

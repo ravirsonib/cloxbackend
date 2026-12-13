@@ -47,6 +47,7 @@ import {
   pickPrimaryFarePaymentEvent,
 } from './assignment-status.util';
 import {
+  applyGstCents,
   estimateRangeIncGstCents,
   quoteForModel,
   resolveClassRates,
@@ -159,6 +160,7 @@ export class JobsService {
     hourlyFloorHours: number;
     vehicleClass?: string | null;
     requiresDg?: boolean;
+    extraHandlingMinutes?: number;
   }): Promise<RouteEstimate> {
     if (this.valhalla?.isEnabled && params.stops.length >= 2) {
       const profile = resolveValhallaProfile({
@@ -183,6 +185,7 @@ export class JobsService {
           pricingModel: params.pricingModel,
           hourlyFloorHours: params.hourlyFloorHours,
           hasToll: valRoute.hasToll ?? null,
+          extraHandlingMinutes: params.extraHandlingMinutes,
         });
       }
     }
@@ -190,6 +193,7 @@ export class JobsService {
       stops: params.stops,
       pricingModel: params.pricingModel,
       hourlyFloorHours: params.hourlyFloorHours,
+      extraHandlingMinutes: params.extraHandlingMinutes,
     });
     return {
       ...mockRoute,
@@ -494,6 +498,7 @@ export class JobsService {
       billableHours: params.billableHours,
       hourlyMinFloorHours: legacy.hourlyMinFloorHours,
       globalHardFloorCents: globalFloor,
+      gstPercent: config.gstPercent,
     });
     return {
       estimateIncGstCents,
@@ -679,6 +684,7 @@ export class JobsService {
     isBackhaul?: boolean;
     siteManeuverability: string | null;
     siteFacility: string | null;
+    requiresSiteInduction?: boolean;
     siteInductionUrl?: string | null;
     siteInductionNotes?: string | null;
     siteInductionMode?: string | null;
@@ -790,6 +796,11 @@ export class JobsService {
       pricingVehicleClass: job.pricingVehicleClass ?? job.minVehicleClass ?? job.recommendedVehicleClass,
       siteManeuverability: job.siteManeuverability,
       siteFacility: job.siteFacility,
+      requiresSiteInduction: Boolean(
+        job.requiresSiteInduction ||
+          job.siteInductionUrl ||
+          (job.stops ?? []).some((s) => Boolean(s.siteInductionUrl)),
+      ),
       siteInductionUrl: job.siteInductionUrl ?? null,
       siteInductionNotes: job.siteInductionNotes ?? null,
       siteInductionMode: job.siteInductionMode ?? 'REQUIRED_AFTER_AWARD',
@@ -1173,12 +1184,16 @@ export class JobsService {
                 : null),
             inductionStatus: computeInductionStatus({
               hasSiteInduction: Boolean(
-                job.siteInductionUrl || job.stops.some((s) => Boolean(s.siteInductionUrl)),
+                job.requiresSiteInduction ||
+                  job.siteInductionUrl ||
+                  job.stops.some((s) => Boolean(s.siteInductionUrl)),
               ),
               confirmedAt: job.trip?.driverInductionConfirmedAt,
               deadlineAt:
                 job.trip?.inductionDeadlineAt ??
-                (job.siteInductionUrl || job.stops.some((s) => Boolean(s.siteInductionUrl))
+                (job.requiresSiteInduction ||
+                job.siteInductionUrl ||
+                job.stops.some((s) => Boolean(s.siteInductionUrl))
                   ? computeInductionDeadlineAt({
                       pickupAt: job.pickupAt,
                       deadlineHours: job.siteInductionDeadlineHours,
@@ -1272,12 +1287,15 @@ export class JobsService {
       input.vehicleClass?.trim() ||
       [...classes].sort((a, b) => a.rank - b.rank)[0]?.code ||
       'UTE';
+    const extraHandlingMinutes =
+      (input.loadingMinutes ?? 0) + (input.unloadingMinutes ?? 0);
     const route = await this.resolveRouteForStops({
       stops: orderedStops.map((s) => this.resolveStopPoint(s)),
       pricingModel: input.pricingModel,
       hourlyFloorHours: config.hourlyMinFloorHours,
       vehicleClass: pricingClass,
       requiresDg: input.requiresDg,
+      extraHandlingMinutes,
     });
 
     const classRow = classes.find((c) => c.code === pricingClass);
@@ -1291,9 +1309,14 @@ export class JobsService {
       billableHours: route.billableHours,
       hourlyMinFloorHours: config.hourlyMinFloorHours,
       globalHardFloorCents: globalFloor,
+      gstPercent: config.gstPercent,
     });
     const pickupStop =
       orderedStops.find((s) => s.stopType === 'PICKUP') ?? orderedStops[0] ?? null;
+    const parsedPickupAt = input.pickupAt ? new Date(input.pickupAt) : null;
+    const atDate =
+      parsedPickupAt && !Number.isNaN(parsedPickupAt.getTime()) ? parsedPickupAt : null;
+    const isTrailerClass = pricingClass === 'SEMI' || pricingClass === 'BDOUBLE';
     const floored = await this.withHardFloorEstimate({
       marketEstimateIncGstCents,
       gstPercent: config.gstPercent,
@@ -1301,7 +1324,13 @@ export class JobsService {
       pricingModel: input.pricingModel,
       distanceKm: route.distanceKm,
       billableHours: route.billableHours,
+      at: atDate,
       pickupState: pickupStop?.state ?? null,
+      bodyCode: input.bodyCode ?? null,
+      requiresReefer: Boolean(input.requiresReefer),
+      requiresDg: Boolean(input.requiresDg),
+      requiresMezzanineFloor: isTrailerClass && Boolean(input.requiresMezzanineFloor),
+      backhaul: Boolean(input.isBackhaul),
     });
     const estimateIncGstCents = floored.estimate.amountIncGstCents;
     const range = estimateRangeIncGstCents({
@@ -1314,7 +1343,7 @@ export class JobsService {
     });
     const minBillableHours =
       input.pricingModel === 'HOURLY' ? config.hourlyMinFloorHours : null;
-    const legacyMinCharge =
+    const legacyMinChargeEx =
       input.pricingModel === 'HOURLY'
         ? Math.max(
             globalFloor,
@@ -1322,6 +1351,7 @@ export class JobsService {
             Math.round(config.hourlyMinFloorHours * rates.hourlyRateCents),
           )
         : Math.max(globalFloor, rates.perKmMinBaseCents);
+    const legacyMinCharge = applyGstCents(legacyMinChargeEx, config.gstPercent);
     const hardFloorInc = floored.rateFloorIncGstCents ?? 0;
     const minChargeIncGstCents = Math.max(legacyMinCharge, hardFloorInc);
     const estimateExGstCents = gstSplitFromIncCents(
@@ -1353,8 +1383,13 @@ export class JobsService {
       hourlyRateCents: input.pricingModel === 'HOURLY' ? rates.hourlyRateCents : null,
       perKmRateCents: input.pricingModel === 'PER_KM' ? rates.perKmRateCents : null,
       minBaseCents: Math.max(
-        globalFloor,
-        input.pricingModel === 'HOURLY' ? rates.hourlyMinBaseCents : rates.perKmMinBaseCents,
+        applyGstCents(
+          Math.max(
+            globalFloor,
+            input.pricingModel === 'HOURLY' ? rates.hourlyMinBaseCents : rates.perKmMinBaseCents,
+          ),
+          config.gstPercent,
+        ),
         hardFloorInc,
       ),
       minChargeIncGstCents,
@@ -1553,7 +1588,10 @@ export class JobsService {
         where: { id: job.id },
         data: {
           ...(input.siteInductionUrl !== undefined
-            ? { siteInductionUrl: input.siteInductionUrl ?? null }
+            ? {
+                siteInductionUrl: input.siteInductionUrl ?? null,
+                ...(input.siteInductionUrl ? { requiresSiteInduction: true } : {}),
+              }
             : {}),
           ...(input.siteInductionNotes !== undefined
             ? { siteInductionNotes: input.siteInductionNotes?.trim() || null }
@@ -1763,6 +1801,7 @@ export class JobsService {
       billableHours: route.billableHours,
       hourlyMinFloorHours: config.hourlyMinFloorHours,
       globalHardFloorCents: globalFloor,
+      gstPercent: config.gstPercent,
     });
     const gstRatePercent = config.gstPercent;
     const pickupStopForFloor =
@@ -1825,6 +1864,11 @@ export class JobsService {
         pricingVehicleClass,
         siteManeuverability: input.siteManeuverability,
         siteFacility: input.siteFacility,
+        requiresSiteInduction: Boolean(
+          input.requiresSiteInduction ||
+            input.siteInductionUrl ||
+            input.stops.some((s) => Boolean((s as { siteInductionUrl?: string | null }).siteInductionUrl)),
+        ),
         siteInductionUrl: input.siteInductionUrl ?? null,
         siteInductionNotes: input.siteInductionNotes?.trim() || null,
         siteInductionMode: (input.siteInductionMode ?? 'REQUIRED_AFTER_AWARD') as never,
@@ -2065,6 +2109,7 @@ export class JobsService {
       billableHours: route.billableHours,
       hourlyMinFloorHours: config.hourlyMinFloorHours,
       globalHardFloorCents: globalFloor,
+      gstPercent: config.gstPercent,
     });
     const gstRatePercent = config.gstPercent;
     const pickupStopForFloor =
@@ -2128,6 +2173,11 @@ export class JobsService {
         pricingVehicleClass,
         siteManeuverability: input.siteManeuverability,
         siteFacility: input.siteFacility,
+        requiresSiteInduction: Boolean(
+          input.requiresSiteInduction ||
+            input.siteInductionUrl ||
+            input.stops.some((s) => Boolean((s as { siteInductionUrl?: string | null }).siteInductionUrl)),
+        ),
         siteInductionUrl: input.siteInductionUrl ?? null,
         siteInductionNotes: input.siteInductionNotes?.trim() || null,
         siteInductionMode: (input.siteInductionMode ?? 'REQUIRED_AFTER_AWARD') as never,

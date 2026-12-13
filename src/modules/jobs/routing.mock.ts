@@ -85,14 +85,16 @@ export function routeFromValhalla(params: {
   pricingModel: 'PER_KM' | 'HOURLY';
   hourlyFloorHours?: number;
   hasToll?: boolean | null;
+  extraHandlingMinutes?: number;
 }): RouteEstimate {
   const { pricingModel, hourlyFloorHours = HOURLY_FLOOR_HOURS } = params;
   const km = Math.round(Math.max(0, params.distanceKm) * 10) / 10;
   const drivingMinutes = Math.max(0, Math.round(params.drivingMinutes));
+  const handlingMinutes = Math.max(0, Math.round(params.extraHandlingMinutes ?? 0));
   const drivingHours = drivingMinutes / 60;
   const fatigueBreakMinutes =
     drivingHours > FATIGUE_THRESHOLD_HOURS ? FATIGUE_BREAK_MINUTES : 0;
-  const totalDurationMinutes = drivingMinutes + fatigueBreakMinutes;
+  const totalDurationMinutes = drivingMinutes + fatigueBreakMinutes + handlingMinutes;
   const billableHours =
     pricingModel === 'HOURLY'
       ? Math.max(hourlyFloorHours, Math.ceil((totalDurationMinutes / 60) * 4) / 4)
@@ -119,15 +121,21 @@ export function routeFromDistanceKm(
   distanceKm: number,
   pricingModel: 'PER_KM' | 'HOURLY',
   hourlyFloorHours: number = HOURLY_FLOOR_HOURS,
+  extraHandlingMinutes: number = 0,
 ): RouteEstimate {
   const km = Math.round(Math.max(0, distanceKm) * 10) / 10;
+  const handlingMinutes = Math.max(0, Math.round(extraHandlingMinutes));
   if (km <= 0) {
+    const billable =
+      pricingModel === 'HOURLY'
+        ? Math.max(hourlyFloorHours, Math.ceil((handlingMinutes / 60) * 4) / 4)
+        : null;
     return {
       distanceKm: 0,
       drivingMinutes: 0,
       fatigueBreakMinutes: 0,
-      totalDurationMinutes: 0,
-      billableHours: pricingModel === 'HOURLY' ? hourlyFloorHours : null,
+      totalDurationMinutes: handlingMinutes,
+      billableHours: billable,
       mock: true,
     };
   }
@@ -135,7 +143,7 @@ export function routeFromDistanceKm(
   const drivingMinutes = Math.round((km / AVG_SPEED_KMH) * 60);
   const drivingHours = drivingMinutes / 60;
   const fatigueBreakMinutes = drivingHours > FATIGUE_THRESHOLD_HOURS ? FATIGUE_BREAK_MINUTES : 0;
-  const totalDurationMinutes = drivingMinutes + fatigueBreakMinutes;
+  const totalDurationMinutes = drivingMinutes + fatigueBreakMinutes + handlingMinutes;
   const billableHours =
     pricingModel === 'HOURLY'
       ? Math.max(hourlyFloorHours, Math.ceil((totalDurationMinutes / 60) * 4) / 4)
@@ -158,10 +166,11 @@ export function estimateRoute(params: {
   stops: LatLng[];
   pricingModel: 'PER_KM' | 'HOURLY';
   hourlyFloorHours?: number;
+  extraHandlingMinutes?: number;
 }): RouteEstimate {
-  const { stops, pricingModel, hourlyFloorHours } = params;
+  const { stops, pricingModel, hourlyFloorHours, extraHandlingMinutes = 0 } = params;
   if (stops.length < 2) {
-    return routeFromDistanceKm(0, pricingModel, hourlyFloorHours);
+    return routeFromDistanceKm(0, pricingModel, hourlyFloorHours, extraHandlingMinutes);
   }
 
   let distanceKm = 0;
@@ -169,7 +178,7 @@ export function estimateRoute(params: {
     distanceKm += haversineKm(stops[i], stops[i + 1]) * ROAD_FACTOR;
   }
   distanceKm = Math.round(distanceKm * 10) / 10;
-  return routeFromDistanceKm(distanceKm, pricingModel, hourlyFloorHours);
+  return routeFromDistanceKm(distanceKm, pricingModel, hourlyFloorHours, extraHandlingMinutes);
 }
 
 /** Naive nearest-neighbour TSP for ≤4 stops (keeps first as start).

@@ -1,17 +1,27 @@
-import { Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { randomInt } from 'crypto';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 
 @Injectable()
 export class NhvrRoadsideService {
   constructor(private readonly prisma: PrismaService) {}
 
-  private generateRandomPin(): string {
-    return Math.floor(1000 + Math.random() * 9000).toString();
+  private async generateUniquePin(): Promise<string> {
+    const now = new Date();
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const candidate = randomInt(100000, 1000000).toString();
+      const collision = await this.prisma.ewdRoadsideSession.findFirst({
+        where: { accessPin: candidate, isActive: true, expiresAt: { gt: now } },
+        select: { id: true },
+      });
+      if (!collision) return candidate;
+    }
+    return randomInt(100000, 1000000).toString();
   }
 
   async createRoadsideSession(driverId: string) {
     const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 minutes
-    const pin = this.generateRandomPin();
+    const pin = await this.generateUniquePin();
     await this.prisma.ewdRoadsideSession.updateMany({
       where: { driverId, isActive: true },
       data: { isActive: false },

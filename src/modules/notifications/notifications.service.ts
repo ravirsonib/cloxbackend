@@ -2152,6 +2152,46 @@ export class NotificationsService {
     };
   }
 
+  /** Notify Sender and Carrier when assigned driver completes site induction (status-only; no provider or URL). */
+  async notifySiteInductionCompleted(params: {
+    senderEmails: string[];
+    carrierEmails: string[];
+    jobId: string;
+    jobRefCode?: string | null;
+    jobTitle: string | null;
+    driverName: string;
+    completedAt: Date;
+  }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
+    const completedStr = params.completedAt.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+    const details: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
+      { label: 'Driver', value: params.driverName },
+      { label: 'Site induction', value: 'Induction done' },
+      { label: 'Completed at', value: completedStr },
+    ];
+    const targets = new Set<string>();
+    for (const e of [...params.senderEmails, ...params.carrierEmails]) {
+      if (e?.includes('@')) targets.add(e.trim().toLowerCase());
+    }
+    const results = await Promise.all(
+      [...targets].map((to) =>
+        this.sendBranded({
+          to,
+          subject: `CLOX — site induction completed (${jobRef})`,
+          text: `${params.driverName} has completed the required site induction for ${params.jobTitle || jobRef} at ${completedStr}.`,
+          eyebrow: 'Site induction',
+          title: 'Site induction completed',
+          intro: `${params.driverName} has marked the site induction as done for this shipment.`,
+          details,
+          cta: this.loginCta(),
+        }),
+      ),
+    );
+    return { sentTo: [...targets], results };
+  }
+
   /** M10 Phase D — breakdown / exception report PDF attached */
   async notifyBreakdownReport(params: {
     carrierEmails: string[];

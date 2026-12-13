@@ -33,6 +33,8 @@ import {
   CompanyStatus,
   CompanyType,
   ComplianceCaseStatus,
+  ComplianceDocStatus,
+  ComplianceDocType,
   DriverStatus,
   JobStatus,
   Prisma,
@@ -41,6 +43,7 @@ import {
   TripExceptionStatus,
   TripStatus,
   UserStatus,
+  VehicleMaintenanceCause,
   VehicleStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -262,7 +265,12 @@ export class AdminService {
 
       // Carriers
       this.prisma.company.count({ where: { type: CompanyType.CARRIER } }),
-      this.prisma.company.count({ where: { type: CompanyType.CARRIER, status: CompanyStatus.ACTIVE } }),
+      this.prisma.company.count({
+        where: {
+          type: CompanyType.CARRIER,
+          status: { in: [CompanyStatus.ACTIVE, CompanyStatus.BID_ELIGIBLE] },
+        },
+      }),
       this.prisma.company.count({ where: { type: CompanyType.CARRIER, status: CompanyStatus.PENDING_REVIEW } }),
       this.prisma.company.count({ where: { type: CompanyType.CARRIER, ...createdAtFilter } }),
 
@@ -1359,6 +1367,22 @@ export class AdminService {
         'Reactivate the carrier company before reactivating its vehicles',
       );
     }
+    if (vehicle.maintenanceCause === VehicleMaintenanceCause.RWC_EXPIRED) {
+      const validRwc = await this.prisma.complianceDocument.findFirst({
+        where: {
+          vehicleId: id,
+          docType: ComplianceDocType.RWC,
+          status: ComplianceDocStatus.APPROVED,
+          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+        },
+        select: { id: true },
+      });
+      if (!validRwc) {
+        throw new BadRequestException(
+          'Cannot reactivate a vehicle with an expired RWC/COI. Upload and approve a valid RWC/COI document first.',
+        );
+      }
+    }
 
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.vehicle.update({
@@ -2188,6 +2212,23 @@ export class AdminService {
       });
     }
 
+    // ATO 5-7 year tax record retention: never hard-delete jobs with succeeded payment events or paid settlement lines.
+    const [paidPaymentCount, paidSettlementCount] = await Promise.all([
+      this.prisma.paymentEvent.count({
+        where: { jobId: id, status: 'SUCCEEDED' },
+      }),
+      this.prisma.settlementLine.count({
+        where: { jobId: id, status: 'PAID' },
+      }),
+    ]);
+    if (paidPaymentCount > 0 || paidSettlementCount > 0) {
+      throw new BadRequestException({
+        message:
+          'Cannot hard-delete a job with recorded payment or settlement history (ATO tax record retention). Keep it archived/cancelled instead.',
+        code: 'JOB_HAS_FINANCIAL_RECORDS',
+      });
+    }
+
     await this.prisma.$transaction(async (tx) => {
       if (job.trip) {
         await tx.surcharge.deleteMany({ where: { tripId: job.trip.id } });
@@ -2397,6 +2438,7 @@ export class AdminService {
     });
     return {
       id: updated.id,
+      enableStateMasterTier: Boolean((updated as any).enableStateMasterTier),
       rescueDiscountPercent: updated.rescueDiscountPercent,
       marketplaceRelistSlaMs: updated.marketplaceRelistSlaMs,
       driverUnavailableScoreDelta: updated.driverUnavailableScoreDelta,
@@ -2646,8 +2688,10 @@ export class AdminService {
 }
 
 function csvEscape(value: string): string {
-  if (/[",\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+  // Neutralize CSV formula injection in spreadsheet apps (Excel / Google Sheets).
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safe;
 }
