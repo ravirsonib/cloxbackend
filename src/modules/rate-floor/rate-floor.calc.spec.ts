@@ -5,7 +5,12 @@ import {
   exGstToIncGstCents,
   fuelAdjCentsPerKm,
 } from './rate-floor.calc';
-import { DEFAULT_BODY_LOADINGS, inferBodyCode, resolveAdditiveBodyLoadings } from './rate-floor.body';
+import {
+  DEFAULT_BODY_LOADINGS,
+  inferBodyCode,
+  inferJobBodyCode,
+  resolveAdditiveBodyLoadings,
+} from './rate-floor.body';
 import { DEFAULT_RATE_FLOOR_LINES } from './rate-floor.defaults';
 import { applyWeeklyDieselCap, mondayOfWeek, percentChange } from './rate-floor.fuel';
 import { DEFAULT_LABOUR_MULTIPLIERS } from './rate-floor.defaults';
@@ -277,6 +282,46 @@ describe('Wave 2.3 body loadings', () => {
     );
     expect(dryOnly.loadingPct).toBe(0);
     expect(dryOnly.bodyCode).toBe('DRY');
+
+    const reeferClassWithDg = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'REEFER', requiresReefer: true, requiresDg: true },
+      DEFAULT_BODY_LOADINGS,
+    );
+    expect(reeferClassWithDg.loadingPct).toBe(12.5);
+    expect(reeferClassWithDg.appliedBodyCodes).toEqual(['DG']);
+
+    const craneClassWithDg = resolveAdditiveBodyLoadings(
+      { vehicleClassCode: 'CRANE', requiresDg: true },
+      DEFAULT_BODY_LOADINGS,
+    );
+    expect(craneClassWithDg.loadingPct).toBe(12.5);
+    expect(craneClassWithDg.appliedBodyCodes).toEqual(['DG']);
+
+    expect(
+      inferJobBodyCode({ loadTypeSubtypes: ['LIQUID:TANKER'], vehicleClassCode: 'SEMI' }),
+    ).toBe('TANKER');
+    expect(
+      inferJobBodyCode({ loadTypeSubtypes: ['LIQUID:IBCS'], vehicleClassCode: 'SEMI' }),
+    ).toBeUndefined();
+    expect(
+      inferJobBodyCode({ requiredTrailerBodyType: 'TIPPER', vehicleClassCode: 'SEMI' }),
+    ).toBe('TIPPER');
+    expect(
+      inferJobBodyCode({
+        siteFacility: 'GROUND_LEVEL',
+        vehicleClassCode: 'RIGID_4_6T',
+        loadTypeSubtypes: ['GENERAL:PALLETISED'],
+        deadWeightKg: 1000,
+      }),
+    ).toBe('TAILLIFT');
+    expect(
+      inferJobBodyCode({
+        siteFacility: 'GROUND_LEVEL',
+        vehicleClassCode: 'UTE',
+        loadTypeSubtypes: ['GENERAL:CARTONS'],
+        deadWeightKg: 40,
+      }),
+    ).toBeUndefined();
   });
 });
 

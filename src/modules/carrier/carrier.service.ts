@@ -70,6 +70,14 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { companyHasMockCarrierConnect } from '../payments/stripe-mock-ids.util';
 import { StripeService } from '../payments/stripe.service';
 import {
+  activeVehiclesHaveRwc as checkActiveVehiclesHaveRwc,
+  evaluateCarrierBidGoNoGo,
+  hasActiveCarrierDriver,
+  type CarrierReadinessCompany,
+  type CarrierReadinessDoc,
+  type CarrierReadinessVehicle,
+} from './carrier-readiness.util';
+import {
   aggregateUnitPills,
   assertUnitsComplete,
   defaultCombinationConfigForClass,
@@ -161,7 +169,7 @@ export class CarrierService {
 
   /** At least one ACTIVE driver (invite/pending alone does not unlock bidding). */
   private driversReady(company: { drivers: Array<{ status: string }> }) {
-    return company.drivers.some((d) => d.status === 'ACTIVE');
+    return hasActiveCarrierDriver(company);
   }
 
   /**
@@ -169,25 +177,8 @@ export class CarrierService {
    * Drivers are {@link driversReady} — do not fold them in (checklist would blame trucks).
    */
   private fleetReady(company: {
-    vehicles: Array<{
-      id?: string;
-      status: string;
-      vehicleClass?: string | null;
-      combinationConfig?: CombinationConfig | CombinationConfigCode | null;
-      registration?: string | null;
-      units?: Array<{
-        role: VehicleUnitRole | VehicleUnitRoleCode;
-        registration?: string | null;
-        id?: string;
-      }>;
-    }>;
-    complianceDocuments?: Array<{
-      docType: ComplianceDocType;
-      vehicleId?: string | null;
-      vehicleUnitId?: string | null;
-      status?: ComplianceDocStatus | string;
-      expiresAt?: Date | null;
-    }>;
+    vehicles: CarrierReadinessVehicle[];
+    complianceDocuments?: CarrierReadinessDoc[];
   }) {
     return this.activeVehiclesHaveRwc(company);
   }
@@ -195,118 +186,16 @@ export class CarrierService {
   /**
    * True when at least one ACTIVE vehicle has registration + eligible
    * non-expired RWC/COI for every required combination unit.
-   * Incomplete trucks (e.g. B-double missing Trailer 2) do not unlock bidding,
-   * but they must not block the company when another truck is ready.
-   * Company-level RWC does not count.
    */
   private activeVehiclesHaveRwc(company: {
-    vehicles: Array<{
-      id?: string;
-      status: string;
-      vehicleClass?: string | null;
-      combinationConfig?: CombinationConfig | CombinationConfigCode | null;
-      registration?: string | null;
-      units?: Array<{
-        role: VehicleUnitRole | VehicleUnitRoleCode;
-        registration?: string | null;
-        id?: string;
-      }>;
-    }>;
-    complianceDocuments?: Array<{
-      docType: ComplianceDocType;
-      vehicleId?: string | null;
-      vehicleUnitId?: string | null;
-      status?: ComplianceDocStatus | string;
-      expiresAt?: Date | null;
-    }>;
+    vehicles: CarrierReadinessVehicle[];
+    complianceDocuments?: CarrierReadinessDoc[];
   }) {
-    const activeVehicles = company.vehicles.filter((v) => v.status === 'ACTIVE' && v.id);
-    if (activeVehicles.length < 1) return false;
-    const rwcDocs = (company.complianceDocuments ?? []).filter(
-      (d) => d.docType === ComplianceDocType.RWC && d.vehicleId,
-    );
-    return activeVehicles.some((v) => {
-      const config = (v.combinationConfig ??
-        defaultCombinationConfigForClass(v.vehicleClass)) as CombinationConfigCode;
-      const unitRows =
-        v.units && v.units.length > 0
-          ? v.units
-          : [
-              {
-                role: 'POWERED' as VehicleUnitRoleCode,
-                registration: v.registration,
-                id: undefined as string | undefined,
-              },
-            ];
-      const completenessInput = unitRows.map((u) => {
-        const unitId = u.id;
-        const rwc =
-          rwcDocs.find(
-            (d) =>
-              d.vehicleId === v.id &&
-              (unitId
-                ? d.vehicleUnitId === unitId
-                : !d.vehicleUnitId || u.role === 'POWERED'),
-          ) ??
-          (u.role === 'POWERED'
-            ? rwcDocs.find((d) => d.vehicleId === v.id && !d.vehicleUnitId)
-            : undefined);
-        return {
-          role: u.role as VehicleUnitRoleCode,
-          registration: u.registration,
-          rwc: rwc
-            ? { status: String(rwc.status ?? 'UPLOADED'), expiresAt: rwc.expiresAt ?? null }
-            : null,
-        };
-      });
-      return assertUnitsComplete(v.vehicleClass, config, completenessInput).ok;
-    });
+    return checkActiveVehiclesHaveRwc(company);
   }
 
-  private goNoGo(company: {
-    status: CompanyStatus;
-    stripeConnectPayoutsEnabled: boolean;
-    abn: string | null;
-    capabilities: string[];
-    serviceRegionCodes: string[];
-    vehicles: Array<{
-      id?: string;
-      status: string;
-      vehicleClass?: string | null;
-      combinationConfig?: CombinationConfig | CombinationConfigCode | null;
-      registration?: string | null;
-      units?: Array<{
-        role: VehicleUnitRole | VehicleUnitRoleCode;
-        registration?: string | null;
-        id?: string;
-      }>;
-    }>;
-    drivers: Array<{ status: string }>;
-    complianceDocuments?: Array<{
-      docType: ComplianceDocType;
-      vehicleId?: string | null;
-      vehicleUnitId?: string | null;
-      status?: ComplianceDocStatus | string;
-      expiresAt?: Date | null;
-    }>;
-  }) {
-    const opsApproved = company.status === CompanyStatus.BID_ELIGIBLE;
-    const connectOk = company.stripeConnectPayoutsEnabled;
-    const fleetOk = this.fleetReady(company);
-    const driversOk = this.driversReady(company);
-    const profileOk = Boolean(company.abn);
-    const capsOk = company.serviceRegionCodes.length >= 1;
-    return {
-      profileComplete: profileOk,
-      connectReady: connectOk,
-      fleetReady: fleetOk,
-      driversReady: driversOk,
-      capabilitiesSet: capsOk,
-      opsApproved,
-      canBid: opsApproved && connectOk && fleetOk && driversOk && profileOk && capsOk,
-      netPayoutHint:
-        'Carrier receives national carrier % of settlement gross (default 70%); CLOX pool nests Super/State/Local',
-    };
+  private goNoGo(company: CarrierReadinessCompany) {
+    return evaluateCarrierBidGoNoGo(company);
   }
 
   private wizardStep(company: {

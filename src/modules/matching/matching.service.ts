@@ -35,6 +35,7 @@ import { AuditService } from '../audit/audit.service';
 import { CarrierService } from '../carrier/carrier.service';
 import { JobsService } from '../jobs/jobs.service';
 import { RateFloorService } from '../rate-floor/rate-floor.service';
+import { inferJobBodyCode } from '../rate-floor/rate-floor.body';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -120,6 +121,10 @@ export class MatchingService {
       requiresDg: boolean;
       requiresMezzanineFloor?: boolean | null;
       isBackhaul?: boolean | null;
+      loadTypeSubtypes?: string[];
+      siteFacility?: string | null;
+      deadWeightKg?: number | null;
+      requiredTrailerBodyType?: string | null;
       rateFloorIncGstCents?: number | null;
       rateFloorExGstCents?: number | null;
       rateFloorVersionId?: string | null;
@@ -148,6 +153,13 @@ export class MatchingService {
           params.job.stops?.find((s) => s.stopType === 'PICKUP') ??
           params.job.stops?.[0] ??
           null;
+        const resolvedBodyCode = inferJobBodyCode({
+          vehicleClassCode: params.vehicleClass,
+          loadTypeSubtypes: params.job.loadTypeSubtypes,
+          siteFacility: params.job.siteFacility,
+          deadWeightKg: params.job.deadWeightKg,
+          requiredTrailerBodyType: params.job.requiredTrailerBodyType,
+        });
         const floor = await this.rateFloor.calculate({
           vehicleClassCode: params.vehicleClass,
           pricingModel: params.pricingModel,
@@ -155,6 +167,7 @@ export class MatchingService {
           billableHours: params.job.billableHours,
           at: params.job.pickupAt,
           pickupState: pickupStop?.state ?? null,
+          bodyCode: resolvedBodyCode,
           requiresReefer: params.job.requiresReefer,
           requiresDg: params.job.requiresDg,
           requiresMezzanineFloor: Boolean(params.job.requiresMezzanineFloor),

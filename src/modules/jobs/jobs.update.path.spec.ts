@@ -70,6 +70,7 @@ describe('JobsService updateJob', () => {
     const senderService = {
       getBookingEligibility: jest.fn().mockResolvedValue({
         canBook,
+        canDraft: canBook,
         goNoGo: { canBook },
       }),
     };

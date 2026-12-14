@@ -57,7 +57,7 @@ function classRates(params: {
   return {
     perKmRateCents,
     hourlyRateCents,
-    perKmMinBaseCents: perKmRateCents * 20,
+    perKmMinBaseCents: perKmRateCents * 25,
     hourlyMinBaseCents: hourlyRateCents * 4,
     perKmGuidanceMinCents: Math.round(params.perKmMin * 100),
     perKmGuidanceMaxCents: Math.round(params.perKmMax * 100),
@@ -489,7 +489,71 @@ export function recommendVehicleClassFromDims(
   return active[active.length - 1].code;
 }
 
-/** Recommend minimum class from chargeable weight (+ optional physical dimensions and custom classes catalog). */
+const CONTAINER_CAPABLE_CLASSES = new Set(['CONTAINER', 'SEMI', 'BDOUBLE', 'ROAD_TRAIN']);
+const REEFER_CAPABLE_CLASSES = new Set(['REEFER', 'SEMI', 'BDOUBLE', 'ROAD_TRAIN']);
+const OVERSIZE_CAPABLE_CLASSES = new Set(['FLATBED', 'CRANE', 'SEMI', 'BDOUBLE', 'ROAD_TRAIN']);
+const HEAVY_PLANT_CAPABLE_CLASSES = new Set([
+  'UTE',
+  'FLATBED',
+  'CRANE',
+  'SEMI',
+  'BDOUBLE',
+  'ROAD_TRAIN',
+]);
+
+/**
+ * True when a vehicle class is physically capable of carrying the selected load types
+ * (per docs/product/vehicle-pricing-and-load-types.md §5).
+ */
+export function isVehicleClassCompatibleWithLoadTypes(
+  classCode: string | null | undefined,
+  loadTypes?: readonly string[] | null,
+): boolean {
+  if (!classCode) return false;
+  if (!loadTypes || loadTypes.length === 0) return true;
+  const code = classCode.trim().toUpperCase();
+  const types = new Set(loadTypes.map((t) => t.trim().toUpperCase()));
+
+  if (types.has('CONTAINERS') && !CONTAINER_CAPABLE_CLASSES.has(code)) {
+    return false;
+  }
+  if (types.has('REEFER') && !REEFER_CAPABLE_CLASSES.has(code)) {
+    return false;
+  }
+  if (types.has('OVERSIZE') && !OVERSIZE_CAPABLE_CLASSES.has(code)) {
+    return false;
+  }
+  if (
+    (types.has('HEAVY_MACHINERY') || types.has('VEHICLES_PLANT')) &&
+    !HEAVY_PLANT_CAPABLE_CLASSES.has(code)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** True when a vehicle class spec physically fits chargeable weight and cargo dimensions. */
+export function vehicleClassFitsCargo(
+  spec: VehicleClassSpec,
+  chargeableKg: number,
+  dims?: {
+    lengthCm?: number | null;
+    widthCm?: number | null;
+    heightCm?: number | null;
+  },
+): boolean {
+  const l = dims?.lengthCm ?? 0;
+  const w = dims?.widthCm ?? 0;
+  const h = dims?.heightCm ?? 0;
+  const weightOk = chargeableKg <= spec.maxChargeableWeightKg;
+  const dimsOk =
+    (l <= 0 || l <= spec.maxLengthCm) &&
+    (w <= 0 || w <= spec.maxWidthCm) &&
+    (h <= 0 || h <= spec.maxHeightCm);
+  return weightOk && dimsOk;
+}
+
+/** Recommend minimum class from chargeable weight (+ optional physical dimensions, load types, and custom classes catalog). */
 export function recommendVehicleClass(
   chargeableKg: number,
   dims?: {
@@ -498,6 +562,7 @@ export function recommendVehicleClass(
     heightCm?: number | null;
   },
   classes: VehicleClassSpec[] = DEFAULT_VEHICLE_CLASSES,
+  options?: { loadTypes?: readonly string[] | null },
 ): string {
   const active = classes
     .filter((c) => c.isActive !== false)
@@ -505,22 +570,18 @@ export function recommendVehicleClass(
 
   if (active.length === 0) return 'BDOUBLE';
 
-  const l = dims?.lengthCm ?? 0;
-  const w = dims?.widthCm ?? 0;
-  const h = dims?.heightCm ?? 0;
+  const compatible = active.filter((cls) =>
+    isVehicleClassCompatibleWithLoadTypes(cls.code, options?.loadTypes),
+  );
+  const pool = compatible.length > 0 ? compatible : active;
 
-  for (const cls of active) {
-    const weightOk = chargeableKg <= cls.maxChargeableWeightKg;
-    const dimsOk =
-      (l <= 0 || l <= cls.maxLengthCm) &&
-      (w <= 0 || w <= cls.maxWidthCm) &&
-      (h <= 0 || h <= cls.maxHeightCm);
-    if (weightOk && dimsOk) {
+  for (const cls of pool) {
+    if (vehicleClassFitsCargo(cls, chargeableKg, dims)) {
       return cls.code;
     }
   }
 
-  return active[active.length - 1].code;
+  return pool[pool.length - 1].code;
 }
 
 /**

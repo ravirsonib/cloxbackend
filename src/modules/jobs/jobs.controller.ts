@@ -83,7 +83,9 @@ export class JobsController {
         ? Math.max(body.peakOnboardKg, volumetricKg)
         : chargeable;
     const classes = await this.jobsService.getActiveVehicleClasses();
-    const recommended = recommendVehicleClass(classWeightKg, body, classes);
+    const recommended = recommendVehicleClass(classWeightKg, body, classes, {
+      loadTypes: body.loadTypes,
+    });
     const matchedClass = classes.find((c) => c.code === recommended);
     return {
       chargeableWeightKg: chargeable,

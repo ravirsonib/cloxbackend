@@ -66,6 +66,7 @@ describe('JobsService createJob + list/get paths', () => {
     const senderService = {
       getBookingEligibility: jest.fn().mockResolvedValue({
         canBook,
+        canDraft: canBook,
         goNoGo: { canBook },
       }),
     };
@@ -143,6 +144,7 @@ describe('JobsService createJob + list/get paths', () => {
         findFirst: jest.fn().mockResolvedValue(null),
       },
       job: {
+        count: jest.fn().mockResolvedValue(0),
         create: jest.fn().mockResolvedValue(created),
         findFirst: jest.fn(),
         findMany: jest.fn(),
@@ -219,6 +221,7 @@ describe('JobsService createJob + list/get paths', () => {
         findFirst: jest.fn().mockResolvedValue(null),
       },
       job: {
+        count: jest.fn().mockResolvedValue(0),
         create: jest.fn().mockResolvedValue(created),
       },
     };

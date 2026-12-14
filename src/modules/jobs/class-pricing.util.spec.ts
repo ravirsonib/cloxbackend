@@ -1,5 +1,6 @@
 import {
   applyGstCents,
+  applyMarketModifiersIncGstCents,
   estimateRangeIncGstCents,
   quoteForModel,
   quoteHourlyIncGstCents,
@@ -104,5 +105,49 @@ describe('class-pricing.util', () => {
     });
     const expectedEx = Math.max(legacy.perKmMinBaseCents, rates.perKmMinBaseCents, 40 * 340);
     expect(q).toBe(applyGstCents(expectedEx, 10));
+  });
+
+  it('uses 25 km minimum distance on short PER_KM trips (aligned with Rate Floor)', () => {
+    const ute = resolveClassRates(
+      'UTE',
+      DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'UTE'),
+      legacy,
+    );
+    expect(ute.perKmMinBaseCents).toBe(250 * 25);
+    const range = estimateRangeIncGstCents({
+      pricingModel: 'PER_KM',
+      pricingClass: 'UTE',
+      classes: DEFAULT_VEHICLE_CLASSES,
+      legacy,
+      distanceKm: 5,
+      billableHours: null,
+    });
+    expect(range.minIncGstCents).toBe(applyGstCents(200 * 25, 10));
+    expect(range.maxIncGstCents).toBe(applyGstCents(300 * 25, 10));
+  });
+
+  it('applyMarketModifiersIncGstCents applies body loading and HOURLY labour uplift', () => {
+    // $200 ex GST ($220 inc GST) + 12.5% DG -> $225 ex GST -> $247.50 inc GST
+    expect(
+      applyMarketModifiersIncGstCents({
+        baseIncGstCents: 22_000,
+        gstPercent: 10,
+        pricingModel: 'PER_KM',
+        bodyLoadingPct: 12.5,
+        labourAddExGstCents: 5000, // ignored for PER_KM
+      }),
+    ).toBe(24_750);
+
+    // $340 ex GST ($374 inc GST) + $137.60 Sunday labour + 20% REEFER -> $573.12 ex GST -> $630.43 inc GST
+    const expectedEx = Math.round((34_000 + 13_760) * 1.2);
+    expect(
+      applyMarketModifiersIncGstCents({
+        baseIncGstCents: 37_400,
+        gstPercent: 10,
+        pricingModel: 'HOURLY',
+        bodyLoadingPct: 20,
+        labourAddExGstCents: 13_760,
+      }),
+    ).toBe(applyGstCents(expectedEx, 10));
   });
 });

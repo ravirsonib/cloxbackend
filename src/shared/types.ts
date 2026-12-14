@@ -1795,6 +1795,8 @@ export const jobRecommendSchema = jobCargoFieldsSchema
   .extend({
     /** When set (stop load profile peak), class recommend uses max(peak, volumetric). */
     peakOnboardKg: z.number().positive().max(MAX_JOB_DEAD_WEIGHT_KG).optional(),
+    /** Optional load types (e.g. REEFER, CONTAINERS, OVERSIZE) so incapable classes are excluded. */
+    loadTypes: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
   })
   .superRefine(refineJobCargoChargeable);
 

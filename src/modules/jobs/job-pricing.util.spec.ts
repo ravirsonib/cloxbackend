@@ -1,11 +1,14 @@
 import {
+  DEFAULT_VEHICLE_CLASSES,
   MAX_JOB_CHARGEABLE_WEIGHT_KG,
   chargeableWeightKg,
   isJobCargoOverLimit,
   isVehicleAdequateForJob,
   isVehicleClassAdequate,
+  isVehicleClassCompatibleWithLoadTypes,
   licenceCoversVehicleClass,
   recommendVehicleClass,
+  vehicleClassFitsCargo,
 } from './job-pricing.util';
 import { estimateRoute } from './routing.mock';
 
@@ -49,6 +52,31 @@ describe('job-pricing.util', () => {
     expect(recommendVehicleClass(1000)).toBe('UTE');
     expect(recommendVehicleClass(1001)).toBe('VAN_MWB');
     expect(recommendVehicleClass(2000)).toBe('RIGID_1_2T');
+  });
+
+  it('excludes incapable vehicle classes for REEFER, CONTAINERS, OVERSIZE, and HEAVY_MACHINERY', () => {
+    expect(recommendVehicleClass(500, undefined, DEFAULT_VEHICLE_CLASSES, { loadTypes: ['REEFER'] })).toBe('REEFER');
+    expect(recommendVehicleClass(15000, undefined, DEFAULT_VEHICLE_CLASSES, { loadTypes: ['REEFER'] })).toBe('SEMI');
+    expect(
+      recommendVehicleClass(
+        12000,
+        { lengthCm: 606, widthCm: 244, heightCm: 259 },
+        DEFAULT_VEHICLE_CLASSES,
+        { loadTypes: ['CONTAINERS'] },
+      ),
+    ).toBe('SEMI');
+    expect(recommendVehicleClass(1200, undefined, DEFAULT_VEHICLE_CLASSES, { loadTypes: ['OVERSIZE'] })).toBe('FLATBED');
+    expect(recommendVehicleClass(1200, undefined, DEFAULT_VEHICLE_CLASSES, { loadTypes: ['HEAVY_MACHINERY'] })).toBe('FLATBED');
+    expect(isVehicleClassCompatibleWithLoadTypes('UTE', ['REEFER'])).toBe(false);
+    expect(isVehicleClassCompatibleWithLoadTypes('RIGID_12_14', ['CONTAINERS'])).toBe(false);
+    expect(isVehicleClassCompatibleWithLoadTypes('SEMI', ['CONTAINERS'])).toBe(true);
+  });
+
+  it('checks physical dimensions in vehicleClassFitsCargo', () => {
+    const semi = DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'SEMI')!;
+    const reefer = DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'REEFER')!;
+    expect(vehicleClassFitsCargo(semi, 10000, { lengthCm: 1000, widthCm: 240, heightCm: 290 })).toBe(false);
+    expect(vehicleClassFitsCargo(reefer, 10000, { lengthCm: 1100, widthCm: 240, heightCm: 250 })).toBe(false);
   });
 
   it('blocks undersize', () => {

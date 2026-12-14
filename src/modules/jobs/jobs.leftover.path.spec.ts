@@ -337,11 +337,157 @@ describe('JobsService leftover list/get/publish/bidding paths', () => {
         findMany: jest.fn().mockResolvedValue([
           {
             status: 'BID_ELIGIBLE',
+            abn: '51824753556',
+            stripeConnectPayoutsEnabled: true,
             capabilities: [],
             serviceRegionCodes: ['VIC'],
             homeRegion: { code: 'VIC' },
-            vehicles: [{ vehicleClass: 'VAN', status: 'ACTIVE' }],
-            users: [{ email: 'carrier@yopmail.com' }],
+            vehicles: [
+              { id: 'veh-1', vehicleClass: 'VAN', status: 'ACTIVE', registration: 'VIC123' },
+            ],
+            drivers: [
+              {
+                id: 'drv-1',
+                status: 'ACTIVE',
+                licenceClass: 'C',
+                licenceExpiry: new Date(Date.now() + 86_400_000 * 90),
+                nhvrAcknowledgedAt: new Date(),
+              },
+            ],
+            complianceDocuments: [
+              // Older expired RWC must NOT shadow a newer approved RWC
+              {
+                docType: 'RWC',
+                vehicleId: 'veh-1',
+                vehicleUnitId: null,
+                status: 'EXPIRED',
+                expiresAt: new Date(Date.now() - 86_400_000 * 10),
+              },
+              {
+                docType: 'RWC',
+                vehicleId: 'veh-1',
+                vehicleUnitId: null,
+                status: 'APPROVED',
+                expiresAt: new Date(Date.now() + 86_400_000 * 90),
+              },
+            ],
+            users: [{ id: 'u-car-1', email: 'carrier@yopmail.com' }],
+          },
+          // BID_ELIGIBLE + ACTIVE driver, but licenceExpiry already passed — must NOT be notified
+          {
+            status: 'BID_ELIGIBLE',
+            abn: '51824753560',
+            stripeConnectPayoutsEnabled: true,
+            capabilities: [],
+            serviceRegionCodes: ['VIC'],
+            homeRegion: { code: 'VIC' },
+            vehicles: [
+              { id: 'veh-5', vehicleClass: 'VAN', status: 'ACTIVE', registration: 'VIC567' },
+            ],
+            drivers: [
+              {
+                id: 'drv-5',
+                status: 'ACTIVE',
+                licenceClass: 'C',
+                licenceExpiry: new Date(Date.now() - 86_400_000),
+                nhvrAcknowledgedAt: new Date(),
+              },
+            ],
+            complianceDocuments: [
+              {
+                docType: 'RWC',
+                vehicleId: 'veh-5',
+                vehicleUnitId: null,
+                status: 'APPROVED',
+                expiresAt: new Date(Date.now() + 86_400_000 * 90),
+              },
+            ],
+            users: [{ id: 'u-car-5', email: 'expired-licence@yopmail.com' }],
+          },
+          // BID_ELIGIBLE but all drivers SUSPENDED — must NOT be notified
+          {
+            status: 'BID_ELIGIBLE',
+            abn: '51824753557',
+            stripeConnectPayoutsEnabled: true,
+            capabilities: [],
+            serviceRegionCodes: ['VIC'],
+            homeRegion: { code: 'VIC' },
+            vehicles: [
+              { id: 'veh-2', vehicleClass: 'VAN', status: 'ACTIVE', registration: 'VIC234' },
+            ],
+            drivers: [
+              {
+                id: 'drv-2',
+                status: 'SUSPENDED',
+                licenceClass: 'C',
+                licenceExpiry: new Date(Date.now() + 86_400_000 * 90),
+                nhvrAcknowledgedAt: new Date(),
+              },
+            ],
+            complianceDocuments: [
+              {
+                docType: 'RWC',
+                vehicleId: 'veh-2',
+                vehicleUnitId: null,
+                status: 'APPROVED',
+                expiresAt: new Date(Date.now() + 86_400_000 * 90),
+              },
+            ],
+            users: [{ id: 'u-car-2', email: 'suspended-drivers@yopmail.com' }],
+          },
+          // BID_ELIGIBLE + active driver, but active vehicle has NO valid RWC — must NOT be notified
+          {
+            status: 'BID_ELIGIBLE',
+            abn: '51824753558',
+            stripeConnectPayoutsEnabled: true,
+            capabilities: [],
+            serviceRegionCodes: ['VIC'],
+            homeRegion: { code: 'VIC' },
+            vehicles: [
+              { id: 'veh-3', vehicleClass: 'VAN', status: 'ACTIVE', registration: 'VIC345' },
+            ],
+            drivers: [
+              {
+                id: 'drv-3',
+                status: 'ACTIVE',
+                licenceClass: 'C',
+                licenceExpiry: new Date(Date.now() + 86_400_000 * 90),
+                nhvrAcknowledgedAt: new Date(),
+              },
+            ],
+            complianceDocuments: [],
+            users: [{ id: 'u-car-3', email: 'no-rwc@yopmail.com' }],
+          },
+          // BID_ELIGIBLE + active fleet/driver, but payouts disabled — must NOT be notified
+          {
+            status: 'BID_ELIGIBLE',
+            abn: '51824753559',
+            stripeConnectPayoutsEnabled: false,
+            capabilities: [],
+            serviceRegionCodes: ['VIC'],
+            homeRegion: { code: 'VIC' },
+            vehicles: [
+              { id: 'veh-4', vehicleClass: 'VAN', status: 'ACTIVE', registration: 'VIC456' },
+            ],
+            drivers: [
+              {
+                id: 'drv-4',
+                status: 'ACTIVE',
+                licenceClass: 'C',
+                licenceExpiry: new Date(Date.now() + 86_400_000 * 90),
+                nhvrAcknowledgedAt: new Date(),
+              },
+            ],
+            complianceDocuments: [
+              {
+                docType: 'RWC',
+                vehicleId: 'veh-4',
+                vehicleUnitId: null,
+                status: 'APPROVED',
+                expiresAt: new Date(Date.now() + 86_400_000 * 90),
+              },
+            ],
+            users: [{ id: 'u-car-4', email: 'no-payouts@yopmail.com' }],
           },
         ]),
       },

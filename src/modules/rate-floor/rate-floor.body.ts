@@ -46,9 +46,8 @@ export function inferBodyCode(input: {
   }
 
   const klass = input.vehicleClassCode?.trim().toUpperCase() ?? '';
-  if (SPECIALISED_CLASS_CODES.has(klass)) return 'DRY';
 
-  if (input.requiresReefer) return 'REEFER';
+  if (input.requiresReefer && klass !== 'REEFER') return 'REEFER';
   if (input.requiresDg) return 'DG';
   if (input.requiresMezzanineFloor) return 'MEZZANINE';
   return 'DRY';
@@ -86,12 +85,13 @@ export function resolveAdditiveBodyLoadings(
   }
 
   const klass = input.vehicleClassCode?.trim().toUpperCase() ?? '';
-  if (!SPECIALISED_CLASS_CODES.has(klass)) {
-    if (input.requiresReefer) codes.add('REEFER');
-    if (input.requiresDg) codes.add('DG');
-  }
+  if (input.requiresReefer && klass !== 'REEFER') codes.add('REEFER');
+  if (input.requiresDg) codes.add('DG');
   if (input.requiresMezzanineFloor) {
     codes.add('MEZZANINE');
+  }
+  if (SPECIALISED_CLASS_CODES.has(klass)) {
+    codes.delete(klass as BodyCode);
   }
 
   if (codes.size === 0) {
@@ -126,4 +126,51 @@ export function resolveAdditiveBodyLoadings(
     minHours: maxMinHours,
     appliedBodyCodes: applied.length > 0 ? applied : ['DRY'],
   };
+}
+
+const TAILLIFT_RIGID_CLASSES = new Set([
+  'RIGID_1_2T',
+  'RIGID_3T',
+  'RIGID_3_4T',
+  'RIGID_4_6T',
+  'RIGID_8_10T',
+  'RIGID_12_14',
+  'REEFER',
+]);
+
+/**
+ * Selectively infer specialised body loading from job attributes (AU freight rules):
+ * - LIQUID:TANKER subtype → TANKER (+10%), never triggered for 200L drums / IBC pods
+ * - TIPPER trailer body → TIPPER (+5%)
+ * - GROUND_LEVEL + rigid truck + palletised or >50 kg load → TAILLIFT (+5%)
+ */
+export function inferJobBodyCode(input: {
+  explicitBodyCode?: string | null;
+  vehicleClassCode?: string | null;
+  loadTypeSubtypes?: readonly string[] | null;
+  siteFacility?: string | null;
+  deadWeightKg?: number | null;
+  requiredTrailerBodyType?: string | null;
+}): BodyCode | undefined {
+  const explicit = input.explicitBodyCode?.trim().toUpperCase();
+  if (explicit && explicit !== 'DRY') {
+    const known = DEFAULT_BODY_LOADINGS.find((b) => b.bodyCode === explicit);
+    if (known) return known.bodyCode;
+  }
+  const subtypes = new Set((input.loadTypeSubtypes ?? []).map((s) => s.trim().toUpperCase()));
+  if (subtypes.has('LIQUID:TANKER')) {
+    return 'TANKER';
+  }
+  if (input.requiredTrailerBodyType?.trim().toUpperCase() === 'TIPPER') {
+    return 'TIPPER';
+  }
+  const klass = input.vehicleClassCode?.trim().toUpperCase() ?? '';
+  const facility = input.siteFacility?.trim().toUpperCase() ?? '';
+  const isGroundLevel = facility === 'GROUND_LEVEL' || facility === 'GROUND';
+  const isHeavyOrPalletised =
+    subtypes.has('GENERAL:PALLETISED') || (input.deadWeightKg ?? 0) > 50;
+  if (isGroundLevel && TAILLIFT_RIGID_CLASSES.has(klass) && isHeavyOrPalletised) {
+    return 'TAILLIFT';
+  }
+  return undefined;
 }

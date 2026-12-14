@@ -11,6 +11,8 @@ import {
   AssignmentStatus,
   CompanyStatus,
   CompanyType,
+  ComplianceDocStatus,
+  ComplianceDocType,
   JobPricingModel,
   JobStatus,
   NotificationType,
@@ -19,6 +21,7 @@ import {
   ProposalStatus,
   TripExceptionStatus,
   TripStatus,
+  UserStatus,
 } from '@prisma/client';
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import {
@@ -36,6 +39,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { DEFAULT_GEOFENCE_POLICY, parseGeofencePolicy } from '../trips/geofence.util';
 import { AuditService } from '../audit/audit.service';
+import { evaluateCarrierBidGoNoGo } from '../carrier/carrier-readiness.util';
 import { carrierMatchesJob } from '../matching/matching.eligibility';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -48,6 +52,7 @@ import {
 } from './assignment-status.util';
 import {
   applyGstCents,
+  applyMarketModifiersIncGstCents,
   estimateRangeIncGstCents,
   quoteForModel,
   resolveClassRates,
@@ -61,7 +66,9 @@ import {
   chargeableWeightKg,
   gstSplitFromIncCents,
   isVehicleClassAdequate,
+  isVehicleClassCompatibleWithLoadTypes,
   recommendVehicleClass,
+  vehicleClassFitsCargo,
 } from './job-pricing.util';
 import {
   estimateRoute,
@@ -76,6 +83,7 @@ import {
   classWeightKgFromProfile,
 } from './job-stop-load.util';
 import { RateFloorService } from '../rate-floor/rate-floor.service';
+import { inferJobBodyCode } from '../rate-floor/rate-floor.body';
 import { AuLocalityService } from '../geolocation/au-locality.service';
 import { ValhallaClientService } from '../geolocation/valhalla-client.service';
 import { resolveValhallaProfile } from '../geolocation/valhalla-truck-profile.util';
@@ -298,6 +306,8 @@ export class JobsService {
     requiresDg?: boolean | null;
     requiresMezzanineFloor?: boolean | null;
     backhaul?: boolean | null;
+    /** Set true when marketEstimateIncGstCents already includes body/labour modifiers (e.g. publishJob re-check). */
+    skipMarketModifiers?: boolean;
   }) {
     const floor = await this.resolveHardFloor({
       vehicleClassCode: params.vehicleClassCode,
@@ -312,9 +322,23 @@ export class JobsService {
       requiresMezzanineFloor: params.requiresMezzanineFloor,
       backhaul: params.backhaul,
     });
+    const bd = floor?.breakdown as
+      | { bodyLoadingPct?: unknown; labourAddCents?: unknown }
+      | undefined;
+    const bodyLoadingPct = typeof bd?.bodyLoadingPct === 'number' ? bd.bodyLoadingPct : 0;
+    const labourAddExGstCents = typeof bd?.labourAddCents === 'number' ? bd.labourAddCents : 0;
+    const adjustedMarketEstimateInc = params.skipMarketModifiers
+      ? params.marketEstimateIncGstCents
+      : applyMarketModifiersIncGstCents({
+          baseIncGstCents: params.marketEstimateIncGstCents,
+          gstPercent: params.gstPercent,
+          pricingModel: params.pricingModel,
+          bodyLoadingPct,
+          labourAddExGstCents,
+        });
     const estimateInc = floor
-      ? Math.max(params.marketEstimateIncGstCents, floor.floorIncGstCents)
-      : params.marketEstimateIncGstCents;
+      ? Math.max(adjustedMarketEstimateInc, floor.floorIncGstCents)
+      : adjustedMarketEstimateInc;
     const estimate = gstSplitFromIncCents(estimateInc, params.gstPercent);
     return {
       estimate,
@@ -323,6 +347,7 @@ export class JobsService {
       rateFloorIncGstCents: floor?.floorIncGstCents ?? null,
       rateFloorBreakdown: floor?.breakdown ?? null,
       hardFloor: floor,
+      appliedModifiers: { bodyLoadingPct, labourAddExGstCents },
     };
   }
 
@@ -1358,8 +1383,22 @@ export class JobsService {
       estimateIncGstCents,
       config.gstPercent,
     ).amountExGstCents;
-    const rangeMinIncGstCents = Math.max(range.minIncGstCents, hardFloorInc);
-    const rangeMaxIncGstCents = Math.max(range.maxIncGstCents, hardFloorInc);
+    const rangeMinModified = applyMarketModifiersIncGstCents({
+      baseIncGstCents: range.minIncGstCents,
+      gstPercent: config.gstPercent,
+      pricingModel: input.pricingModel,
+      bodyLoadingPct: floored.appliedModifiers.bodyLoadingPct,
+      labourAddExGstCents: floored.appliedModifiers.labourAddExGstCents,
+    });
+    const rangeMaxModified = applyMarketModifiersIncGstCents({
+      baseIncGstCents: range.maxIncGstCents,
+      gstPercent: config.gstPercent,
+      pricingModel: input.pricingModel,
+      bodyLoadingPct: floored.appliedModifiers.bodyLoadingPct,
+      labourAddExGstCents: floored.appliedModifiers.labourAddExGstCents,
+    });
+    const rangeMinIncGstCents = Math.max(rangeMinModified, hardFloorInc);
+    const rangeMaxIncGstCents = Math.max(rangeMaxModified, hardFloorInc);
     const rangeMinExGstCents = gstSplitFromIncCents(
       rangeMinIncGstCents,
       config.gstPercent,
@@ -1743,11 +1782,32 @@ export class JobsService {
         heightCm: input.heightCm,
       },
       vehicleClasses,
+      { loadTypes: input.loadTypes },
     );
     const minClass = input.minVehicleClass ?? recommended;
-    if (!isVehicleClassAdequate(minClass, recommended, rankMap)) {
+    const minClassSpec = vehicleClasses.find(
+      (c) => c.code.toUpperCase() === minClass.toUpperCase(),
+    );
+    if (!isVehicleClassCompatibleWithLoadTypes(minClass, input.loadTypes)) {
       throw new BadRequestException({
-        message: `Vehicle class ${minClass} is undersized for peak/chargeable ${classWeightKg.toFixed(1)} kg (min ${recommended})`,
+        message: `Vehicle class ${minClass} is not capable of carrying the selected load type (recommended ${recommended})`,
+        code: 'VEHICLE_CLASS_INCOMPATIBLE',
+        recommended,
+        chargeableWeightKg: chargeable,
+        peakOnboardKg: loadProfile.hasStopWeights ? loadProfile.peakOnboardKg : null,
+      });
+    }
+    if (
+      !isVehicleClassAdequate(minClass, recommended, rankMap) ||
+      (minClassSpec &&
+        !vehicleClassFitsCargo(minClassSpec, classWeightKg, {
+          lengthCm: input.lengthCm,
+          widthCm: input.widthCm,
+          heightCm: input.heightCm,
+        }))
+    ) {
+      throw new BadRequestException({
+        message: `Vehicle class ${minClass} is undersized for peak/chargeable ${classWeightKg.toFixed(1)} kg or cargo dimensions (min ${recommended})`,
         code: 'VEHICLE_CLASS_UNDERSIZE',
         recommended,
         chargeableWeightKg: chargeable,
@@ -1809,6 +1869,14 @@ export class JobsService {
     const isTrailerClass = minClass === 'SEMI' || minClass === 'BDOUBLE';
     const requiredTrailerBodyType = isTrailerClass ? (input.requiredTrailerBodyType ?? null) : null;
     const requiresMezzanineFloor = isTrailerClass && Boolean(input.requiresMezzanineFloor);
+    const resolvedBodyCode = inferJobBodyCode({
+      explicitBodyCode: input.bodyCode,
+      vehicleClassCode: pricingVehicleClass,
+      loadTypeSubtypes: input.loadTypeSubtypes,
+      siteFacility: input.siteFacility,
+      deadWeightKg,
+      requiredTrailerBodyType,
+    });
     const floored = await this.withHardFloorEstimate({
       marketEstimateIncGstCents: marketEstimateInc,
       gstPercent: gstRatePercent,
@@ -1818,7 +1886,7 @@ export class JobsService {
       billableHours: route.billableHours,
       at: new Date(input.pickupAt),
       pickupState: pickupStopForFloor?.state ?? null,
-      bodyCode: input.bodyCode,
+      bodyCode: resolvedBodyCode,
       requiresReefer,
       requiresDg,
       requiresMezzanineFloor,
@@ -2053,11 +2121,32 @@ export class JobsService {
         heightCm: input.heightCm,
       },
       vehicleClasses,
+      { loadTypes: input.loadTypes },
     );
     const minClass = input.minVehicleClass ?? recommended;
-    if (!isVehicleClassAdequate(minClass, recommended, rankMap)) {
+    const minClassSpec = vehicleClasses.find(
+      (c) => c.code.toUpperCase() === minClass.toUpperCase(),
+    );
+    if (!isVehicleClassCompatibleWithLoadTypes(minClass, input.loadTypes)) {
       throw new BadRequestException({
-        message: `Vehicle class ${minClass} is undersized for peak/chargeable ${classWeightKg.toFixed(1)} kg (min ${recommended})`,
+        message: `Vehicle class ${minClass} is not capable of carrying the selected load type (recommended ${recommended})`,
+        code: 'VEHICLE_CLASS_INCOMPATIBLE',
+        recommended,
+        chargeableWeightKg: chargeable,
+        peakOnboardKg: loadProfile.hasStopWeights ? loadProfile.peakOnboardKg : null,
+      });
+    }
+    if (
+      !isVehicleClassAdequate(minClass, recommended, rankMap) ||
+      (minClassSpec &&
+        !vehicleClassFitsCargo(minClassSpec, classWeightKg, {
+          lengthCm: input.lengthCm,
+          widthCm: input.widthCm,
+          heightCm: input.heightCm,
+        }))
+    ) {
+      throw new BadRequestException({
+        message: `Vehicle class ${minClass} is undersized for peak/chargeable ${classWeightKg.toFixed(1)} kg or cargo dimensions (min ${recommended})`,
         code: 'VEHICLE_CLASS_UNDERSIZE',
         recommended,
         chargeableWeightKg: chargeable,
@@ -2117,6 +2206,14 @@ export class JobsService {
     const isTrailerClass = minClass === 'SEMI' || minClass === 'BDOUBLE';
     const requiredTrailerBodyType = isTrailerClass ? (input.requiredTrailerBodyType ?? null) : null;
     const requiresMezzanineFloor = isTrailerClass && Boolean(input.requiresMezzanineFloor);
+    const resolvedBodyCode = inferJobBodyCode({
+      explicitBodyCode: input.bodyCode,
+      vehicleClassCode: pricingVehicleClass,
+      loadTypeSubtypes: input.loadTypeSubtypes,
+      siteFacility: input.siteFacility,
+      deadWeightKg,
+      requiredTrailerBodyType,
+    });
     const floored = await this.withHardFloorEstimate({
       marketEstimateIncGstCents: marketEstimateInc,
       gstPercent: gstRatePercent,
@@ -2126,7 +2223,7 @@ export class JobsService {
       billableHours: route.billableHours,
       at: new Date(input.pickupAt),
       pickupState: pickupStopForFloor?.state ?? null,
-      bodyCode: input.bodyCode,
+      bodyCode: resolvedBodyCode,
       requiresReefer,
       requiresDg,
       requiresMezzanineFloor,
@@ -2478,6 +2575,13 @@ export class JobsService {
     } = {};
 
     if (vehicleClassCode && (job.pricingModel === 'PER_KM' || job.pricingModel === 'HOURLY')) {
+      const resolvedBodyCode = inferJobBodyCode({
+        vehicleClassCode,
+        loadTypeSubtypes: job.loadTypeSubtypes,
+        siteFacility: job.siteFacility,
+        deadWeightKg: job.deadWeightKg,
+        requiredTrailerBodyType: job.requiredTrailerBodyType,
+      });
       const floored = await this.withHardFloorEstimate({
         marketEstimateIncGstCents: offeredIncGstCents,
         gstPercent: config.gstPercent,
@@ -2487,10 +2591,12 @@ export class JobsService {
         billableHours: job.billableHours,
         at: job.pickupAt,
         pickupState,
+        bodyCode: resolvedBodyCode,
         requiresReefer: job.requiresReefer,
         requiresDg: job.requiresDg,
         requiresMezzanineFloor: Boolean(job.requiresMezzanineFloor),
         backhaul: job.isBackhaul ?? false,
+        skipMarketModifiers: true,
       });
       floorUpdate.rateFloorVersionId = floored.rateFloorVersionId;
       floorUpdate.rateFloorExGstCents = floored.rateFloorExGstCents;
@@ -2599,6 +2705,8 @@ export class JobsService {
       where: {
         type: CompanyType.CARRIER,
         status: CompanyStatus.BID_ELIGIBLE,
+        stripeConnectPayoutsEnabled: true,
+        abn: { not: null },
       },
       include: {
         homeRegion: true,
@@ -2614,9 +2722,41 @@ export class JobsService {
             },
           },
         },
-        vehicles: true,
+        vehicles: {
+          include: { units: true },
+        },
+        drivers: {
+          select: {
+            id: true,
+            status: true,
+            licenceClass: true,
+            licenceExpiry: true,
+            nhvrAcknowledgedAt: true,
+          },
+        },
+        complianceDocuments: {
+          where: {
+            docType: ComplianceDocType.RWC,
+            vehicleId: { not: null },
+            status: {
+              in: [
+                ComplianceDocStatus.UPLOADED,
+                ComplianceDocStatus.UNDER_REVIEW,
+                ComplianceDocStatus.APPROVED,
+              ],
+            },
+          },
+          orderBy: { updatedAt: 'desc' },
+          select: {
+            docType: true,
+            vehicleId: true,
+            vehicleUnitId: true,
+            status: true,
+            expiresAt: true,
+          },
+        },
         users: {
-          where: { role: PlatformRole.TRANSPORT_COMPANY },
+          where: { role: PlatformRole.TRANSPORT_COMPANY, status: UserStatus.ACTIVE },
           select: { id: true, email: true },
         },
       },
@@ -2626,6 +2766,7 @@ export class JobsService {
     const emails: string[] = [];
     const userIds: string[] = [];
     for (const company of carriers) {
+      if (!evaluateCarrierBidGoNoGo(company).canBid) continue;
       if (!carrierMatchesJob(company, job, vehicleClasses)) continue;
       for (const u of company.users) {
         if (u.id) userIds.push(u.id);
