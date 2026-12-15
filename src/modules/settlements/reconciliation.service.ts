@@ -31,6 +31,7 @@ export interface DiscrepancyItem {
   expectedCents?: number;
   actualCents?: number;
   entityId: string;
+  entityRefCode?: string | null;
   entityType: 'Job' | 'PaymentEvent' | 'SettlementLine' | 'Company';
   createdAt: string;
 }
@@ -90,7 +91,7 @@ export class ReconciliationService {
         where: { createdAt: { gte: from, lte: to } },
         include: {
           job: {
-            select: { id: true, title: true, estimateIncGstCents: true },
+            select: { id: true, refCode: true, title: true, estimateIncGstCents: true },
           },
         },
       }),
@@ -100,6 +101,7 @@ export class ReconciliationService {
           job: {
             select: {
               id: true,
+              refCode: true,
               title: true,
               estimateIncGstCents: true,
               assignment: {
@@ -122,6 +124,7 @@ export class ReconciliationService {
           job: {
             select: {
               id: true,
+              refCode: true,
               title: true,
               estimateIncGstCents: true,
               assignment: {
@@ -146,12 +149,22 @@ export class ReconciliationService {
     let totalPendingClearingCents = 0;
     let totalHqHoldingCents = 0;
 
-    // 1. Audit Payment Events
+    // 1. Audit Payment Events & track net collected amount per job
+    // Settlement lines are accrued from SUCCEEDED CHARGE (base fare + exclusive sender fee)
+    // plus SUCCEEDED SURCHARGE (100% carrier), less SUCCEEDED REFUND (which voids lines).
+    const collectedByJob = new Map<string, number>();
     for (const ev of paymentEvents) {
       if (ev.status === PaymentEventStatus.SUCCEEDED) {
         if (ev.type === PaymentEventType.CHARGE || ev.type === PaymentEventType.SURCHARGE) {
           totalCollectedCents += ev.amountIncGstCents;
           totalGmvCents += ev.amountIncGstCents;
+
+          if (ev.jobId) {
+            collectedByJob.set(
+              ev.jobId,
+              (collectedByJob.get(ev.jobId) ?? 0) + ev.amountIncGstCents,
+            );
+          }
 
           const stripeRef = ev.stripePaymentIntentId ?? ev.stripeTransferId ?? ev.stripeRefundId;
           if (!stripeRef) {
@@ -165,6 +178,13 @@ export class ReconciliationService {
               entityType: 'PaymentEvent',
               createdAt: ev.createdAt.toISOString(),
             });
+          }
+        } else if (ev.type === PaymentEventType.REFUND) {
+          if (ev.jobId) {
+            collectedByJob.set(
+              ev.jobId,
+              (collectedByJob.get(ev.jobId) ?? 0) - ev.amountIncGstCents,
+            );
           }
         } else if (ev.type === PaymentEventType.TRANSFER) {
           totalDisbursedCents += ev.amountIncGstCents;
@@ -191,27 +211,34 @@ export class ReconciliationService {
       }
     }
 
-    // Check each job's ledger balance: sum(lines) should match gross fare
+    // Check each job's ledger balance: sum(lines) should match net collected payments
+    // (CHARGE incl. sender platform fee + SURCHARGE - REFUND), falling back to job fare
+    // when no payment events exist in the reporting window.
     for (const [jobId, lines] of linesByJob.entries()) {
       const activeLines = lines.filter((l) => l.status !== SettlementLineStatus.VOID);
       if (activeLines.length === 0) continue;
 
       const job = activeLines[0]?.job;
-      const expectedGross =
-        job?.assignment?.proposal?.amountIncGstCents ?? job?.estimateIncGstCents ?? null;
+      const hasCollectedEvents = collectedByJob.has(jobId);
+      const expectedGross = hasCollectedEvents
+        ? Math.max(0, collectedByJob.get(jobId)!)
+        : (job?.assignment?.proposal?.amountIncGstCents ?? job?.estimateIncGstCents ?? null);
 
-      if (expectedGross != null && expectedGross > 0) {
+      if (expectedGross != null && (expectedGross > 0 || hasCollectedEvents)) {
         const sumLines = activeLines.reduce((acc, l) => acc + l.amountCents, 0);
         // Variance tolerance: integer rounding can produce ±1 cent
         if (Math.abs(sumLines - expectedGross) > 2) {
+          const jobRef = job?.refCode ?? jobId;
+          const expectedLabel = hasCollectedEvents ? 'collected total' : 'gross fare';
           discrepancies.push({
             id: `disc-ledger-${jobId}`,
             kind: 'LEDGER_MISMATCH',
             severity: 'CRITICAL',
-            message: `Job ${jobId} ledger variance: lines total $${(sumLines / 100).toFixed(2)} does not match gross fare $${(expectedGross / 100).toFixed(2)}`,
+            message: `Job ${jobRef} ledger variance: lines total $${(sumLines / 100).toFixed(2)} does not match ${expectedLabel} $${(expectedGross / 100).toFixed(2)}`,
             expectedCents: expectedGross,
             actualCents: sumLines,
             entityId: jobId,
+            entityRefCode: job?.refCode ?? null,
             entityType: 'Job',
             createdAt: activeLines[0]?.createdAt.toISOString() ?? new Date().toISOString(),
           });
@@ -235,14 +262,18 @@ export class ReconciliationService {
         );
 
         if (carrierLine && carrierLine.status !== SettlementLineStatus.PAID) {
+          const tripRef = trip.refCode ?? trip.id;
+          const jobRef = trip.job.refCode ?? trip.jobId;
+          const jobLabel = trip.job.title ? `${jobRef} — "${trip.job.title}"` : jobRef;
           discrepancies.push({
             id: `disc-clearing-${trip.id}`,
             kind: 'UNTRANSFERRED_CLEARING',
             severity: 'WARN',
-            message: `Carrier payout for trip ${trip.id} (Job: "${trip.job.title ?? trip.jobId}") is past 7-day clearing but remains ${carrierLine.status}`,
+            message: `Carrier payout for trip ${tripRef} (Job: ${jobLabel}) is past 7-day clearing but remains ${carrierLine.status}`,
             expectedCents: carrierLine.amountCents,
             actualCents: 0,
             entityId: trip.jobId,
+            entityRefCode: trip.job.refCode ?? null,
             entityType: 'Job',
             createdAt: trip.completedAt.toISOString(),
           });

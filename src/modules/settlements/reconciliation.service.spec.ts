@@ -122,17 +122,17 @@ describe('ReconciliationService', () => {
     );
   });
 
-  it('detects and flags LEDGER_MISMATCH when lines variance exceeds tolerance', async () => {
+  it('detects and flags LEDGER_MISMATCH when lines variance exceeds tolerance and includes job refCode', async () => {
     const now = new Date();
     const settlementLines = [
       {
         id: 'sl-1',
         jobId: 'job-1',
         recipientType: SettlementRecipientType.CARRIER,
-        amountCents: 60000, // Missing 10,000 cents
+        amountCents: 60000, // Missing 40,000 cents
         status: SettlementLineStatus.ACCRUED,
         createdAt: now,
-        job: { id: 'job-1', estimateIncGstCents: 100000 },
+        job: { id: 'job-1', refCode: 'JOB-26-00042', estimateIncGstCents: 100000 },
       },
     ];
 
@@ -150,6 +150,137 @@ describe('ReconciliationService', () => {
     expect(report.discrepancies).toHaveLength(1);
     expect(report.discrepancies[0].kind).toBe('LEDGER_MISMATCH');
     expect(report.discrepancies[0].entityId).toBe('job-1');
+    expect(report.discrepancies[0].entityRefCode).toBe('JOB-26-00042');
+    expect(report.discrepancies[0].message).toContain('JOB-26-00042');
+  });
+
+  it('does not flag LEDGER_MISMATCH when lines match CHARGE (incl. 2% sender fee) plus paid SURCHARGE', async () => {
+    const now = new Date();
+    // Base proposal fare is $2,185.25; 2% exclusive sender fee brings CHARGE to $2,228.96;
+    // plus a $150.00 paid surcharge accrued 100% to carrier.
+    const paymentEvents = [
+      {
+        id: 'pe-charge',
+        jobId: 'job-fee',
+        type: PaymentEventType.CHARGE,
+        status: PaymentEventStatus.SUCCEEDED,
+        amountIncGstCents: 222896,
+        stripePaymentIntentId: 'pi_charge_1',
+        createdAt: now,
+      },
+      {
+        id: 'pe-surcharge',
+        jobId: 'job-fee',
+        type: PaymentEventType.SURCHARGE,
+        status: PaymentEventStatus.SUCCEEDED,
+        amountIncGstCents: 15000,
+        stripePaymentIntentId: 'pi_surcharge_1',
+        createdAt: now,
+      },
+    ];
+
+    const jobStub = {
+      id: 'job-fee',
+      refCode: 'JOB-26-00100',
+      estimateIncGstCents: 218525,
+      assignment: { proposal: { amountIncGstCents: 218525 } },
+    };
+
+    const settlementLines = [
+      {
+        id: 'sl-carrier',
+        jobId: 'job-fee',
+        recipientType: SettlementRecipientType.CARRIER,
+        amountCents: 156027,
+        status: SettlementLineStatus.ACCRUED,
+        createdAt: now,
+        job: jobStub,
+      },
+      {
+        id: 'sl-platform',
+        jobId: 'job-fee',
+        recipientType: SettlementRecipientType.SUPER_ADMIN,
+        amountCents: 66869,
+        status: SettlementLineStatus.ACCRUED,
+        createdAt: now,
+        job: jobStub,
+      },
+      {
+        id: 'sl-surcharge',
+        jobId: 'job-fee',
+        recipientType: SettlementRecipientType.CARRIER,
+        amountCents: 15000,
+        status: SettlementLineStatus.ACCRUED,
+        createdAt: now,
+        job: jobStub,
+      },
+    ];
+
+    const prisma = {
+      isConnected: () => true,
+      paymentEvent: { findMany: jest.fn().mockResolvedValue(paymentEvents) },
+      settlementLine: { findMany: jest.fn().mockResolvedValue(settlementLines) },
+      trip: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+
+    const service = makeService(prisma);
+    const report = await service.getReconciliationReport(superAdmin);
+
+    expect(report.status).toBe('HEALTHY');
+    expect(report.discrepancies).toHaveLength(0);
+  });
+
+  it('flags LEDGER_MISMATCH when a job is fully refunded but settlement lines were not voided', async () => {
+    const now = new Date();
+    const paymentEvents = [
+      {
+        id: 'pe-charge',
+        jobId: 'job-refund',
+        type: PaymentEventType.CHARGE,
+        status: PaymentEventStatus.SUCCEEDED,
+        amountIncGstCents: 100000,
+        stripePaymentIntentId: 'pi_charge_2',
+        createdAt: now,
+      },
+      {
+        id: 'pe-refund',
+        jobId: 'job-refund',
+        type: PaymentEventType.REFUND,
+        status: PaymentEventStatus.SUCCEEDED,
+        amountIncGstCents: 100000,
+        stripeRefundId: 're_1',
+        createdAt: now,
+      },
+    ];
+
+    const settlementLines = [
+      {
+        id: 'sl-unvoided',
+        jobId: 'job-refund',
+        recipientType: SettlementRecipientType.CARRIER,
+        amountCents: 100000,
+        status: SettlementLineStatus.ACCRUED,
+        createdAt: now,
+        job: { id: 'job-refund', refCode: 'JOB-26-00200', estimateIncGstCents: 100000 },
+      },
+    ];
+
+    const prisma = {
+      isConnected: () => true,
+      paymentEvent: { findMany: jest.fn().mockResolvedValue(paymentEvents) },
+      settlementLine: { findMany: jest.fn().mockResolvedValue(settlementLines) },
+      trip: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+
+    const service = makeService(prisma);
+    const report = await service.getReconciliationReport(superAdmin);
+
+    expect(report.status).toBe('MISMATCH_DETECTED');
+    expect(report.discrepancies).toHaveLength(1);
+    expect(report.discrepancies[0].kind).toBe('LEDGER_MISMATCH');
+    expect(report.discrepancies[0].expectedCents).toBe(0);
+    expect(report.discrepancies[0].actualCents).toBe(100000);
+    expect(report.discrepancies[0].entityRefCode).toBe('JOB-26-00200');
   });
 
   it('flags UNTRANSFERRED_CLEARING when completed trip is past 7-day clearing without payment', async () => {

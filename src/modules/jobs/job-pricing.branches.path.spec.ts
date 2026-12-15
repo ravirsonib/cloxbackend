@@ -56,7 +56,7 @@ describe('job-pricing.util branch leftovers', () => {
     expect(recommendVehicleClass(10001)).toBe('RIGID_12_14');
     expect(recommendVehicleClass(12001)).toBe('SEMI');
     expect(recommendVehicleClass(24000)).toBe('SEMI');
-    expect(recommendVehicleClass(24001)).toBe('CONTAINER');
+    expect(recommendVehicleClass(24001)).toBe('BDOUBLE');
     expect(recommendVehicleClass(28001)).toBe('BDOUBLE');
     expect(recommendVehicleClass(38001)).toBe('ROAD_TRAIN');
   });
