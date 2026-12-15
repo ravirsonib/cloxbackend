@@ -10,6 +10,33 @@ const FILE_TOO_LARGE =
 const UNSUPPORTED_FILE_TYPE =
   'Unsupported file type. Please use PDF, JPEG, PNG, or WebP.';
 
+function humanizePath(rawPath: string): string {
+  const stopMatch = /^stops\.(\d+)\.(.+)$/.exec(rawPath);
+  if (stopMatch) {
+    const idx = Number(stopMatch[1]);
+    const field = stopMatch[2]!;
+    const stopLabel =
+      idx === 0 ? 'pickup' : idx === 1 ? 'delivery' : `stop ${idx + 1}`;
+    const fieldLabel =
+      field === 'addressLine'
+        ? 'street address'
+        : field.replace(/([A-Z])/g, ' $1').toLowerCase();
+    return `${stopLabel} ${fieldLabel}`;
+  }
+
+  return rawPath
+    .split('.')
+    .map((segment) => {
+      if (/^\d+$/.test(segment)) {
+        return `#${Number(segment) + 1}`;
+      }
+      return segment.replace(/([A-Z])/g, ' $1').toLowerCase();
+    })
+    .join(' ')
+    .replace(/\s+#/g, ' #')
+    .trim();
+}
+
 function formatZodIssue(issue: ZodIssue): string {
   const path = issue.path.join('.');
 
@@ -33,7 +60,7 @@ function formatZodIssue(issue: ZodIssue): string {
       if (max === 10 * 1024 * 1024) return FILE_TOO_LARGE;
     }
     return path
-      ? `Please check ${path.replace(/([A-Z])/g, ' $1').toLowerCase()} and try again.`
+      ? `Please check the ${humanizePath(path)} and try again.`
       : 'Please check the form and try again.';
   }
 
@@ -46,7 +73,7 @@ function formatZodIssue(issue: ZodIssue): string {
     issue.message.startsWith('Expected') ||
     issue.message.startsWith('Invalid')
   ) {
-    return `${path}: ${issue.message}`;
+    return `${humanizePath(path)}: ${issue.message}`;
   }
   return issue.message;
 }

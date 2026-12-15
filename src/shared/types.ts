@@ -1674,9 +1674,21 @@ const jobStopSchema = z
     sequence: z.number().int().min(0).max(50),
     stopType: z.enum(['PICKUP', 'DROPOFF', 'WAYPOINT']),
     label: z.string().trim().max(120).optional(),
-    addressLine: z.string().trim().min(3).max(200),
-    suburb: z.string().trim().min(2).max(80),
-    state: z.string().trim().toUpperCase().regex(/^[A-Z]{2,3}$/),
+    addressLine: z
+      .string()
+      .trim()
+      .min(3, 'Enter a full street address (at least 3 characters).')
+      .max(200, 'Street address must be 200 characters or fewer.'),
+    suburb: z
+      .string()
+      .trim()
+      .min(2, 'Enter a valid suburb name (at least 2 characters).')
+      .max(80, 'Suburb name must be 80 characters or fewer.'),
+    state: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .regex(/^[A-Z]{2,3}$/, 'Select a valid Australian state.'),
     postcode: z.string().trim().regex(/^\d{4}$/, 'Postcode must be 4 digits'),
     lat: z.number().min(-90).max(90),
     lng: z.number().min(-180).max(180),

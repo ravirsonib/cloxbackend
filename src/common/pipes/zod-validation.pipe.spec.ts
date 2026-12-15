@@ -64,4 +64,25 @@ describe('ZodValidationPipe', () => {
       expect(body.message.length).toBeGreaterThan(0);
     }
   });
+
+  it('humanizes nested stop paths without leaking raw stops.0.addressLine keys', () => {
+    const stopsSchema = z.object({
+      stops: z.array(
+        z.object({
+          addressLine: z.string().trim().min(3),
+        }),
+      ),
+    });
+    const pipe = new ZodValidationPipe(stopsSchema);
+    try {
+      pipe.transform({ stops: [{ addressLine: '123 Main St' }, { addressLine: 'VG' }] }, {} as never);
+      fail('expected BadRequestException');
+    } catch (err) {
+      const body = (err as BadRequestException).getResponse() as {
+        message: string;
+      };
+      expect(body.message).toContain('delivery street address');
+      expect(body.message).not.toMatch(/stops\.\d+/i);
+    }
+  });
 });
