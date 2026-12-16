@@ -53,9 +53,12 @@ import {
 import {
   applyGstCents,
   applyMarketModifiersIncGstCents,
+  buildEstimateBreakdown,
   estimateRangeIncGstCents,
+  isEstimateBreakdown,
   quoteForModel,
   resolveClassRates,
+  type EstimateBreakdown,
   type LegacyPlatformRateFallback,
 } from './class-pricing.util';
 import {
@@ -1893,6 +1896,20 @@ export class JobsService {
       backhaul: input.isBackhaul ?? false,
     });
     const estimate = floored.estimate;
+    const estimateBreakdown = buildEstimateBreakdown({
+      pricingModel: input.pricingModel,
+      rates,
+      distanceKm: route.distanceKm,
+      billableHours: route.billableHours,
+      hourlyMinFloorHours: config.hourlyMinFloorHours,
+      globalHardFloorCents: globalFloor,
+      gstPercent: gstRatePercent,
+      bodyLoadingPct: floored.appliedModifiers.bodyLoadingPct,
+      labourAddExGstCents: floored.appliedModifiers.labourAddExGstCents,
+      rateFloorIncGstCents: floored.rateFloorIncGstCents,
+      routeDurationMinutes: route.totalDurationMinutes,
+      routeFatigueBreakMinutes: route.fatigueBreakMinutes,
+    });
 
     const origin = await this.resolveJobOrigin(persistedStops, user.company.homeRegionId);
 
@@ -1950,6 +1967,7 @@ export class JobsService {
         estimateExGstCents: estimate.amountExGstCents,
         estimateGstCents: estimate.amountGstCents,
         estimateIncGstCents: estimate.amountIncGstCents,
+        estimateBreakdown: estimateBreakdown as object,
         rateFloorVersionId: floored.rateFloorVersionId,
         rateFloorExGstCents: floored.rateFloorExGstCents,
         rateFloorIncGstCents: floored.rateFloorIncGstCents,
@@ -2230,6 +2248,20 @@ export class JobsService {
       backhaul: input.isBackhaul ?? false,
     });
     const estimate = floored.estimate;
+    const estimateBreakdown = buildEstimateBreakdown({
+      pricingModel: input.pricingModel,
+      rates,
+      distanceKm: route.distanceKm,
+      billableHours: route.billableHours,
+      hourlyMinFloorHours: config.hourlyMinFloorHours,
+      globalHardFloorCents: globalFloor,
+      gstPercent: gstRatePercent,
+      bodyLoadingPct: floored.appliedModifiers.bodyLoadingPct,
+      labourAddExGstCents: floored.appliedModifiers.labourAddExGstCents,
+      rateFloorIncGstCents: floored.rateFloorIncGstCents,
+      routeDurationMinutes: route.totalDurationMinutes,
+      routeFatigueBreakMinutes: route.fatigueBreakMinutes,
+    });
     const origin = await this.resolveJobOrigin(persistedStops, user.company.homeRegionId);
 
     const job = await this.prisma.job.update({
@@ -2288,6 +2320,7 @@ export class JobsService {
         estimateExGstCents: estimate.amountExGstCents,
         estimateGstCents: estimate.amountGstCents,
         estimateIncGstCents: estimate.amountIncGstCents,
+        estimateBreakdown: estimateBreakdown as object,
         rateFloorVersionId: floored.rateFloorVersionId,
         rateFloorExGstCents: floored.rateFloorExGstCents,
         rateFloorIncGstCents: floored.rateFloorIncGstCents,
@@ -2572,6 +2605,7 @@ export class JobsService {
       estimateExGstCents?: number;
       estimateGstCents?: number;
       estimateIncGstCents?: number;
+      estimateBreakdown?: object;
     } = {};
 
     if (vehicleClassCode && (job.pricingModel === 'PER_KM' || job.pricingModel === 'HOURLY')) {
@@ -2607,6 +2641,50 @@ export class JobsService {
       floorUpdate.estimateExGstCents = floored.estimate.amountExGstCents;
       floorUpdate.estimateGstCents = floored.estimate.amountGstCents;
       floorUpdate.estimateIncGstCents = floored.estimate.amountIncGstCents;
+      if (isEstimateBreakdown(job.estimateBreakdown)) {
+        const updatedBreakdown: EstimateBreakdown = {
+          ...job.estimateBreakdown,
+          rateFloorIncGstCents: floored.rateFloorIncGstCents,
+          floorApplied:
+            floored.rateFloorIncGstCents != null &&
+            floored.rateFloorIncGstCents > job.estimateBreakdown.modifiedMarketIncGstCents,
+          finalExGstCents: floored.estimate.amountExGstCents,
+          finalGstCents: floored.estimate.amountGstCents,
+          finalIncGstCents: floored.estimate.amountIncGstCents,
+        };
+        floorUpdate.estimateBreakdown = updatedBreakdown as object;
+      } else {
+        const legacy = this.toLegacyFallback(config);
+        const classes = await this.getActiveVehicleClasses();
+        const classRow = classes.find((c) => c.code === vehicleClassCode);
+        const rates = resolveClassRates(vehicleClassCode, classRow, legacy);
+        const globalFloor =
+          job.pricingModel === 'HOURLY' ? legacy.hourlyMinBaseCents : legacy.perKmMinBaseCents;
+        const freshBreakdown = buildEstimateBreakdown({
+          pricingModel: job.pricingModel,
+          rates,
+          distanceKm: job.routeDistanceKm ?? 0,
+          billableHours: job.billableHours,
+          hourlyMinFloorHours: config.hourlyMinFloorHours,
+          globalHardFloorCents: globalFloor,
+          gstPercent: config.gstPercent,
+          bodyLoadingPct: floored.appliedModifiers.bodyLoadingPct,
+          labourAddExGstCents: floored.appliedModifiers.labourAddExGstCents,
+          rateFloorIncGstCents: floored.rateFloorIncGstCents,
+          routeDurationMinutes: job.routeDurationMinutes,
+          routeFatigueBreakMinutes: job.routeFatigueBreakMinutes,
+          isReconstructed: true,
+        });
+        const storedMismatch =
+          freshBreakdown.finalIncGstCents !== floored.estimate.amountIncGstCents;
+        floorUpdate.estimateBreakdown = {
+          ...freshBreakdown,
+          storedMismatch,
+          finalExGstCents: floored.estimate.amountExGstCents,
+          finalGstCents: floored.estimate.amountGstCents,
+          finalIncGstCents: floored.estimate.amountIncGstCents,
+        } as object;
+      }
 
       if (this.rateFloor && floored.hardFloor && floored.rateFloorVersionId) {
         const fuelIndexId =

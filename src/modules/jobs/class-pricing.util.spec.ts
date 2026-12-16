@@ -1,7 +1,9 @@
 import {
   applyGstCents,
   applyMarketModifiersIncGstCents,
+  buildEstimateBreakdown,
   estimateRangeIncGstCents,
+  isEstimateBreakdown,
   quoteForModel,
   quoteHourlyIncGstCents,
   quotePerKmIncGstCents,
@@ -149,5 +151,172 @@ describe('class-pricing.util', () => {
         labourAddExGstCents: 13_760,
       }),
     ).toBe(applyGstCents(expectedEx, 10));
+  });
+
+  it('buildEstimateBreakdown matches PER_KM quote + modifiers + rate floor clamp', () => {
+    const ute = resolveClassRates(
+      'UTE',
+      DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'UTE'),
+      legacy,
+    );
+    // 100 km × $2.50 = $250 ex GST, +10% body loading = $275 ex GST -> $302.50 inc GST
+    const bd = buildEstimateBreakdown({
+      pricingModel: 'PER_KM',
+      rates: ute,
+      distanceKm: 100,
+      billableHours: null,
+      hourlyMinFloorHours: 4,
+      globalHardFloorCents: legacy.perKmMinBaseCents,
+      gstPercent: 10,
+      bodyLoadingPct: 10,
+      labourAddExGstCents: 0,
+      rateFloorIncGstCents: 28_000,
+    });
+    expect(isEstimateBreakdown(bd)).toBe(true);
+    expect(bd.baseSource).toBe('RATE');
+    expect(bd.rawLineExGstCents).toBe(25_000);
+    expect(bd.baseExGstCents).toBe(25_000);
+    expect(bd.bodyLoadingExGstCents).toBe(2_500);
+    expect(bd.modifiedMarketExGstCents).toBe(27_500);
+    expect(bd.modifiedMarketIncGstCents).toBe(30_250);
+    expect(bd.floorApplied).toBe(false);
+    expect(bd.finalIncGstCents).toBe(30_250);
+    expect(bd.finalExGstCents + bd.finalGstCents).toBe(bd.finalIncGstCents);
+  });
+
+  it('buildEstimateBreakdown captures class min base and hard floor lift on short trips', () => {
+    const ute = resolveClassRates(
+      'UTE',
+      DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'UTE'),
+      legacy,
+    );
+    const bd = buildEstimateBreakdown({
+      pricingModel: 'PER_KM',
+      rates: ute,
+      distanceKm: 5,
+      billableHours: null,
+      hourlyMinFloorHours: 4,
+      globalHardFloorCents: legacy.perKmMinBaseCents,
+      gstPercent: 10,
+      rateFloorIncGstCents: 9_900,
+    });
+    expect(bd.rawLineExGstCents).toBe(1_250);
+    expect(bd.baseSource).toBe('CLASS_MIN_BASE');
+    expect(bd.baseExGstCents).toBe(6_250); // 25 km × $2.50
+    expect(bd.modifiedMarketIncGstCents).toBe(6_875);
+    expect(bd.floorApplied).toBe(true);
+    expect(bd.finalIncGstCents).toBe(9_900);
+    expect(bd.finalExGstCents).toBe(9_000);
+    expect(bd.finalGstCents).toBe(900);
+  });
+
+  it('buildEstimateBreakdown matches HOURLY with labour uplift + body loading', () => {
+    const ute = resolveClassRates(
+      'UTE',
+      DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'UTE'),
+      legacy,
+    );
+    const baseInc = quoteForModel({
+      pricingModel: 'HOURLY',
+      rates: ute,
+      distanceKm: 20,
+      billableHours: 5.5,
+      hourlyMinFloorHours: 4,
+      globalHardFloorCents: legacy.hourlyMinBaseCents,
+      gstPercent: 10,
+    });
+    const expectedInc = applyMarketModifiersIncGstCents({
+      baseIncGstCents: baseInc,
+      gstPercent: 10,
+      pricingModel: 'HOURLY',
+      bodyLoadingPct: 15,
+      labourAddExGstCents: 8_000,
+    });
+    const bd = buildEstimateBreakdown({
+      pricingModel: 'HOURLY',
+      rates: ute,
+      distanceKm: 20,
+      billableHours: 5.5,
+      hourlyMinFloorHours: 4,
+      globalHardFloorCents: legacy.hourlyMinBaseCents,
+      gstPercent: 10,
+      bodyLoadingPct: 15,
+      labourAddExGstCents: 8_000,
+      rateFloorIncGstCents: 40_000,
+      routeDurationMinutes: 330,
+      routeFatigueBreakMinutes: 15,
+    });
+    expect(bd.unit).toBe('hr');
+    expect(bd.quantity).toBe(5.5);
+    expect(bd.labourAddExGstCents).toBe(8_000);
+    expect(bd.bodyLoadingPct).toBe(15);
+    expect(bd.modifiedMarketIncGstCents).toBe(expectedInc);
+    expect(bd.finalIncGstCents).toBe(expectedInc);
+    expect(bd.routeFatigueBreakMinutes).toBe(15);
+  });
+
+  it('buildEstimateBreakdown handles GLOBAL_MIN_BASE, 0% GST, floor tie, null floor, and invalid inputs', () => {
+    const ute = resolveClassRates(
+      'UTE',
+      DEFAULT_VEHICLE_CLASSES.find((c) => c.code === 'UTE'),
+      legacy,
+    );
+
+    // GLOBAL_MIN_BASE > CLASS_MIN_BASE > RATE, with 0% GST and null floor
+    const globalWins = buildEstimateBreakdown({
+      pricingModel: 'PER_KM',
+      rates: ute,
+      distanceKm: 5,
+      billableHours: null,
+      hourlyMinFloorHours: 4,
+      globalHardFloorCents: 10_000, // $100 > $62.50 class min > $12.50 rate
+      gstPercent: 0,
+      rateFloorIncGstCents: null,
+    });
+    expect(globalWins.baseSource).toBe('GLOBAL_MIN_BASE');
+    expect(globalWins.baseExGstCents).toBe(10_000);
+    expect(globalWins.finalGstCents).toBe(0);
+    expect(globalWins.finalIncGstCents).toBe(10_000);
+    expect(globalWins.floorApplied).toBe(false);
+    expect(globalWins.rateFloorIncGstCents).toBeNull();
+
+    // Exact tie between market estimate and hard rate floor -> floorApplied is false
+    const tie = buildEstimateBreakdown({
+      pricingModel: 'PER_KM',
+      rates: ute,
+      distanceKm: 100,
+      billableHours: null,
+      hourlyMinFloorHours: 4,
+      globalHardFloorCents: legacy.perKmMinBaseCents,
+      gstPercent: 10,
+      rateFloorIncGstCents: 27_500,
+    });
+    expect(tie.modifiedMarketIncGstCents).toBe(27_500);
+    expect(tie.floorApplied).toBe(false);
+    expect(tie.finalIncGstCents).toBe(27_500);
+
+    // Negative / NaN inputs safely clamped
+    const safe = buildEstimateBreakdown({
+      pricingModel: 'PER_KM',
+      rates: ute,
+      distanceKm: Number.NaN,
+      billableHours: null,
+      hourlyMinFloorHours: 4,
+      globalHardFloorCents: legacy.perKmMinBaseCents,
+      gstPercent: 10,
+      bodyLoadingPct: -5,
+      labourAddExGstCents: Number.NaN,
+    });
+    expect(safe.quantity).toBe(0);
+    expect(safe.rawLineExGstCents).toBe(0);
+    expect(safe.baseSource).toBe('CLASS_MIN_BASE');
+    expect(safe.bodyLoadingPct).toBe(0);
+    expect(safe.labourAddExGstCents).toBe(0);
+    expect(Number.isFinite(safe.finalIncGstCents)).toBe(true);
+
+    // Type guard rejects malformed values
+    expect(isEstimateBreakdown(null)).toBe(false);
+    expect(isEstimateBreakdown({})).toBe(false);
+    expect(isEstimateBreakdown({ version: 2, pricingModel: 'PER_KM' })).toBe(false);
   });
 });

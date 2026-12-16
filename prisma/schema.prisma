@@ -1434,6 +1434,8 @@ model Job {
   estimateExGstCents   Int?
   estimateGstCents     Int?
   estimateIncGstCents  Int?
+  /// Snapshot of how estimate* was calculated (class rate, min base, modifiers, GST, floor clamp)
+  estimateBreakdown    Json?
   receiverName         String?
   receiverEmail        String?
   receiverPhone        String?

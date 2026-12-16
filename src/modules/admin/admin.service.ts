@@ -26,6 +26,13 @@ import {
   type VehicleClassUpdateInput,
 } from '../../shared/types';
 import { DEFAULT_VEHICLE_CLASSES, vehicleClassConfigWriteData } from '../jobs/job-pricing.util';
+import {
+  buildEstimateBreakdown,
+  isEstimateBreakdown,
+  resolveClassRates,
+  type EstimateBreakdown,
+  type LegacyPlatformRateFallback,
+} from '../jobs/class-pricing.util';
 import { PLATFORM_TIMEZONE } from '../../shared/timezone';
 import {
   AdminUserStatus,
@@ -2155,16 +2162,20 @@ export class AdminService {
       }),
     );
 
+    const estimateBreakdown = await this.resolveEstimateBreakdownForJob(job);
+
     const pricingBreakdown = {
       pricingModel: job.pricingModel,
       distanceKm: job.routeDistanceKm,
       billableHours: job.billableHours,
       minVehicleClass: job.minVehicleClass,
+      pricingVehicleClass: job.pricingVehicleClass ?? job.minVehicleClass ?? job.recommendedVehicleClass,
       nationalCarrierPercent,
       estimate: {
         exGstCents: job.estimateExGstCents,
         gstCents: job.estimateGstCents,
         incGstCents: job.estimateIncGstCents,
+        breakdown: estimateBreakdown,
       },
       rateFloor: {
         versionId: job.rateFloorVersionId,
@@ -2190,6 +2201,121 @@ export class AdminService {
       pricingBreakdown,
       canHardDelete: this.canHardDeleteJob(job.status),
       canSoftDelete: this.canSoftDeleteJob(job.status),
+    };
+  }
+
+  private async resolveEstimateBreakdownForJob(job: {
+    pricingModel: string;
+    pricingVehicleClass?: string | null;
+    minVehicleClass?: string | null;
+    recommendedVehicleClass?: string | null;
+    routeDistanceKm?: number | null;
+    routeDurationMinutes?: number | null;
+    routeFatigueBreakMinutes?: number | null;
+    billableHours?: number | null;
+    estimateIncGstCents?: number | null;
+    estimateBreakdown?: unknown;
+    rateFloorIncGstCents?: number | null;
+    rateFloorBreakdown?: unknown;
+  }): Promise<EstimateBreakdown | null> {
+    if (isEstimateBreakdown(job.estimateBreakdown)) {
+      return job.estimateBreakdown;
+    }
+    if (
+      job.estimateIncGstCents == null ||
+      (job.pricingModel !== 'PER_KM' && job.pricingModel !== 'HOURLY')
+    ) {
+      return null;
+    }
+    const classCode =
+      job.pricingVehicleClass ?? job.minVehicleClass ?? job.recommendedVehicleClass ?? 'UTE';
+    let legacy: LegacyPlatformRateFallback = {
+      perKmRateCents: 220,
+      hourlyRateCents: 12000,
+      perKmMinBaseCents: 4500,
+      hourlyMinBaseCents: 48000,
+      hourlyMinFloorHours: 4,
+      gstPercent: 10,
+    };
+    try {
+      const settings = await this.prisma.platformSettings?.findUnique?.({
+        where: { id: 'default' },
+      });
+      if (settings) {
+        legacy = {
+          perKmRateCents: settings.perKmRateCents,
+          hourlyRateCents: settings.hourlyRateCents,
+          perKmMinBaseCents: settings.perKmMinBaseCents,
+          hourlyMinBaseCents: settings.hourlyMinBaseCents,
+          hourlyMinFloorHours: settings.hourlyMinFloorHours,
+          gstPercent: settings.gstPercent,
+        };
+      }
+    } catch {
+      // Keep default fallback when settings table/mock is absent.
+    }
+
+    let classRow: (typeof DEFAULT_VEHICLE_CLASSES)[number] | null = null;
+    try {
+      const dbClass = await this.prisma.vehicleClassConfig?.findUnique?.({
+        where: { code: classCode },
+      });
+      if (dbClass) {
+        classRow = {
+          code: dbClass.code,
+          name: dbClass.name,
+          rank: dbClass.rank,
+          maxChargeableWeightKg: dbClass.maxChargeableWeightKg,
+          maxLengthCm: dbClass.maxLengthCm,
+          maxWidthCm: dbClass.maxWidthCm,
+          maxHeightCm: dbClass.maxHeightCm,
+          minLicenceClass: dbClass.minLicenceClass,
+          isActive: dbClass.isActive,
+          perKmRateCents: dbClass.perKmRateCents,
+          hourlyRateCents: dbClass.hourlyRateCents,
+          perKmMinBaseCents: dbClass.perKmMinBaseCents,
+          hourlyMinBaseCents: dbClass.hourlyMinBaseCents,
+          perKmGuidanceMinCents: dbClass.perKmGuidanceMinCents,
+          perKmGuidanceMaxCents: dbClass.perKmGuidanceMaxCents,
+          hourlyGuidanceMinCents: dbClass.hourlyGuidanceMinCents,
+          hourlyGuidanceMaxCents: dbClass.hourlyGuidanceMaxCents,
+        };
+      }
+    } catch {
+      // Fall back to DEFAULT_VEHICLE_CLASSES inside resolveClassRates.
+    }
+
+    const rates = resolveClassRates(classCode, classRow, legacy);
+    const rfBd =
+      job.rateFloorBreakdown && typeof job.rateFloorBreakdown === 'object'
+        ? (job.rateFloorBreakdown as Record<string, unknown>)
+        : null;
+    const bodyLoadingPct =
+      typeof rfBd?.bodyLoadingPct === 'number' ? rfBd.bodyLoadingPct : 0;
+    const labourAddExGstCents =
+      typeof rfBd?.labourAddCents === 'number' ? rfBd.labourAddCents : 0;
+    const globalFloor =
+      job.pricingModel === 'HOURLY' ? legacy.hourlyMinBaseCents : legacy.perKmMinBaseCents;
+
+    const reconstructed = buildEstimateBreakdown({
+      pricingModel: job.pricingModel,
+      rates,
+      distanceKm: job.routeDistanceKm ?? 0,
+      billableHours: job.billableHours,
+      hourlyMinFloorHours: legacy.hourlyMinFloorHours,
+      globalHardFloorCents: globalFloor,
+      gstPercent: legacy.gstPercent,
+      bodyLoadingPct,
+      labourAddExGstCents,
+      rateFloorIncGstCents: job.rateFloorIncGstCents ?? null,
+      routeDurationMinutes: job.routeDurationMinutes ?? null,
+      routeFatigueBreakMinutes: job.routeFatigueBreakMinutes ?? null,
+      isReconstructed: true,
+    });
+
+    return {
+      ...reconstructed,
+      storedMismatch: reconstructed.finalIncGstCents !== job.estimateIncGstCents,
     };
   }
 
