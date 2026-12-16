@@ -114,6 +114,7 @@ export const AuditAction = {
   LEAD_UPDATED: 'lead.updated',
   LEAD_NOTE_ADDED: 'lead.note_added',
   LEAD_DELETED: 'lead.deleted',
+  LEAD_LAUNCH_INVITE_SENT: 'lead.launch_invite_sent',
   AUTH_OTP_REQUESTED: 'auth.otp_requested',
   AUTH_OTP_VERIFIED: 'auth.otp_verified',
   AUTH_OTP_FAILED: 'auth.otp_failed',
@@ -685,6 +686,30 @@ export const createLeadNoteSchema = z.object({
 });
 
 export type CreateLeadNoteInput = z.infer<typeof createLeadNoteSchema>;
+
+export const adminCreateLeadSchema = z.object({
+  type: leadTypeSchema,
+  email: z.string().trim().email().max(254),
+  companyName: z.string().trim().max(200).optional(),
+  phone: z.string().trim().max(40).optional(),
+  abn: z.string().trim().max(20).optional(),
+  state: z.string().trim().max(20).optional(),
+  territory: z.string().trim().max(100).optional(),
+  source: z.string().trim().max(100).optional(),
+  priority: z.boolean().optional(),
+});
+
+export type AdminCreateLeadInput = z.infer<typeof adminCreateLeadSchema>;
+
+export const adminBulkLeadInviteSchema = z.object({
+  type: leadTypeSchema.optional(),
+  status: leadStatusSchema.optional(),
+  q: z.string().trim().max(200).optional(),
+  leadIds: z.array(z.string().uuid()).max(500).optional(),
+  includeAlreadyInvited: z.boolean().optional().default(false),
+});
+
+export type AdminBulkLeadInviteInput = z.infer<typeof adminBulkLeadInviteSchema>;
 
 export const adminAuditQuerySchema = z.object({
   page: z.coerce.number().int().positive().default(1),

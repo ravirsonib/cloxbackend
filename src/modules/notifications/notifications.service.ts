@@ -2192,6 +2192,191 @@ export class NotificationsService {
     return { sentTo: [...targets], results };
   }
 
+  /** Pre-launch → Launch invitation email tailored by LeadType. */
+  async sendLeadLaunchInviteEmail(params: {
+    to: string;
+    leadType:
+      | 'REGISTRY_SENDER'
+      | 'REGISTRY_CARRIER'
+      | 'EOI_STATE_MASTER'
+      | 'EOI_LOCAL_BDE'
+      | 'INVESTOR';
+    companyName?: string | null;
+    state?: string | null;
+    territory?: string | null;
+  }): Promise<{ skipped: boolean; ctaUrl: string; subject: string }> {
+    const email = params.to.trim().toLowerCase();
+    const encodedEmail = encodeURIComponent(email);
+    const greetingTarget = params.companyName?.trim()
+      ? `${params.companyName.trim()} team`
+      : 'there';
+    const baseDetails: EmailDetailRow[] = [
+      ...(params.companyName?.trim()
+        ? [{ label: 'Company', value: params.companyName.trim() }]
+        : []),
+      { label: 'Registered Email', value: email },
+      ...(params.state?.trim()
+        ? [
+            {
+              label: 'Region',
+              value: params.territory?.trim()
+                ? `${params.state.trim()} · ${params.territory.trim()}`
+                : params.state.trim(),
+            },
+          ]
+        : []),
+    ];
+
+    if (params.leadType === 'REGISTRY_SENDER') {
+      const ctaUrl = `${this.adminAppUrl()}/register/sender?email=${encodedEmail}`;
+      const subject = 'CLOX is now live — activate your Sender account';
+      const result = await this.sendBranded({
+        to: email,
+        subject,
+        text: [
+          `Hi ${greetingTarget},`,
+          '',
+          'Thank you for registering with CLOX during pre-launch. CLOX is now officially live for posting full-load freight jobs across Australia.',
+          '',
+          `Create your Sender account: ${ctaUrl}`,
+          '',
+          `Questions? Reply or contact ${EMAIL_BRAND.supportEmail}.`,
+        ].join('\n'),
+        eyebrow: 'Pre-launch invitation · Sender',
+        title: "Welcome to CLOX — Australia's Digital Full-Load Freight Marketplace",
+        intro: `Hi ${greetingTarget}, thank you for registering during our pre-launch. CLOX is now live — activate your Sender account to post full-load jobs and receive competitive bids from compliance-verified Australian carriers.`,
+        details: baseDetails,
+        nextSteps: [
+          {
+            title: 'Create your Sender account',
+            body: 'Register with your business email and ABN — your email is pre-filled from your pre-launch registration.',
+          },
+          {
+            title: 'Complete quick onboarding',
+            body: 'Verify your business details so your account is ready to publish live freight jobs.',
+          },
+          {
+            title: 'Post jobs & compare bids',
+            body: 'Get transparent per-km and hourly bids from verified Australian transport companies.',
+          },
+        ],
+        cta: { label: 'Create Sender Account →', href: ctaUrl },
+      });
+      return { skipped: result.skipped, ctaUrl, subject };
+    }
+
+    if (params.leadType === 'REGISTRY_CARRIER') {
+      const ctaUrl = `${this.adminAppUrl()}/register/carrier?email=${encodedEmail}`;
+      const subject = 'CLOX is now live — onboard your fleet & start bidding';
+      const result = await this.sendBranded({
+        to: email,
+        subject,
+        text: [
+          `Hi ${greetingTarget},`,
+          '',
+          'Thank you for joining the CLOX pre-launch carrier registry. CLOX is now live and open for transport companies to onboard their fleet and drivers.',
+          '',
+          `Register as a Carrier: ${ctaUrl}`,
+          '',
+          `Questions? Reply or contact ${EMAIL_BRAND.supportEmail}.`,
+        ].join('\n'),
+        eyebrow: 'Pre-launch invitation · Carrier',
+        title: 'CLOX is Live — Your Fleet Invitation is Ready',
+        intro: `Hi ${greetingTarget}, thank you for registering during our pre-launch. CLOX is now live — onboard your transport company, vehicles, and drivers to start bidding on full-load freight jobs across Australia.`,
+        details: baseDetails,
+        nextSteps: [
+          {
+            title: 'Register your transport company',
+            body: 'Sign up with your business email and ABN — your email is pre-filled from your pre-launch registration.',
+          },
+          {
+            title: 'Upload compliance & fleet details',
+            body: 'Add your vehicles, drivers, insurance documents, and Stripe payout details for fast approval.',
+          },
+          {
+            title: 'Start bidding on live loads',
+            body: 'Access transparent per-km and hourly full-load jobs protected by Australian minimum rate floors.',
+          },
+        ],
+        cta: { label: 'Register as a Carrier →', href: ctaUrl },
+      });
+      return { skipped: result.skipped, ctaUrl, subject };
+    }
+
+    if (params.leadType === 'EOI_STATE_MASTER' || params.leadType === 'EOI_LOCAL_BDE') {
+      const roleLabel =
+        params.leadType === 'EOI_STATE_MASTER' ? 'State Master Admin' : 'Local BDE Partner';
+      const cta = this.exploreCta();
+      const subject = `CLOX is now live — your ${roleLabel} EOI update`;
+      const result = await this.sendBranded({
+        to: email,
+        subject,
+        text: [
+          `Hi ${greetingTarget},`,
+          '',
+          `CLOX is officially live! Thank you for submitting your Expression of Interest for the ${roleLabel} program.`,
+          `Our HQ team is onboarding partners by region and will follow up with your dedicated territory invite link. If you are ready to proceed now, please reply to ${EMAIL_BRAND.supportEmail}.`,
+          '',
+          `Visit CLOX: ${cta.href}`,
+        ].join('\n'),
+        eyebrow: `Pre-launch update · ${roleLabel}`,
+        title: 'CLOX is Officially Live — Partner Onboarding Underway',
+        intro: `Hi ${greetingTarget}, thank you for submitting your ${roleLabel} Expression of Interest during pre-launch. CLOX has officially launched, and our HQ team is progressing regional partner onboarding.`,
+        details: [
+          ...baseDetails,
+          { label: 'Program', value: roleLabel },
+        ],
+        nextSteps: [
+          {
+            title: 'Territory review & confirmation',
+            body: 'Our HQ team reviews your nominated state/territory and aligns onboarding timing.',
+          },
+          {
+            title: 'Receive your personal invite link',
+            body: 'Approved partners receive a secure one-time invite link to complete KYB and activate their portal.',
+          },
+          {
+            title: 'Need priority onboarding?',
+            body: `Reply directly to ${EMAIL_BRAND.supportEmail} with your availability and preferred territory.`,
+          },
+        ],
+        cta,
+      });
+      return { skipped: result.skipped, ctaUrl: cta.href, subject };
+    }
+
+    const cta = this.exploreCta();
+    const subject = 'CLOX is officially live — Pre-Launch Milestone Update';
+    const result = await this.sendBranded({
+      to: email,
+      subject,
+      text: [
+        `Hi ${greetingTarget},`,
+        '',
+        'Thank you for your interest in CLOX during pre-launch. We are pleased to share that CLOX — Australia’s digital full-load freight marketplace — is now officially live.',
+        '',
+        `Visit CLOX: ${cta.href}`,
+        `For investor updates or a walkthrough, contact ${EMAIL_BRAND.supportEmail}.`,
+      ].join('\n'),
+      eyebrow: 'Investor update',
+      title: 'CLOX is Officially Live Across Australia',
+      intro: `Hi ${greetingTarget}, thank you for following our pre-launch journey. We are excited to share that CLOX has officially transitioned from pre-launch to live marketplace operations.`,
+      details: baseDetails,
+      nextSteps: [
+        {
+          title: 'Live marketplace launch',
+          body: 'Senders and compliance-verified Australian carriers are now onboarding and transacting on CLOX.',
+        },
+        {
+          title: 'Request an investor briefing',
+          body: `Reach out to ${EMAIL_BRAND.supportEmail} anytime for launch metrics or a live platform walkthrough.`,
+        },
+      ],
+      cta,
+    });
+    return { skipped: result.skipped, ctaUrl: cta.href, subject };
+  }
+
   /** M10 Phase D — breakdown / exception report PDF attached */
   async notifyBreakdownReport(params: {
     carrierEmails: string[];

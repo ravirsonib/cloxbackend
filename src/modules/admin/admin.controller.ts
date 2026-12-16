@@ -15,7 +15,9 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AdminRole,
   adminAuditQuerySchema,
+  adminBulkLeadInviteSchema,
   adminCompanyListQuerySchema,
+  adminCreateLeadSchema,
   adminDashboardQuerySchema,
   adminJobListQuerySchema,
   adminLeadExportQuerySchema,
@@ -34,7 +36,9 @@ import {
   rateFloorOverrideCreateSchema,
   publicHolidayUpsertSchema,
   type AdminAuditQuery,
+  type AdminBulkLeadInviteInput,
   type AdminCompanyListQuery,
+  type AdminCreateLeadInput,
   type AdminDashboardQuery,
   type AdminJobListQuery,
   type AdminLeadExportQuery,
@@ -96,6 +100,24 @@ export class AdminController {
     @Query(new ZodValidationPipe(adminLeadListQuerySchema)) query: AdminLeadListQuery,
   ) {
     return this.adminService.listLeads(query);
+  }
+
+  @Post('leads')
+  @ApiOperation({ summary: 'Create a manual / test lead (Super Admin)' })
+  createLead(
+    @Body(new ZodValidationPipe(adminCreateLeadSchema)) body: AdminCreateLeadInput,
+    @CurrentAdmin() admin: AuthenticatedAdmin,
+  ) {
+    return this.adminService.createAdminLead(body, admin.id);
+  }
+
+  @Post('leads/send-invites')
+  @ApiOperation({ summary: 'Send launch invite emails to all matching eligible leads (Super Admin)' })
+  sendBulkLeadInvites(
+    @Body(new ZodValidationPipe(adminBulkLeadInviteSchema)) body: AdminBulkLeadInviteInput,
+    @CurrentAdmin() admin: AuthenticatedAdmin,
+  ) {
+    return this.adminService.sendBulkLeadLaunchInvites(body, admin.id);
   }
 
   @Get('companies')
@@ -229,6 +251,15 @@ export class AdminController {
     @CurrentAdmin() admin: AuthenticatedAdmin,
   ) {
     return this.adminService.addNote(id, body, admin.id);
+  }
+
+  @Post('leads/:id/send-invite')
+  @ApiOperation({ summary: 'Send launch invite email to a single lead (Super Admin)' })
+  sendLeadInvite(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentAdmin() admin: AuthenticatedAdmin,
+  ) {
+    return this.adminService.sendLeadLaunchInvite(id, admin.id);
   }
 
   @Get('audit')

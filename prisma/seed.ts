@@ -753,6 +753,110 @@ async function seedFuelIndex() {
   console.log(`Seeded fuel index ${row.id} @ ${row.dieselCpl} c/L`);
 }
 
+async function seedTestLeads() {
+  const leads = [
+    {
+      id: '00000000-0000-4000-8000-000000000101',
+      type: 'REGISTRY_SENDER' as const,
+      status: 'NEW' as const,
+      email: 'clox.lead.sender1@yopmail.com',
+      phone: '+61400100101',
+      companyName: 'Melbourne Wholesale Supplies Pty Ltd',
+      abn: '51824753556',
+      state: 'VIC',
+      territory: 'Melbourne Metro',
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000102',
+      type: 'REGISTRY_SENDER' as const,
+      status: 'NEW' as const,
+      email: 'clox.lead.sender2@yopmail.com',
+      phone: '+61400100102',
+      companyName: 'Sydney Building Materials Pty Ltd',
+      abn: '53004085616',
+      state: 'NSW',
+      territory: 'Sydney Metro',
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000103',
+      type: 'REGISTRY_CARRIER' as const,
+      status: 'NEW' as const,
+      email: 'clox.lead.carrier1@yopmail.com',
+      phone: '+61400100103',
+      companyName: 'Southern Cross Haulage Pty Ltd',
+      abn: '33102417032',
+      state: 'VIC',
+      territory: 'Melbourne Metro',
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000104',
+      type: 'REGISTRY_CARRIER' as const,
+      status: 'QUALIFIED' as const,
+      email: 'clox.lead.carrier2@yopmail.com',
+      phone: '+61400100104',
+      companyName: 'Brisbane Linehaul Logistics Pty Ltd',
+      abn: '48123123124',
+      state: 'QLD',
+      territory: 'Brisbane Metro',
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000105',
+      type: 'EOI_STATE_MASTER' as const,
+      status: 'NEW' as const,
+      email: 'clox.lead.statemaster@yopmail.com',
+      phone: '+61400100105',
+      companyName: 'Pacific Freight Partners Pty Ltd',
+      abn: null,
+      state: 'NSW',
+      territory: null,
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000106',
+      type: 'EOI_LOCAL_BDE' as const,
+      status: 'NEW' as const,
+      email: 'clox.lead.localbde@yopmail.com',
+      phone: '+61400100106',
+      companyName: 'Geelong Freight Advisory',
+      abn: null,
+      state: 'VIC',
+      territory: 'Geelong',
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000107',
+      type: 'INVESTOR' as const,
+      status: 'NEW' as const,
+      email: 'clox.lead.investor@yopmail.com',
+      phone: '+61400100107',
+      companyName: 'Apex Ventures Australia',
+      abn: null,
+      state: 'VIC',
+      territory: null,
+    },
+  ];
+
+  for (const item of leads) {
+    await prisma.lead.upsert({
+      where: { id: item.id },
+      update: {},
+      create: {
+        id: item.id,
+        type: item.type,
+        status: item.status,
+        email: item.email,
+        phone: item.phone,
+        companyName: item.companyName,
+        abn: item.abn,
+        state: item.state,
+        territory: item.territory,
+        source: 'seed-prelaunch-test',
+        payload: { seeded: true, note: 'Pre-launch test lead for launch invite verification' },
+      },
+    });
+  }
+  // eslint-disable-next-line no-console
+  console.log(`Seeded ${leads.length} pre-launch test leads`);
+}
+
 async function main() {
   await seedSuperAdmin();
   const vic = await seedRegions();
@@ -764,6 +868,7 @@ async function main() {
   const { senderCompanyId, carrierCompanyId } = await seedMarketplaceUsers(vic.id);
   await seedPolicy();
   await seedPilotJobAndTrip(vic.id, carrierCompanyId, senderCompanyId);
+  await seedTestLeads();
 }
 
 main()

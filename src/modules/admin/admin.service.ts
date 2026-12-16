@@ -12,7 +12,9 @@ import {
   AuditAction,
   LeadType,
   type AdminAuditQuery,
+  type AdminBulkLeadInviteInput,
   type AdminCompanyListQuery,
+  type AdminCreateLeadInput,
   type AdminDashboardQuery,
   type AdminJobListQuery,
   type AdminLeadExportQuery,
@@ -1643,6 +1645,174 @@ export class AdminService {
     });
 
     return note;
+  }
+
+  async createAdminLead(input: AdminCreateLeadInput, actorId: string) {
+    this.ensureDatabase();
+    const email = input.email.trim().toLowerCase();
+    const lead = await this.prisma.lead.create({
+      data: {
+        type: input.type as Prisma.LeadCreateInput['type'],
+        status: 'NEW',
+        email,
+        companyName: input.companyName?.trim() || null,
+        phone: input.phone?.trim() || null,
+        abn: input.abn?.trim() || null,
+        state: input.state?.trim().toUpperCase() || null,
+        territory: input.territory?.trim() || null,
+        source: input.source?.trim() || 'admin-manual-test',
+        priority: Boolean(input.priority),
+        payload: {
+          createdVia: 'admin-portal',
+          createdByAdminId: actorId,
+        },
+      },
+    });
+
+    await this.audit.record({
+      action: AuditAction.LEAD_CREATED,
+      leadId: lead.id,
+      actorId,
+      metadata: {
+        type: lead.type,
+        email: lead.email,
+        companyName: lead.companyName,
+        source: lead.source,
+      },
+    });
+
+    return lead;
+  }
+
+  async sendLeadLaunchInvite(id: string, actorId: string) {
+    this.ensureDatabase();
+    const lead = await this.prisma.lead.findUnique({ where: { id } });
+    if (!lead) {
+      throw new NotFoundException('Lead not found');
+    }
+    if (lead.status === 'REJECTED' || lead.status === 'DUPLICATE') {
+      throw new BadRequestException(
+        `Cannot send launch invite to a ${lead.status.toLowerCase()} lead.`,
+      );
+    }
+
+    const delivery = await this.notifications.sendLeadLaunchInviteEmail({
+      to: lead.email,
+      leadType: lead.type,
+      companyName: lead.companyName,
+      state: lead.state,
+      territory: lead.territory,
+    });
+
+    const preserveStatus =
+      lead.status === 'ONBOARDED' || lead.status === 'PROVISIONED';
+    const nextStatus = preserveStatus ? lead.status : 'INVITED';
+
+    if (nextStatus !== lead.status) {
+      await this.prisma.lead.update({
+        where: { id: lead.id },
+        data: { status: nextStatus },
+      });
+    }
+
+    await this.audit.record({
+      action: AuditAction.LEAD_LAUNCH_INVITE_SENT,
+      leadId: lead.id,
+      actorId,
+      metadata: {
+        email: lead.email,
+        type: lead.type,
+        previousStatus: lead.status,
+        nextStatus,
+        emailSkipped: delivery.skipped,
+        ctaUrl: delivery.ctaUrl,
+        subject: delivery.subject,
+      },
+    });
+
+    return {
+      leadId: lead.id,
+      email: lead.email,
+      type: lead.type,
+      status: nextStatus,
+      emailSkipped: delivery.skipped,
+      ctaUrl: delivery.ctaUrl,
+      subject: delivery.subject,
+    };
+  }
+
+  async sendBulkLeadLaunchInvites(input: AdminBulkLeadInviteInput, actorId: string) {
+    this.ensureDatabase();
+    const where: Prisma.LeadWhereInput = {};
+    if (input.leadIds && input.leadIds.length > 0) {
+      where.id = { in: input.leadIds };
+    } else {
+      if (input.type) where.type = input.type as Prisma.LeadWhereInput['type'];
+      if (input.status) where.status = input.status as Prisma.LeadWhereInput['status'];
+      if (input.q?.trim()) {
+        const q = input.q.trim();
+        where.OR = [
+          { email: { contains: q, mode: 'insensitive' } },
+          { companyName: { contains: q, mode: 'insensitive' } },
+          { abn: { contains: q, mode: 'insensitive' } },
+          { phone: { contains: q, mode: 'insensitive' } },
+        ];
+      }
+    }
+
+    const candidates = await this.prisma.lead.findMany({
+      where,
+      orderBy: { createdAt: 'asc' },
+      take: 500,
+    });
+
+    const skipStatuses = new Set<string>(['ONBOARDED', 'PROVISIONED', 'REJECTED', 'DUPLICATE']);
+    if (!input.includeAlreadyInvited) {
+      skipStatuses.add('INVITED');
+    }
+
+    const eligible = candidates.filter((l) => !skipStatuses.has(l.status));
+    const skipped = candidates.length - eligible.length;
+
+    let sent = 0;
+    let smtpSkipped = 0;
+    let failed = 0;
+    const errors: Array<{ leadId: string; email: string; error: string }> = [];
+
+    const BATCH_SIZE = 5;
+    for (let i = 0; i < eligible.length; i += BATCH_SIZE) {
+      const batch = eligible.slice(i, i + BATCH_SIZE);
+      const settled = await Promise.allSettled(
+        batch.map((lead) => this.sendLeadLaunchInvite(lead.id, actorId)),
+      );
+      settled.forEach((outcome, idx) => {
+        const lead = batch[idx];
+        if (outcome.status === 'fulfilled') {
+          sent += 1;
+          if (outcome.value.emailSkipped) smtpSkipped += 1;
+        } else {
+          failed += 1;
+          errors.push({
+            leadId: lead.id,
+            email: lead.email,
+            error:
+              outcome.reason instanceof Error
+                ? outcome.reason.message
+                : String(outcome.reason ?? 'Send failed'),
+          });
+        }
+      });
+    }
+
+    return {
+      totalMatched: candidates.length,
+      eligible: eligible.length,
+      sent,
+      skipped,
+      failed,
+      emailSkippedCount: smtpSkipped,
+      errors: errors.slice(0, 20),
+    };
   }
 
   async exportLeadsCsv(query: AdminLeadExportQuery): Promise<string> {
