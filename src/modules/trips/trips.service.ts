@@ -37,6 +37,12 @@ type TripOdometerFields = {
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import type { AppEnv } from '../../config/env.validation';
 import {
+  DEFAULT_CLOX_ABN,
+  DEFAULT_CLOX_ISSUER_NAME,
+  extractDriverFirstName,
+  MASKED_CARRIER_LABEL,
+} from '../../shared/masking.util';
+import {
   AuditAction,
   formatTripSafetyNotes,
   hasAllTripSafetyCheckItems,
@@ -65,7 +71,9 @@ import { NhvrService } from '../nhvr/nhvr.service';
 import { RealtimeGateway } from '../geolocation/realtime.gateway';
 import { ValhallaClientService } from '../geolocation/valhalla-client.service';
 import { PaymentsService } from '../payments/payments.service';
+import { FinancialDocumentsService } from '../settlements/financial-documents.service';
 import {
+  applyVehicleClassWaitingOverrides,
   DEFAULT_GEOFENCE_POLICY,
   freeWaitMs,
   haversineMeters,
@@ -124,6 +132,9 @@ export class TripsService {
     @Optional() private readonly nhvr?: NhvrService,
     @Optional() private readonly realtimeGateway?: RealtimeGateway,
     @Optional() private readonly valhalla?: ValhallaClientService,
+    @Optional()
+    @Inject(forwardRef(() => FinancialDocumentsService))
+    private readonly financialDocs?: FinancialDocumentsService,
   ) {}
 
   private ensureDatabase() {
@@ -1370,6 +1381,13 @@ export class TripsService {
     }
 
     const ref = input.inductionReference?.trim() || null;
+    if (targetUrl && (!ref || ref.length < 2)) {
+      throw new BadRequestException({
+        message:
+          'Induction ID / card reference # is required (at least 2 characters) to confirm a portal site induction.',
+        code: 'INDUCTION_REFERENCE_REQUIRED',
+      });
+    }
     const confirmedAt = new Date();
 
     if (targetStop) {
@@ -1885,17 +1903,37 @@ export class TripsService {
     point: { lat: number; lng: number },
     actorUserId?: string,
   ) {
-    const policy = await this.loadGeofencePolicy();
+    const basePolicy = await this.loadGeofencePolicy();
     const freeWaitEnvSeconds = this.config.get('GEOFENCE_FREE_WAIT_SECONDS', { infer: true });
 
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       include: {
         job: { include: { stops: { orderBy: { sequence: 'asc' } } } },
+        assignment: { select: { vehicle: { select: { vehicleClass: true } } } },
         stopProgress: true,
       },
     });
     if (!trip) return null;
+
+    const rawVehicleClassCode =
+      (trip as { assignment?: { vehicle?: { vehicleClass?: string | null } | null } | null })
+        .assignment?.vehicle?.vehicleClass ??
+      trip.job.minVehicleClass ??
+      null;
+    const vehicleClassCode = rawVehicleClassCode?.trim().toUpperCase() || null;
+    const classWaitOverride =
+      vehicleClassCode && this.prisma.vehicleClassConfig?.findUnique
+        ? await this.prisma.vehicleClassConfig.findUnique({
+            where: { code: vehicleClassCode },
+            select: {
+              freeWaitPickupMinutes: true,
+              freeWaitDropMinutes: true,
+              waitingCentsPerMinuteIncGst: true,
+            },
+          })
+        : null;
+    const policy = applyVehicleClassWaitingOverrides(basePolicy, classWaitOverride);
 
     const progressByStop = new Map(trip.stopProgress.map((p) => [p.jobStopId, p]));
     const stops = trip.job.stops;
@@ -2012,20 +2050,22 @@ export class TripsService {
         }
         if (waitOverage > 0) {
           const amountIncGstCents = waitingSurchargeIncGstCents(waitOverage, policy);
-          surcharge = await this.payments.createSurcharge({
-            jobId: trip.jobId,
-            tripId: trip.id,
-            kind: SurchargeKind.WAITING,
-            amountIncGstCents,
-            idempotencyKey: `waiting:${trip.id}:${activeStop.id}`,
-            stopProgressId: progress.id,
-            chargeNow: false,
-            metadata: {
-              jobStopId: activeStop.id,
-              stopType: activeStop.stopType,
-              waitOverageMinutes: waitOverage,
-            },
-          });
+          if (amountIncGstCents > 0) {
+            surcharge = await this.payments.createSurcharge({
+              jobId: trip.jobId,
+              tripId: trip.id,
+              kind: SurchargeKind.WAITING,
+              amountIncGstCents,
+              idempotencyKey: `waiting:${trip.id}:${activeStop.id}`,
+              stopProgressId: progress.id,
+              chargeNow: false,
+              metadata: {
+                jobStopId: activeStop.id,
+                stopType: activeStop.stopType,
+                waitOverageMinutes: waitOverage,
+              },
+            });
+          }
         }
       }
     } else {
@@ -2475,13 +2515,12 @@ export class TripsService {
         {
           title: 'Trip header',
           rows: [
-            { label: 'Driver', value: driverName },
+            { label: 'Driver', value: extractDriverFirstName(driverName) },
             { label: 'Date', value: completedDate },
             {
-              label: 'Transport company',
-              value: carrier?.legalName || carrier?.tradingName || '-',
+              label: 'Carrier',
+              value: MASKED_CARRIER_LABEL,
             },
-            { label: 'ABN', value: carrier?.abn || '-' },
             {
               label: 'Vehicle rego',
               value: trip.assignment?.vehicle?.registration || '-',
@@ -2939,7 +2978,7 @@ export class TripsService {
     }
     if (surchargeInc > 0) {
       amountTableRows.push([
-        'Paid surcharges (carrier)',
+        'Paid surcharges',
         formatAudCents(surchargeEx),
         formatAudCents(surchargeGst),
         formatAudCents(surchargeInc),
@@ -2952,9 +2991,10 @@ export class TripsService {
       formatAudCents(total.amountIncGstCents),
     ]);
 
-    const carrierName =
-      carrier?.legalName || carrier?.tradingName || 'Carrier';
     const vehicleRego = trip.assignment?.vehicle?.registration || '-';
+    const maskedDriverFirstName = extractDriverFirstName(
+      trip.assignment?.driver?.user?.name,
+    );
 
     const invoicePdf = await buildBrandedPdf({
       documentTitle: 'Tax Invoice',
@@ -2990,14 +3030,14 @@ export class TripsService {
         {
           title: 'Parties',
           rows: [
+            { label: 'Issued by', value: `${DEFAULT_CLOX_ISSUER_NAME} · ABN ${DEFAULT_CLOX_ABN}` },
             { label: 'Bill to (sender)', value: billTo },
             { label: 'Address', value: billAddress || '-' },
             { label: 'Sender ABN', value: sender?.abn || '-' },
-            { label: 'Supplier (carrier)', value: carrierName },
-            { label: 'Carrier ABN', value: carrier?.abn || '-' },
+            { label: 'Carrier', value: MASKED_CARRIER_LABEL },
             {
               label: 'Driver / vehicle',
-              value: `${driverName} · ${vehicleRego}`,
+              value: `${maskedDriverFirstName} · ${vehicleRego}`,
             },
           ],
         },
@@ -3091,6 +3131,26 @@ export class TripsService {
       entityId: trip.id,
       metadata: { taxInvoiceStorageKey: invoiceArtifact.storageKey },
     });
+
+    // Issue sequential immutable FinancialDocuments (CLX-INV + CLX-RCTI / CLX-PAY — Spec §4)
+    if (this.financialDocs) {
+      try {
+        await this.financialDocs.issueJobCompletionDocuments({
+          jobId: trip.jobId,
+          tripId: trip.id,
+          freightExGstCents:
+            freightBase.amountExGstCents + freightFee.amountExGstCents,
+          surchargesExGstCents: surchargeEx,
+          jobCompletedAt: trip.completedAt ?? new Date(),
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Sequential financial documents skipped for job=${trip.jobId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
     if (runSheetKey) {
       await this.audit.recordPlatform({
         action: AuditAction.RUN_SHEET_GENERATED,
@@ -4084,7 +4144,7 @@ export class TripsService {
         dropAddress: parties.dropAddress,
         etaLabel: params.etaLabel,
         source: params.source,
-        driverName: parties.driverName,
+        driverName: extractDriverFirstName(parties.driverName),
         vehicleRego: parties.vehicleRego,
         facePhoto: facePhotoAttachment,
       });
@@ -4646,9 +4706,9 @@ export class TripsService {
             ...(podDeadWeightKg != null
               ? [{ label: 'Cargo weight', value: `${podDeadWeightKg.toLocaleString('en-AU')} kg` }]
               : []),
-            { label: 'Carrier', value: parties.carrierName },
+            { label: 'Carrier', value: MASKED_CARRIER_LABEL },
             ...(podVehicleRego ? [{ label: 'Vehicle rego', value: podVehicleRego }] : []),
-            { label: 'Driver', value: parties.driverName },
+            { label: 'Driver', value: extractDriverFirstName(parties.driverName) },
             {
               label: 'Goods photos',
               value: `${photos.length} (embedded below | also attached to email)`,

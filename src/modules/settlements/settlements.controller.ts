@@ -27,7 +27,15 @@ import {
 } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
+import {
+  AtoReportingService,
+  getAuFinancialYearRange,
+  getAuQuarterRange,
+  getMonthRange,
+  getSerrHalfYearRange,
+} from './ato-reporting.service';
 import { FinanceService } from './finance.service';
+import { FinancialDocumentsService } from './financial-documents.service';
 import {
   RunDisbursementInput,
   SettlementCyclesService,
@@ -48,6 +56,27 @@ const runDisbursementSchema = z
   .optional()
   .default({});
 
+const publishRctiTemplateSchema = z.object({
+  title: z.string().trim().min(3).max(200).optional(),
+  bodyText: z.string().trim().min(50).max(50_000),
+  isMandatory: z.boolean().optional(),
+});
+
+const acceptRctiSchema = z.object({
+  timezone: z.string().trim().max(80).optional(),
+});
+
+const issueAdjustmentSchema = z.object({
+  reason: z.string().trim().min(5).max(500),
+  deltaSenderExGstCents: z.number().int(),
+  deltaCarrierExGstCents: z.number().int(),
+});
+
+const lodgeTparSchema = z.object({
+  runId: z.string().uuid(),
+  receiptId: z.string().trim().min(2).max(120),
+});
+
 @ApiTags('settlements')
 @Controller('settlements')
 export class SettlementsController {
@@ -55,6 +84,8 @@ export class SettlementsController {
     private readonly financeService?: FinanceService,
     private readonly cyclesService?: SettlementCyclesService,
     private readonly reconcileService?: ReconciliationService,
+    private readonly financialDocs?: FinancialDocumentsService,
+    private readonly atoReporting?: AtoReportingService,
   ) {}
 
   @Get('_status')
@@ -290,5 +321,325 @@ export class SettlementsController {
   ) {
     if (!this.reconcileService) throw new Error('ReconciliationService unavailable');
     return this.reconcileService.getReconciliationReport(principal, { from, to });
+  }
+
+  // ─── AU Invoicing, RCTI Agreements & Sequential Financial Documents (Spec §4, §5) ───
+
+  @Get('rcti/template')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    AdminRole.SUPER_ADMIN,
+    AdminRole.STATE_MASTER,
+    AdminRole.LOCAL_BDE,
+    AppRole.TRANSPORT_COMPANY,
+  )
+  @ApiOperation({ summary: 'Get active versioned RCTI agreement template' })
+  getActiveRctiTemplate() {
+    if (!this.financialDocs) throw new Error('FinancialDocumentsService unavailable');
+    return this.financialDocs.getActiveRctiTemplate();
+  }
+
+  @Post('rcti/template')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Publish a new RCTI agreement version (Super Admin; preserves all old acceptances)',
+  })
+  publishRctiTemplate(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Body(new ZodValidationPipe(publishRctiTemplateSchema))
+    body: { title?: string; bodyText: string; isMandatory?: boolean },
+  ) {
+    if (!this.financialDocs) throw new Error('FinancialDocumentsService unavailable');
+    return this.financialDocs.publishNewRctiTemplateVersion({
+      ...body,
+      actorAdminId: principal.id,
+    });
+  }
+
+  @Post('rcti/accept')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.TRANSPORT_COMPANY)
+  @ApiOperation({ summary: 'Carrier accepts the active RCTI agreement version' })
+  async acceptRcti(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Body(new ZodValidationPipe(acceptRctiSchema)) body: { timezone?: string },
+  ) {
+    if (!this.financialDocs) throw new Error('FinancialDocumentsService unavailable');
+    const companyId = await this.financialDocs.resolveUserCompanyId(principal.id);
+    if (!companyId) {
+      throw new Error('Carrier company context missing');
+    }
+    const { acceptance } = await this.financialDocs.acceptRctiAgreement({
+      companyId,
+      userId: principal.id,
+      email: principal.email,
+      timezone: body.timezone,
+    });
+    return acceptance;
+  }
+
+  @Get('documents')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    AdminRole.SUPER_ADMIN,
+    AdminRole.STATE_MASTER,
+    AdminRole.LOCAL_BDE,
+    AppRole.SENDER,
+    AppRole.TRANSPORT_COMPANY,
+  )
+  @ApiOperation({
+    summary: 'List immutable financial documents (strictly role-scoped per Spec §2)',
+  })
+  listFinancialDocuments(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Query('jobId') jobId?: string,
+  ) {
+    if (!this.financialDocs) throw new Error('FinancialDocumentsService unavailable');
+    return this.financialDocs.listDocumentsForRole({
+      role: principal.role,
+      userId: principal.id,
+      jobId,
+    });
+  }
+
+  @Post('jobs/:jobId/adjustments')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary:
+      'Issue sequential Adjustment Note (CLX-ADJ) and RCAN (CLX-RCAN) for a post-invoice cancellation/credit',
+  })
+  issueJobAdjustments(
+    @Param('jobId', ParseUUIDPipe) jobId: string,
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Body(new ZodValidationPipe(issueAdjustmentSchema))
+    body: {
+      reason: string;
+      deltaSenderExGstCents: number;
+      deltaCarrierExGstCents: number;
+    },
+  ) {
+    if (!this.financialDocs) throw new Error('FinancialDocumentsService unavailable');
+    return this.financialDocs.issueAdjustmentNotesForJob({
+      jobId,
+      ...body,
+      actorAdminId: principal.id,
+    });
+  }
+
+  // ─── ATO & Accounting Exports: BAS, Template E, TPAR, SERR (Spec §4.5, §8, §9) ───
+
+  @Get('reports/bas')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Clox BAS export (monthly or AU quarterly, JSON or CSV)' })
+  async getBasReport(
+    @Query('year') yearStr?: string,
+    @Query('month') monthStr?: string,
+    @Query('quarter') quarterStr?: string,
+    @Query('format') format?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    if (!this.atoReporting) throw new Error('AtoReportingService unavailable');
+    const now = new Date();
+    const year = yearStr ? Number(yearStr) : now.getUTCFullYear();
+    const range = quarterStr
+      ? getAuQuarterRange(year, Number(quarterStr) as 1 | 2 | 3 | 4)
+      : getMonthRange(year, monthStr ? Number(monthStr) : now.getUTCMonth() + 1);
+    const report = await this.atoReporting.getBasReport(range);
+    if (format === 'csv' && res) {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="clox-bas-${report.periodKey}.csv"`,
+      );
+      return report.csv;
+    }
+    return report;
+  }
+
+  @Get('reports/carrier-statement')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN, AppRole.TRANSPORT_COMPANY)
+  @ApiOperation({
+    summary:
+      'Template E: Carrier monthly or AU Financial Year payout statement (JSON, Xero/MYOB CSV, or PDF)',
+  })
+  async getCarrierStatement(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Query('companyId') companyIdParam?: string,
+    @Query('fyStartYear') fyStartYearStr?: string,
+    @Query('year') yearStr?: string,
+    @Query('month') monthStr?: string,
+    @Query('format') format?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    if (!this.atoReporting || !this.financialDocs) {
+      throw new Error('Reporting services unavailable');
+    }
+    const companyId =
+      principal.role === AdminRole.SUPER_ADMIN && companyIdParam
+        ? companyIdParam
+        : await this.financialDocs.resolveUserCompanyId(principal.id);
+    if (!companyId) throw new Error('Carrier company context missing');
+
+    const now = new Date();
+    const range = fyStartYearStr
+      ? getAuFinancialYearRange(Number(fyStartYearStr))
+      : getMonthRange(
+          yearStr ? Number(yearStr) : now.getUTCFullYear(),
+          monthStr ? Number(monthStr) : now.getUTCMonth() + 1,
+        );
+
+    const stmt = await this.atoReporting.getCarrierPayoutStatement({
+      companyId,
+      ...range,
+      includePdf: format === 'pdf',
+    });
+
+    if (format === 'csv' && res) {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="clox-payout-statement-${stmt.periodKey}.csv"`,
+      );
+      return stmt.csv;
+    }
+    if (format === 'pdf' && res && stmt.pdfBuffer) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="clox-payout-statement-${stmt.periodKey}.pdf"`,
+      );
+      res.send(stmt.pdfBuffer);
+      return;
+    }
+    return stmt;
+  }
+
+  @Get('reports/tpar')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary:
+      'TPAR Annual Export (1 July – 30 June, payment-date basis, JSON / CSV / detail-csv / PDF)',
+  })
+  async getTparReport(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Query('fyStartYear') fyStartYearStr?: string,
+    @Query('format') format?: string,
+    @Query('persist') persistStr?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    if (!this.atoReporting) throw new Error('AtoReportingService unavailable');
+    const now = new Date();
+    const defaultFyStart =
+      now.getUTCMonth() >= 6 ? now.getUTCFullYear() : now.getUTCFullYear() - 1;
+    const range = getAuFinancialYearRange(
+      fyStartYearStr ? Number(fyStartYearStr) : defaultFyStart,
+    );
+
+    const report = await this.atoReporting.generatePayeeReport({
+      reportType: 'TPAR',
+      ...range,
+      actorAdminId: principal.id,
+      persistRun: persistStr === 'true',
+      includePdf: format === 'pdf',
+    });
+
+    if (format === 'csv' && res) {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="clox-tpar-${report.periodKey}.csv"`,
+      );
+      return report.summaryCsv;
+    }
+    if (format === 'detail-csv' && res) {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="clox-tpar-detail-${report.periodKey}.csv"`,
+      );
+      return report.detailCsv;
+    }
+    if (format === 'pdf' && res && report.summaryPdf) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="clox-tpar-summary-${report.periodKey}.pdf"`,
+      );
+      res.send(report.summaryPdf);
+      return;
+    }
+    return report;
+  }
+
+  @Post('reports/tpar/lodge')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Lock a TPAR/SERR export run as Lodged with ATO receipt ID (Spec §9.3)',
+  })
+  lodgeTparRun(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Body(new ZodValidationPipe(lodgeTparSchema))
+    body: { runId: string; receiptId: string },
+  ) {
+    if (!this.atoReporting) throw new Error('AtoReportingService unavailable');
+    return this.atoReporting.lodgeReportRun({
+      runId: body.runId,
+      receiptId: body.receiptId,
+      actorAdminId: principal.id,
+    });
+  }
+
+  @Get('reports/serr')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'SERR Half-Year Export (1 Jul–31 Dec or 1 Jan–30 Jun, Spec §9.5)',
+  })
+  async getSerrReport(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Query('year') yearStr?: string,
+    @Query('half') halfStr?: string,
+    @Query('format') format?: string,
+    @Query('force') forceStr?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    if (!this.atoReporting) throw new Error('AtoReportingService unavailable');
+    const year = yearStr ? Number(yearStr) : new Date().getUTCFullYear();
+    const half: 'H1' | 'H2' = halfStr === 'H1' ? 'H1' : 'H2';
+    const range = getSerrHalfYearRange(year, half);
+
+    const report = await this.atoReporting.generatePayeeReport({
+      reportType: 'SERR',
+      ...range,
+      actorAdminId: principal.id,
+      includePdf: format === 'pdf',
+      forceWhenSerrDisabled: forceStr === 'true',
+    });
+
+    if (format === 'csv' && res) {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="clox-serr-${report.periodKey}.csv"`,
+      );
+      return report.summaryCsv;
+    }
+    return report;
   }
 }

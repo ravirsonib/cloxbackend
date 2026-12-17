@@ -69,6 +69,33 @@ export class ComplianceController {
     return this.abrService.lookupAbn(query.abn);
   }
 
+  @Post('compliance/abr/verify')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    AdminRole.SUPER_ADMIN,
+    AdminRole.STATE_MASTER,
+    AdminRole.LOCAL_BDE,
+    AppRole.TRANSPORT_COMPANY,
+  )
+  @ApiOperation({
+    summary:
+      'Verify ABN via ABR SearchByABNv201408, check GST registration dates, and persist immutable audit history (Spec §7)',
+  })
+  abrVerify(
+    @Body(new ZodValidationPipe(abrLookupQuerySchema)) body: AbrLookupQuery,
+    @Query('companyId') companyId?: string,
+  ) {
+    if (companyId) {
+      return this.abrService.verifyAndRecordCompanyAbn({
+        companyId,
+        abn: body.abn,
+        trigger: 'MANUAL',
+      });
+    }
+    return this.abrService.lookupAbn(body.abn);
+  }
+
   @Get('ops/compliance/cases')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)

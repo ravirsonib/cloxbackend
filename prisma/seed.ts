@@ -347,8 +347,8 @@ async function seedPolicy() {
         massBaseCentsIncGst: 5000,
         massPerKgCentsIncGst: 100,
         massTolerancePct: 2,
-        /** DEV demo: free wait seconds override (null = use minutes). */
-        freeWaitSecondsOverride: 30,
+        /** DEV demo override (null = use freeWaitPickupMinutes / freeWaitDropMinutes). */
+        freeWaitSecondsOverride: null,
       },
       publishedAt: new Date(),
     },
@@ -364,7 +364,7 @@ async function seedPolicy() {
         massBaseCentsIncGst: 5000,
         massPerKgCentsIncGst: 100,
         massTolerancePct: 2,
-        freeWaitSecondsOverride: 30,
+        freeWaitSecondsOverride: null,
       },
       publishedAt: new Date(),
     },

@@ -563,6 +563,16 @@ model Company {
   invoiceState          String?
   invoicePostcode       String?
   gstRegistered         Boolean       @default(false)
+  /// ABR verification status & GST effective dates (Spec §6, §7)
+  abrStatus             String?
+  abrLastCheckedAt      DateTime?
+  gstEffectiveFrom      DateTime?
+  gstEffectiveTo        DateTime?
+  abrEntityType         String?
+  abrState              String?
+  abrPostcode           String?
+  /// Carrier payout document mode: RCTI (GST-registered) | PAYMENT_STATEMENT (unregistered)
+  carrierDocMode        String?
   paymentReady          Boolean       @default(false)
   stripeCustomerId      String?
   stripeDefaultPaymentMethodId String?
@@ -613,6 +623,7 @@ model Company {
   revenueUplifts      CompanyRevenueUplift[]
   senderFeeOverrides  CompanySenderFeeOverride[]
   savedAddresses      SenderSavedAddress[]
+  abrCheckHistory     AbrCheckHistory[]
 
   @@index([type, status])
   @@index([abn])
@@ -1012,6 +1023,10 @@ model VehicleClassConfig {
   /// Sender guidance range for HOURLY.
   hourlyGuidanceMinCents      Int?
   hourlyGuidanceMaxCents      Int?
+  /// Optional per-class waiting/detention overrides. Null → fall back to global geofence.v1 policy.
+  freeWaitPickupMinutes       Int?
+  freeWaitDropMinutes         Int?
+  waitingCentsPerMinuteIncGst Int?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 
@@ -1747,6 +1762,19 @@ model PlatformSettings {
   /// Cap applied week-over-week diesel move % for floor calc (default 15); excess is ignored + flagged.
   fuelWeeklyChangeCapPercent          Float    @default(15)
 
+  /// Configurable Clox entity & invoicing settings (Spec §1, §11 — never hard-coded)
+  cloxLegalName                       String   @default("Achieve Global Enterprises Pty Ltd, trading as Clox")
+  cloxAbn                             String   @default("48 626 269 387")
+  cloxGstRegistered                   Boolean  @default(true)
+  cloxAddress                         String?
+  cloxInvoiceEmail                    String?
+  cloxPaymentTermsUrl                 String?
+  cloxGoverningState                  String   @default("Victoria")
+  /// Spec §3: include surcharges in ex-GST split base (true) vs 100% carrier (false)
+  surchargesIncludedInSplit           Boolean  @default(true)
+  /// Spec §9.5: enable half-year SERR export when accountant confirms
+  serrExportEnabled                   Boolean  @default(false)
+
   updatedAt                           DateTime @updatedAt
   createdAt                           DateTime @default(now())
 }
@@ -2433,4 +2461,135 @@ model EwdMalfunction {
 
   @@index([driverId, status])
 }
+
+/// Immutable ABR (ABN Lookup) verification audit history (Spec §7.6).
+/// Retained so Clox can prove GST status at the time of any job/payment to the ATO.
+model AbrCheckHistory {
+  id               String    @id @default(uuid())
+  companyId        String?
+  company          Company?  @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  abn              String
+  checkedAt        DateTime  @default(now())
+  /// ONBOARDING | MONTHLY | PRE_PAYOUT | MANUAL | TPAR_PRE_EXPORT
+  trigger          String
+  /// ACTIVE | CANCELLED | NOT_FOUND | INVALID_CHECKSUM | GUID_ERROR | UNAVAILABLE | UNCONFIGURED
+  resultStatus     String
+  abnActive        Boolean?
+  legalName        String?
+  entityType       String?
+  state            String?
+  postcode         String?
+  gstRegistered    Boolean?
+  gstEffectiveFrom DateTime?
+  gstEffectiveTo   DateTime?
+  rawResponse      Json?
+  errorMessage     String?
+
+  @@index([companyId, checkedAt])
+  @@index([abn, checkedAt])
+}
+
+/// Super-Admin-editable, versioned RCTI Agreement template (Spec §5).
+model RctiAgreementTemplate {
+  id               String    @id @default(uuid())
+  version          Int       @unique
+  title            String    @default("RECIPIENT CREATED TAX INVOICE (RCTI) AGREEMENT")
+  bodyText         String
+  isActive         Boolean   @default(true)
+  isMandatory      Boolean   @default(true)
+  publishedAt      DateTime  @default(now())
+  createdByAdminId String?
+  createdAt        DateTime  @default(now())
+
+  @@index([isActive, version])
+}
+
+/// Immutable carrier acceptance record for RCTI Agreement (Spec §5, §6, Acceptance Test #9).
+model RctiAgreementAcceptance {
+  id               String    @id @default(uuid())
+  companyId        String
+  abn              String
+  legalName        String
+  agreementVersion Int
+  acceptedAt       DateTime  @default(now())
+  acceptedTimezone String    @default("Australia/Melbourne")
+  acceptedByUserId String
+  acceptedByEmail  String
+  ipAddress        String?
+  pdfStorageKey    String?
+  endedAt          DateTime?
+  endedReason      String?
+
+  @@index([companyId, agreementVersion])
+  @@index([companyId, endedAt])
+}
+
+/// Transactional zero-gap sequential counter per financial document type (Spec §4, Acceptance Test #14).
+model DocumentSequence {
+  docType    String   @id
+  prefix     String
+  lastNumber Int      @default(0)
+  updatedAt  DateTime @updatedAt
+}
+
+/// Immutable issued financial document (Sender Tax Invoice, Carrier RCTI, Payment Statement, Adjustment Notes — Spec §4).
+model FinancialDocument {
+  id                 String    @id @default(uuid())
+  docNumber          String    @unique
+  /// SENDER_TAX_INVOICE | CARRIER_RCTI | CARRIER_PAYMENT_STATEMENT | SENDER_ADJUSTMENT_NOTE | CARRIER_RCAN | CARRIER_CORRECTED_STATEMENT
+  docType            String
+  jobId              String
+  tripId             String?
+  companyId          String
+  /// SENDER | CARRIER
+  recipientRole      String
+  originalDocumentId String?
+  agreementVersion   Int?
+  agreementAcceptedAt DateTime?
+  issueDate          DateTime  @default(now())
+  jobCompletedAt     DateTime?
+  amountExGstCents   Int
+  gstCents           Int
+  amountIncGstCents  Int
+  currency           String    @default("AUD")
+  metadataJson       Json?
+  pdfStorageKey      String?
+  createdAt          DateTime  @default(now())
+
+  @@index([jobId, docType])
+  @@index([companyId, recipientRole, issueDate])
+  @@index([docType, issueDate])
+}
+
+/// Immutable TPAR (annual) and SERR (half-year) ATO export run & lodgment lock (Spec §9.3, §9.5).
+model TparExportRun {
+  id                         String    @id @default(uuid())
+  /// TPAR | SERR
+  reportType                 String    @default("TPAR")
+  /// e.g. FY2026-27 or SERR-2026-H2
+  periodKey                  String
+  periodStart                DateTime
+  periodEnd                  DateTime
+  version                    Int       @default(1)
+  /// DRAFT | LODGED | AMENDED
+  status                     String    @default("DRAFT")
+  carrierCount               Int       @default(0)
+  totalGrossIncGstCents      Int       @default(0)
+  totalGstCents              Int       @default(0)
+  ledgerCarrierPaymentsCents Int       @default(0)
+  reconciled                 Boolean   @default(false)
+  warningsJson               Json?
+  lodgedAt                   DateTime?
+  lodgmentReceiptId          String?
+  lodgedByAdminId            String?
+  createdByAdminId           String?
+  createdAt                  DateTime  @default(now())
+  updatedAt                  DateTime  @updatedAt
+
+  @@unique([reportType, periodKey, version])
+  @@index([reportType, periodKey, status])
+}
+
+
+
 

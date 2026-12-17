@@ -1,4 +1,5 @@
 import {
+  applyVehicleClassWaitingOverrides,
   freeWaitMs,
   haversineMeters,
   isInsideRadius,
@@ -43,5 +44,33 @@ describe('geofence.util', () => {
   it('splitIncGst adds to total', () => {
     const s = splitIncGst(1100);
     expect(s.amountExGstCents + s.amountGstCents).toBe(1100);
+  });
+
+  it('applyVehicleClassWaitingOverrides merges non-null overrides and falls back to global defaults', () => {
+    const base = parseGeofencePolicy({
+      freeWaitPickupMinutes: 30,
+      freeWaitDropMinutes: 60,
+      waitingCentsPerMinuteIncGst: 100,
+    });
+    expect(applyVehicleClassWaitingOverrides(base, null)).toEqual(base);
+
+    const partial = applyVehicleClassWaitingOverrides(base, {
+      freeWaitPickupMinutes: null,
+      freeWaitDropMinutes: null,
+      waitingCentsPerMinuteIncGst: 250,
+    });
+    expect(partial.freeWaitPickupMinutes).toBe(30);
+    expect(partial.freeWaitDropMinutes).toBe(60);
+    expect(partial.waitingCentsPerMinuteIncGst).toBe(250);
+
+    const bDouble = applyVehicleClassWaitingOverrides(base, {
+      freeWaitPickupMinutes: 60,
+      freeWaitDropMinutes: 90,
+      waitingCentsPerMinuteIncGst: 250,
+    });
+    expect(bDouble.freeWaitPickupMinutes).toBe(60);
+    expect(bDouble.freeWaitDropMinutes).toBe(90);
+    expect(bDouble.waitingCentsPerMinuteIncGst).toBe(250);
+    expect(waitingSurchargeIncGstCents(20, bDouble)).toBe(5000);
   });
 });

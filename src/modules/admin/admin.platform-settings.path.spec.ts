@@ -126,4 +126,74 @@ describe('AdminService platform settings', () => {
       }),
     );
   });
+
+  it('patchPlatformSettings clears legacy freeWaitSecondsOverride when saving waiting minutes', async () => {
+    const updated = {
+      id: 'default',
+      rescueDiscountPercent: 10,
+      marketplaceRelistSlaMs: 300_000,
+      driverUnavailableScoreDelta: 5,
+      carrierMarketplaceReleaseScoreDelta: 10,
+      carrierClearingDays: 1,
+      gstPercent: 10.0,
+      perKmRateCents: 250,
+      perKmMinBaseCents: 5000,
+      hourlyRateCents: 8000,
+      hourlyMinFloorHours: 4.0,
+      hourlyMinBaseCents: 20000,
+      settlementCycleCadenceDays: 14,
+      settlementCutoffHour: 4,
+      updatedAt: new Date('2026-10-26T01:00:00.000Z'),
+    };
+    const prisma = {
+      isConnected: () => true,
+      platformSettings: {
+        upsert: jest.fn().mockResolvedValue({ id: 'default' }),
+        update: jest.fn().mockResolvedValue(updated),
+      },
+      policyVersion: {
+        findFirst: jest.fn().mockResolvedValue({
+          payload: {
+            radiusMeters: 200,
+            antiBounceSamples: 3,
+            freeWaitPickupMinutes: 30,
+            freeWaitDropMinutes: 60,
+            waitingCentsPerMinuteIncGst: 165,
+            freeWaitSecondsOverride: 30,
+          },
+        }),
+        upsert: jest.fn().mockResolvedValue({ id: 'pv-1' }),
+      },
+    };
+    const service = new AdminService(
+      prisma as never,
+      { recordPlatform: jest.fn() } as never,
+      {} as never,
+    );
+
+    const result = await service.patchPlatformSettings(
+      {
+        freeWaitPickupMinutes: 45,
+        freeWaitDropMinutes: 75,
+        waitingCentsPerMinuteIncGst: 200,
+      },
+      'admin-1',
+    );
+
+    expect(result.freeWaitPickupMinutes).toBe(45);
+    expect(result.freeWaitDropMinutes).toBe(75);
+    expect(result.waitingCentsPerMinuteIncGst).toBe(200);
+    expect(prisma.policyVersion.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          payload: expect.objectContaining({
+            freeWaitPickupMinutes: 45,
+            freeWaitDropMinutes: 75,
+            waitingCentsPerMinuteIncGst: 200,
+            freeWaitSecondsOverride: null,
+          }),
+        }),
+      }),
+    );
+  });
 });

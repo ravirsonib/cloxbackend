@@ -39,6 +39,8 @@ import { AuditService } from '../audit/audit.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RevenueSplitService } from '../settlements/revenue-split.service';
+import { FinancialDocumentsService } from '../settlements/financial-documents.service';
+import { AbrService } from '../compliance/abr.service';
 import {
   allocateTwoStage,
   applySenderPlatformFee,
@@ -80,6 +82,8 @@ export class PaymentsService {
     @Optional() private readonly config?: ConfigService<AppEnv, true>,
     @Optional() private readonly revenueSplit?: RevenueSplitService,
     @Optional() private readonly inbox?: InAppNotificationsService,
+    @Optional() private readonly financialDocs?: FinancialDocumentsService,
+    @Optional() private readonly abr?: AbrService,
   ) {}
 
   private async carrierClearingDays(): Promise<number> {
@@ -3058,6 +3062,9 @@ export class PaymentsService {
         carrierCompany: {
           select: {
             id: true,
+            abn: true,
+            gstRegistered: true,
+            abrStatus: true,
             stripeConnectAccountId: true,
             stripeConnectPayoutsEnabled: true,
           },
@@ -3070,6 +3077,32 @@ export class PaymentsService {
     }
     if (!assignment?.carrierCompany?.stripeConnectPayoutsEnabled) {
       return { transferred: false, reason: 'carrier_payouts_disabled' };
+    }
+
+    // Spec §6 & §7.5: Pre-payout ABR check — hold payout if ABN is cancelled
+    const carrierCo = assignment.carrierCompany;
+    if (carrierCo.abrStatus === 'CANCELLED') {
+      return { transferred: false, reason: 'carrier_abn_cancelled' };
+    }
+    if (this.abr && carrierCo.abn) {
+      const abrCheck = await this.abr.verifyAndRecordCompanyAbn({
+        companyId: carrierCo.id,
+        abn: carrierCo.abn,
+        trigger: 'PRE_PAYOUT',
+      });
+      if (abrCheck.abnCancelled) {
+        return { transferred: false, reason: 'carrier_abn_cancelled' };
+      }
+    }
+
+    // Spec §4.2 / Acceptance Test #4: GST-registered carrier must have accepted current RCTI agreement
+    if (carrierCo.gstRegistered && this.financialDocs) {
+      const activeAcc = await this.financialDocs.getCurrentActiveAcceptance(
+        carrierCo.id,
+      );
+      if (!activeAcc) {
+        return { transferred: false, reason: 'rcti_agreement_missing' };
+      }
     }
 
     let transfer;

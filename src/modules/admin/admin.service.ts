@@ -57,6 +57,10 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import {
+  DEFAULT_GEOFENCE_POLICY,
+  parseGeofencePolicy,
+} from '../trips/geofence.util';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   assertNationalPayload,
@@ -2632,6 +2636,87 @@ export class AdminService {
     };
   }
 
+  async revealJobCarrier(
+    jobId: string,
+    reason: string,
+    actor: { id: string; email?: string; role?: string },
+  ) {
+    this.ensureDatabase();
+    const job = await this.prisma.job.findUnique({
+      where: { id: jobId },
+      select: {
+        id: true,
+        title: true,
+        assignment: {
+          select: {
+            id: true,
+            carrierCompany: {
+              select: {
+                id: true,
+                legalName: true,
+                tradingName: true,
+                abn: true,
+                email: true,
+                phone: true,
+                invoiceAddressLine1: true,
+                invoiceSuburb: true,
+                invoiceState: true,
+                invoicePostcode: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!job) throw new NotFoundException('Job not found');
+    const carrier = job.assignment?.carrierCompany;
+    if (!carrier) {
+      throw new NotFoundException('No carrier is assigned to this job');
+    }
+
+    const revealedAt = new Date().toISOString();
+    await this.audit.recordPlatform({
+      action: AuditAction.CARRIER_IDENTITY_REVEALED,
+      actorAdminId: actor.id,
+      entityType: 'Job',
+      entityId: job.id,
+      metadata: {
+        jobId: job.id,
+        jobTitle: job.title,
+        carrierCompanyId: carrier.id,
+        carrierAbn: carrier.abn,
+        reason,
+        actorEmail: actor.email ?? null,
+        actorRole: actor.role ?? null,
+        revealedAt,
+      },
+    });
+
+    const address = [
+      carrier.invoiceAddressLine1,
+      [carrier.invoiceSuburb, carrier.invoiceState, carrier.invoicePostcode]
+        .filter(Boolean)
+        .join(' '),
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    return {
+      jobId: job.id,
+      revealedAt,
+      reason,
+      carrier: {
+        id: carrier.id,
+        legalName: carrier.legalName,
+        tradingName: carrier.tradingName,
+        abn: carrier.abn,
+        email: carrier.email,
+        phone: carrier.phone,
+        address: address || null,
+      },
+    };
+  }
+
   private async ensurePlatformSettings() {
     return this.prisma.platformSettings.upsert({
       where: { id: 'default' },
@@ -2640,9 +2725,18 @@ export class AdminService {
     });
   }
 
+  private async loadGeofencePolicySnapshot() {
+    const pv = await this.prisma.policyVersion?.findFirst?.({
+      where: { key: 'geofence.v1', publishedAt: { not: null } },
+      orderBy: { version: 'desc' },
+    });
+    return parseGeofencePolicy(pv?.payload);
+  }
+
   async getPlatformSettings() {
     this.ensureDatabase();
     const row = await this.ensurePlatformSettings();
+    const waitPolicy = await this.loadGeofencePolicySnapshot();
     return {
       id: row.id,
       enableStateMasterTier: (row as any).enableStateMasterTier ?? false,
@@ -2662,6 +2756,19 @@ export class AdminService {
       senderPlatformFeePercent: (row as any).senderPlatformFeePercent ?? 0,
       senderPlatformFeeMode: (row as any).senderPlatformFeeMode ?? 'EXCLUSIVE',
       minPlatformPercent: (row as any).minPlatformPercent ?? 10,
+      freeWaitPickupMinutes: waitPolicy.freeWaitPickupMinutes,
+      freeWaitDropMinutes: waitPolicy.freeWaitDropMinutes,
+      waitingCentsPerMinuteIncGst: waitPolicy.waitingCentsPerMinuteIncGst,
+      cloxLegalName:
+        row.cloxLegalName ?? 'Achieve Global Enterprises Pty Ltd, trading as Clox',
+      cloxAbn: row.cloxAbn ?? '48 626 269 387',
+      cloxGstRegistered: row.cloxGstRegistered ?? true,
+      cloxAddress: row.cloxAddress ?? null,
+      cloxInvoiceEmail: row.cloxInvoiceEmail ?? null,
+      cloxPaymentTermsUrl: row.cloxPaymentTermsUrl ?? null,
+      cloxGoverningState: row.cloxGoverningState ?? 'Victoria',
+      surchargesIncludedInSplit: row.surchargesIncludedInSplit ?? true,
+      serrExportEnabled: row.serrExportEnabled ?? false,
       updatedAt: row.updatedAt,
     };
   }
@@ -2721,10 +2828,77 @@ export class AdminService {
     if (input.minPlatformPercent !== undefined) {
       (data as any).minPlatformPercent = input.minPlatformPercent;
     }
+    if (input.cloxLegalName !== undefined) {
+      data.cloxLegalName = input.cloxLegalName;
+    }
+    if (input.cloxAbn !== undefined) {
+      data.cloxAbn = input.cloxAbn;
+    }
+    if (input.cloxGstRegistered !== undefined) {
+      data.cloxGstRegistered = input.cloxGstRegistered;
+    }
+    if (input.cloxAddress !== undefined) {
+      data.cloxAddress = input.cloxAddress;
+    }
+    if (input.cloxInvoiceEmail !== undefined) {
+      data.cloxInvoiceEmail = input.cloxInvoiceEmail;
+    }
+    if (input.cloxPaymentTermsUrl !== undefined) {
+      data.cloxPaymentTermsUrl = input.cloxPaymentTermsUrl;
+    }
+    if (input.cloxGoverningState !== undefined) {
+      data.cloxGoverningState = input.cloxGoverningState;
+    }
+    if (input.surchargesIncludedInSplit !== undefined) {
+      data.surchargesIncludedInSplit = input.surchargesIncludedInSplit;
+    }
+    if (input.serrExportEnabled !== undefined) {
+      data.serrExportEnabled = input.serrExportEnabled;
+    }
     const updated = await this.prisma.platformSettings.update({
       where: { id: 'default' },
       data,
     });
+
+    const hasWaitPatch =
+      input.freeWaitPickupMinutes !== undefined ||
+      input.freeWaitDropMinutes !== undefined ||
+      input.waitingCentsPerMinuteIncGst !== undefined;
+    let waitPolicy = await this.loadGeofencePolicySnapshot();
+    if (hasWaitPatch && this.prisma.policyVersion?.upsert) {
+      const clearSecondsOverride =
+        input.freeWaitPickupMinutes !== undefined ||
+        input.freeWaitDropMinutes !== undefined;
+      const nextPayload = {
+        ...DEFAULT_GEOFENCE_POLICY,
+        ...waitPolicy,
+        ...(clearSecondsOverride ? { freeWaitSecondsOverride: null } : {}),
+        ...(input.freeWaitPickupMinutes !== undefined
+          ? { freeWaitPickupMinutes: input.freeWaitPickupMinutes }
+          : {}),
+        ...(input.freeWaitDropMinutes !== undefined
+          ? { freeWaitDropMinutes: input.freeWaitDropMinutes }
+          : {}),
+        ...(input.waitingCentsPerMinuteIncGst !== undefined
+          ? { waitingCentsPerMinuteIncGst: input.waitingCentsPerMinuteIncGst }
+          : {}),
+      };
+      await this.prisma.policyVersion.upsert({
+        where: { key_version: { key: 'geofence.v1', version: 1 } },
+        update: {
+          payload: nextPayload as unknown as Prisma.InputJsonValue,
+          publishedAt: new Date(),
+        },
+        create: {
+          key: 'geofence.v1',
+          version: 1,
+          payload: nextPayload as unknown as Prisma.InputJsonValue,
+          publishedAt: new Date(),
+        },
+      });
+      waitPolicy = parseGeofencePolicy(nextPayload);
+    }
+
     await this.audit.recordPlatform({
       action: AuditAction.PLATFORM_SETTINGS_UPDATED,
       actorAdminId,
@@ -2751,6 +2925,9 @@ export class AdminService {
       senderPlatformFeePercent: (updated as any).senderPlatformFeePercent ?? 0,
       senderPlatformFeeMode: (updated as any).senderPlatformFeeMode ?? 'EXCLUSIVE',
       minPlatformPercent: (updated as any).minPlatformPercent ?? 10,
+      freeWaitPickupMinutes: waitPolicy.freeWaitPickupMinutes,
+      freeWaitDropMinutes: waitPolicy.freeWaitDropMinutes,
+      waitingCentsPerMinuteIncGst: waitPolicy.waitingCentsPerMinuteIncGst,
       updatedAt: updated.updatedAt,
     };
   }
@@ -2795,6 +2972,9 @@ export class AdminService {
     perKmGuidanceMaxCents?: number | null;
     hourlyGuidanceMinCents?: number | null;
     hourlyGuidanceMaxCents?: number | null;
+    freeWaitPickupMinutes?: number | null;
+    freeWaitDropMinutes?: number | null;
+    waitingCentsPerMinuteIncGst?: number | null;
     createdAt: Date;
     updatedAt: Date;
   }): VehicleClassDto {
@@ -2819,6 +2999,9 @@ export class AdminService {
       perKmGuidanceMaxCents: r.perKmGuidanceMaxCents ?? null,
       hourlyGuidanceMinCents: r.hourlyGuidanceMinCents ?? null,
       hourlyGuidanceMaxCents: r.hourlyGuidanceMaxCents ?? null,
+      freeWaitPickupMinutes: r.freeWaitPickupMinutes ?? null,
+      freeWaitDropMinutes: r.freeWaitDropMinutes ?? null,
+      waitingCentsPerMinuteIncGst: r.waitingCentsPerMinuteIncGst ?? null,
       createdAt: r.createdAt.toISOString(),
       updatedAt: r.updatedAt.toISOString(),
     };
@@ -2854,6 +3037,9 @@ export class AdminService {
         perKmGuidanceMaxCents: input.perKmGuidanceMaxCents ?? null,
         hourlyGuidanceMinCents: input.hourlyGuidanceMinCents ?? null,
         hourlyGuidanceMaxCents: input.hourlyGuidanceMaxCents ?? null,
+        freeWaitPickupMinutes: input.freeWaitPickupMinutes ?? null,
+        freeWaitDropMinutes: input.freeWaitDropMinutes ?? null,
+        waitingCentsPerMinuteIncGst: input.waitingCentsPerMinuteIncGst ?? null,
       },
     });
 
@@ -2915,6 +3101,15 @@ export class AdminService {
           : {}),
         ...(input.hourlyGuidanceMaxCents !== undefined
           ? { hourlyGuidanceMaxCents: input.hourlyGuidanceMaxCents }
+          : {}),
+        ...(input.freeWaitPickupMinutes !== undefined
+          ? { freeWaitPickupMinutes: input.freeWaitPickupMinutes }
+          : {}),
+        ...(input.freeWaitDropMinutes !== undefined
+          ? { freeWaitDropMinutes: input.freeWaitDropMinutes }
+          : {}),
+        ...(input.waitingCentsPerMinuteIncGst !== undefined
+          ? { waitingCentsPerMinuteIncGst: input.waitingCentsPerMinuteIncGst }
           : {}),
       },
     });

@@ -136,3 +136,41 @@ export function waitingSurchargeIncGstCents(
 ): number {
   return Math.max(0, overageMinutes) * policy.waitingCentsPerMinuteIncGst;
 }
+
+export type VehicleClassWaitingOverride = {
+  freeWaitPickupMinutes?: number | null;
+  freeWaitDropMinutes?: number | null;
+  waitingCentsPerMinuteIncGst?: number | null;
+};
+
+/**
+ * Merge optional per-vehicle-class waiting/detention overrides onto the global geofence policy.
+ * Null/undefined override fields cleanly fall back to the global policy defaults.
+ */
+export function applyVehicleClassWaitingOverrides(
+  policy: GeofencePolicy,
+  override?: VehicleClassWaitingOverride | null,
+): GeofencePolicy {
+  if (!override) return policy;
+  return {
+    ...policy,
+    freeWaitPickupMinutes:
+      typeof override.freeWaitPickupMinutes === 'number' &&
+      Number.isFinite(override.freeWaitPickupMinutes) &&
+      override.freeWaitPickupMinutes > 0
+        ? override.freeWaitPickupMinutes
+        : policy.freeWaitPickupMinutes,
+    freeWaitDropMinutes:
+      typeof override.freeWaitDropMinutes === 'number' &&
+      Number.isFinite(override.freeWaitDropMinutes) &&
+      override.freeWaitDropMinutes > 0
+        ? override.freeWaitDropMinutes
+        : policy.freeWaitDropMinutes,
+    waitingCentsPerMinuteIncGst:
+      typeof override.waitingCentsPerMinuteIncGst === 'number' &&
+      Number.isFinite(override.waitingCentsPerMinuteIncGst) &&
+      override.waitingCentsPerMinuteIncGst >= 0
+        ? override.waitingCentsPerMinuteIncGst
+        : policy.waitingCentsPerMinuteIncGst,
+  };
+}

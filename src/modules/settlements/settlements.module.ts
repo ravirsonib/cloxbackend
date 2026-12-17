@@ -5,7 +5,9 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { AuditModule } from '../audit/audit.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PaymentsModule } from '../payments/payments.module';
+import { AtoReportingService } from './ato-reporting.service';
 import { FinanceService } from './finance.service';
+import { FinancialDocumentsService } from './financial-documents.service';
 import { RevenueSplitController } from './revenue-split.controller';
 import { RevenueSplitService } from './revenue-split.service';
 import { SettlementCyclesService } from './settlement-cycles.service';
@@ -22,7 +24,9 @@ import { SettlementsController } from './settlements.controller';
   ],
   controllers: [SettlementsController, RevenueSplitController],
   providers: [
+    AtoReportingService,
     FinanceService,
+    FinancialDocumentsService,
     RevenueSplitService,
     SettlementCyclesService,
     SettlementCycleWatchdog,
@@ -31,7 +35,9 @@ import { SettlementsController } from './settlements.controller';
     RolesGuard,
   ],
   exports: [
+    AtoReportingService,
     FinanceService,
+    FinancialDocumentsService,
     RevenueSplitService,
     SettlementCyclesService,
     ReconciliationService,

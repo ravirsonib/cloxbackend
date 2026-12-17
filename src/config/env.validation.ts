@@ -30,6 +30,18 @@ export const envSchema = z.object({
   JWT_REFRESH_TTL: z.string().default('7d'),
   OTP_TTL_MINUTES: z.coerce.number().int().positive().default(10),
   OTP_LENGTH: z.coerce.number().int().min(4).max(8).default(6),
+  /**
+   * Optional comma-separated list of non-admin user emails (e.g. App Store / Play Store review accounts)
+   * permitted to log in with OTP_STATIC_CODE. Leave empty to disable.
+   */
+  OTP_STATIC_EMAILS: z.string().optional(),
+  /** Fixed OTP code used only for emails listed in OTP_STATIC_EMAILS. Leave empty to disable. */
+  OTP_STATIC_CODE: z
+    .string()
+    .trim()
+    .regex(/^\d{4,8}$/, 'OTP_STATIC_CODE must be 4–8 digits')
+    .optional()
+    .or(z.literal('')),
   SMTP_HOST: z.string().default('smtp.gmail.com'),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
   SMTP_SECURE: booleanFromString.default(false),

@@ -481,6 +481,9 @@ export class JobsService {
     perKmGuidanceMaxCents?: number | null;
     hourlyGuidanceMinCents?: number | null;
     hourlyGuidanceMaxCents?: number | null;
+    freeWaitPickupMinutes?: number | null;
+    freeWaitDropMinutes?: number | null;
+    waitingCentsPerMinuteIncGst?: number | null;
   }): VehicleClassSpec {
     return {
       code: c.code,
@@ -502,6 +505,9 @@ export class JobsService {
       perKmGuidanceMaxCents: c.perKmGuidanceMaxCents ?? null,
       hourlyGuidanceMinCents: c.hourlyGuidanceMinCents ?? null,
       hourlyGuidanceMaxCents: c.hourlyGuidanceMaxCents ?? null,
+      freeWaitPickupMinutes: c.freeWaitPickupMinutes ?? null,
+      freeWaitDropMinutes: c.freeWaitDropMinutes ?? null,
+      waitingCentsPerMinuteIncGst: c.waitingCentsPerMinuteIncGst ?? null,
     };
   }
 

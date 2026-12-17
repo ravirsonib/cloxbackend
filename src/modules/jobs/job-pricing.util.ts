@@ -40,6 +40,9 @@ export interface VehicleClassSpec extends VehicleClassRateFields {
   suggestedGvmKg?: number;
   suggestedTareKg?: number;
   isActive?: boolean;
+  freeWaitPickupMinutes?: number | null;
+  freeWaitDropMinutes?: number | null;
+  waitingCentsPerMinuteIncGst?: number | null;
 }
 
 /**

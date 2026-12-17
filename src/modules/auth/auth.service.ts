@@ -185,6 +185,27 @@ export class AuthService {
     return null;
   }
 
+  /**
+   * Returns configured static OTP code when account is a non-admin user whose email
+   * is listed in OTP_STATIC_EMAILS (comma-separated) and OTP_STATIC_CODE is set.
+   * Never applies to Admin accounts.
+   */
+  private resolveStaticOtpForAccount(account: ResolvedAccount): string | null {
+    if (account.kind !== 'user') return null;
+    const rawEmails = this.config.get('OTP_STATIC_EMAILS', { infer: true });
+    const rawCode = this.config.get('OTP_STATIC_CODE', { infer: true });
+    const code = typeof rawCode === 'string' ? rawCode.trim() : '';
+    if (!rawEmails?.trim() || !code) return null;
+    const allowlist = new Set(
+      rawEmails
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    if (!allowlist.has(account.email.trim().toLowerCase())) return null;
+    return code;
+  }
+
   async requestOtp(input: OtpRequestInput) {
     this.ensureDatabase();
 
@@ -205,7 +226,8 @@ export class AuthService {
 
     const ttlMinutes = this.config.get('OTP_TTL_MINUTES', { infer: true });
     const length = this.config.get('OTP_LENGTH', { infer: true });
-    const code = generateOtpCode(length);
+    const staticCode = this.resolveStaticOtpForAccount(account);
+    const code = staticCode ?? generateOtpCode(length);
     const expiresAt = new Date(Date.now() + ttlMinutes * 60_000);
 
     await this.prisma.otpChallenge.create({
@@ -222,30 +244,36 @@ export class AuthService {
       action: AuditAction.AUTH_OTP_REQUESTED,
       actorAdminId: account.kind === 'admin' ? account.id : undefined,
       actorUserId: account.kind === 'user' ? account.id : undefined,
-      metadata: { email: account.email, role: account.role },
+      metadata: {
+        email: account.email,
+        role: account.role,
+        ...(staticCode ? { staticOtp: true } : {}),
+      },
     });
 
-    void this.notifications
-      .sendOtpEmail({
-        to: account.email,
-        code,
-        ttlMinutes,
-        accountType: account.role,
-        locale: account.locale,
-      })
-      .then((mailResult) => {
-        if (mailResult.skipped) {
-          if (this.config.get('NODE_ENV', { infer: true }) !== 'production') {
-            this.logger.warn(`DEV OTP for ${account.email}: ${code}`);
+    if (!staticCode) {
+      void this.notifications
+        .sendOtpEmail({
+          to: account.email,
+          code,
+          ttlMinutes,
+          accountType: account.role,
+          locale: account.locale,
+        })
+        .then((mailResult) => {
+          if (mailResult.skipped) {
+            if (this.config.get('NODE_ENV', { infer: true }) !== 'production') {
+              this.logger.warn(`DEV OTP for ${account.email}: ${code}`);
+            }
           }
-        }
-      })
-      .catch((error: unknown) => {
-        this.logger.error(
-          `Failed to send OTP email for ${account.email}`,
-          error instanceof Error ? error.stack : String(error),
-        );
-      });
+        })
+        .catch((error: unknown) => {
+          this.logger.error(
+            `Failed to send OTP email for ${account.email}`,
+            error instanceof Error ? error.stack : String(error),
+          );
+        });
+    }
 
     if (this.config.get('EXPOSE_OTP_IN_RESPONSE', { infer: true })) {
       return { ...generic, debugCode: code };
@@ -263,6 +291,36 @@ export class AuthService {
     const account = await this.resolveAccount(input);
     if (!account) {
       throw new UnauthorizedException('Invalid email or code');
+    }
+
+    const staticCode = this.resolveStaticOtpForAccount(account);
+    if (staticCode !== null) {
+      if (!safeEqual(hashValue(staticCode), hashValue(input.code))) {
+        await this.audit.recordPlatform({
+          action: AuditAction.AUTH_OTP_FAILED,
+          actorUserId: account.id,
+          metadata: { reason: 'mismatch', staticOtp: true },
+        });
+        throw new UnauthorizedException('Invalid email or code');
+      }
+      await this.prisma.otpChallenge.updateMany({
+        where: {
+          userId: account.id,
+          purpose: OtpPurpose.LOGIN,
+          consumedAt: null,
+        },
+        data: { consumedAt: new Date() },
+      });
+      await this.audit.recordPlatform({
+        action: AuditAction.AUTH_OTP_VERIFIED,
+        actorUserId: account.id,
+        metadata: { email: account.email, role: account.role, staticOtp: true },
+      });
+      return this.issueTokens(account, {
+        deviceLabel: input.deviceLabel,
+        userAgent: meta?.userAgent,
+        ipHash: meta?.ipHash,
+      });
     }
 
     const challenge = await this.prisma.otpChallenge.findFirst({

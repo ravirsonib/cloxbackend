@@ -25,6 +25,7 @@ import {
   createLeadNoteSchema,
   disableCompanySchema,
   platformSettingsPatchSchema,
+  revealCarrierSchema,
   updateLeadSchema,
   vehicleClassCreateSchema,
   vehicleClassUpdateSchema,
@@ -46,6 +47,7 @@ import {
   type CreateLeadNoteInput,
   type DisableCompanyInput,
   type PlatformSettingsPatchInput,
+  type RevealCarrierInput,
   type UpdateLeadInput,
   type VehicleClassCreateInput,
   type VehicleClassUpdateInput,
@@ -216,6 +218,20 @@ export class AdminController {
     @CurrentAdmin() admin: AuthenticatedAdmin,
   ) {
     return this.adminService.softDeleteJob(id, admin.id);
+  }
+
+  @Post('jobs/:id/reveal-carrier')
+  @Roles(AdminRole.SUPER_ADMIN, AdminRole.STATE_MASTER, AdminRole.LOCAL_BDE)
+  @ApiOperation({
+    summary:
+      'Reveal assigned carrier identity for disputes/claims with mandatory reason and audit log',
+  })
+  revealJobCarrier(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodValidationPipe(revealCarrierSchema)) body: RevealCarrierInput,
+    @CurrentAdmin() admin: AuthenticatedAdmin,
+  ) {
+    return this.adminService.revealJobCarrier(id, body.reason, admin);
   }
 
   @Get('leads/:id')

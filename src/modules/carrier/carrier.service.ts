@@ -47,6 +47,7 @@ import {
   type CarrierVehicleInput,
   type FleetDisableReasonInput,
 } from '../../shared/types';
+import { isValidAbnChecksum } from '../../shared/abn.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { DriverService } from '../driver/driver.service';
@@ -681,6 +682,12 @@ export class CarrierService {
         message: `Service region ${input.homeRegionCode} is not currently enabled on the platform`,
         code: 'REGION_NOT_ENABLED',
         state: input.homeRegionCode,
+      });
+    }
+    if (!isValidAbnChecksum(input.abn)) {
+      throw new BadRequestException({
+        message: 'Invalid ABN checksum — please check your 11-digit Australian Business Number',
+        code: 'ABN_INVALID_CHECKSUM',
       });
     }
     await this.prisma.company.update({

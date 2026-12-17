@@ -267,6 +267,9 @@ export const AuditAction = {
   SETTLEMENT_CYCLE_RUN: 'settlement.cycle_run',
   RECONCILIATION_RUN: 'settlement.reconciliation_run',
   FINANCE_LEDGER_EXPORTED: 'finance.ledger_exported',
+  CARRIER_IDENTITY_REVEALED: 'job.carrier_identity_revealed',
+  RCTI_TEMPLATE_PUBLISHED: 'rcti.template_published',
+  RCTI_AGREEMENT_ACCEPTED: 'rcti.agreement_accepted',
 } as const;
 
 export type AuditAction = (typeof AuditAction)[keyof typeof AuditAction];
@@ -2363,6 +2366,18 @@ export const platformSettingsPatchSchema = z.object({
   senderPlatformFeePercent: z.number().int().min(0).max(30).optional(),
   senderPlatformFeeMode: z.enum(['EXCLUSIVE', 'INCLUSIVE']).optional(),
   minPlatformPercent: z.number().int().min(1).max(50).optional(),
+  freeWaitPickupMinutes: z.number().int().min(1).max(240).optional(),
+  freeWaitDropMinutes: z.number().int().min(1).max(240).optional(),
+  waitingCentsPerMinuteIncGst: z.number().int().min(0).max(50_000).optional(),
+  cloxLegalName: z.string().trim().min(2).max(200).optional(),
+  cloxAbn: z.string().trim().min(11).max(20).optional(),
+  cloxGstRegistered: z.boolean().optional(),
+  cloxAddress: z.string().trim().max(300).nullable().optional(),
+  cloxInvoiceEmail: z.string().trim().email().max(200).nullable().optional(),
+  cloxPaymentTermsUrl: z.string().trim().url().max(300).nullable().optional(),
+  cloxGoverningState: z.string().trim().min(2).max(60).optional(),
+  surchargesIncludedInSplit: z.boolean().optional(),
+  serrExportEnabled: z.boolean().optional(),
 });
 
 export type PlatformSettingsPatchInput = z.infer<typeof platformSettingsPatchSchema>;
@@ -2384,6 +2399,9 @@ const vehicleClassRateFieldsSchema = z.object({
   perKmGuidanceMaxCents: z.number().int().positive().max(100_000).optional().nullable(),
   hourlyGuidanceMinCents: z.number().int().positive().max(1_000_000).optional().nullable(),
   hourlyGuidanceMaxCents: z.number().int().positive().max(1_000_000).optional().nullable(),
+  freeWaitPickupMinutes: z.number().int().min(1).max(240).optional().nullable(),
+  freeWaitDropMinutes: z.number().int().min(1).max(240).optional().nullable(),
+  waitingCentsPerMinuteIncGst: z.number().int().min(0).max(50_000).optional().nullable(),
 });
 
 export const vehicleClassCreateSchema = z
@@ -2441,6 +2459,9 @@ export type VehicleClassDto = {
   perKmGuidanceMaxCents: number | null;
   hourlyGuidanceMinCents: number | null;
   hourlyGuidanceMaxCents: number | null;
+  freeWaitPickupMinutes?: number | null;
+  freeWaitDropMinutes?: number | null;
+  waitingCentsPerMinuteIncGst?: number | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -2986,6 +3007,16 @@ export type BdeTeamMemberDetail = BdeTeamMemberSummary & {
     createdAt: string;
   }>;
 };
+
+export const revealCarrierSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(5, 'Reason must be at least 5 characters')
+    .max(500, 'Reason must be 500 characters or less'),
+});
+export type RevealCarrierInput = z.infer<typeof revealCarrierSchema>;
+
 
 
 
