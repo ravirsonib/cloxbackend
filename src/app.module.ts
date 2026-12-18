@@ -39,6 +39,17 @@ import { AttributionModule } from './common/services/attribution.module';
     AppConfigModule,
     LoggerModule.forRoot({
       pinoHttp: {
+        redact: {
+          paths: [
+            'req.headers.authorization',
+            'req.headers.cookie',
+            'req.headers["x-step-up-token"]',
+            '*.refreshToken',
+            '*.accessToken',
+            '*.code',
+          ],
+          censor: '[REDACTED]',
+        },
         transport:
           process.env.NODE_ENV !== 'production'
             ? { target: 'pino-pretty', options: { singleLine: true } }

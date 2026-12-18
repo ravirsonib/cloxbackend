@@ -101,11 +101,15 @@ describe('JwtAuthGuard leftover auth paths', () => {
           role: AppRole.SUPER_ADMIN,
           typ: 'access',
           kind: 'admin',
+          sid: 's1',
         }),
       } as never,
       { get: () => 'secret' } as never,
       {
         isConnected: () => true,
+        authSession: {
+          findUnique: jest.fn().mockResolvedValue({ id: 's1', revokedAt: null }),
+        },
         adminUser: {
           findUnique: jest.fn().mockResolvedValue({
             id: 'admin-1',

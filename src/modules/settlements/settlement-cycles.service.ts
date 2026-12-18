@@ -10,11 +10,14 @@ import {
 import { ConfigService } from '@nestjs/config';
 import {
   AdminRole,
+  DisputeStatus,
   PaymentEventStatus,
   PaymentEventType,
   SettlementCycleStatus,
   SettlementLineStatus,
   SettlementRecipientType,
+  TripExceptionStatus,
+  TripStatus,
   UserStatus,
 } from '@prisma/client';
 import { AppEnv } from '../../config/env.validation';
@@ -232,9 +235,16 @@ export class SettlementCyclesService {
     if (cycle.status === SettlementCycleStatus.COMPLETED) {
       throw new BadRequestException('This settlement cycle has already been completed and disbursed');
     }
+    if (cycle.status === SettlementCycleStatus.PROCESSING) {
+      throw new BadRequestException('This settlement cycle is already being processed');
+    }
 
-    // Find all ACCRUED settlement lines within or up to this cycle's periodEnd
-    const eligibleLines = await this.prisma.settlementLine.findMany({
+    const clearingDays = this.config.get('STRIPE_CARRIER_CLEARING_DAYS', { infer: true }) ?? 7;
+    const clearingMs = clearingDays * 24 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+
+    // Find all ACCRUED/PAYABLE settlement lines within or up to this cycle's periodEnd
+    const candidateLines = await this.prisma.settlementLine.findMany({
       where: {
         status: { in: [SettlementLineStatus.ACCRUED, SettlementLineStatus.PAYABLE] },
         createdAt: { lte: cycle.periodEnd },
@@ -244,11 +254,45 @@ export class SettlementCyclesService {
           select: {
             id: true,
             title: true,
+            trip: { select: { status: true, completedAt: true } },
+            disputes: {
+              where: {
+                status: {
+                  in: [
+                    DisputeStatus.OPEN_TRIAGE,
+                    DisputeStatus.TRIAGED,
+                    DisputeStatus.ESCALATED_STATE,
+                    DisputeStatus.ESCALATED_SUPER,
+                  ],
+                },
+              },
+              select: { id: true },
+            },
+            tripExceptions: {
+              where: {
+                status: {
+                  in: [
+                    TripExceptionStatus.OPEN,
+                    TripExceptionStatus.AWAITING_CARRIER,
+                    TripExceptionStatus.AWAITING_SENDER_APPROVAL,
+                    TripExceptionStatus.REASSIGN_IN_PROGRESS,
+                    TripExceptionStatus.ESCALATED,
+                  ],
+                },
+              },
+              select: { id: true },
+            },
             assignment: {
               select: {
                 carrierCompanyId: true,
                 carrierCompany: {
-                  select: { id: true, legalName: true, stripeConnectAccountId: true },
+                  select: {
+                    id: true,
+                    legalName: true,
+                    abrStatus: true,
+                    stripeConnectAccountId: true,
+                    stripeConnectPayoutsEnabled: true,
+                  },
                 },
               },
             },
@@ -264,6 +308,27 @@ export class SettlementCyclesService {
           },
         },
       },
+    });
+
+    // Strict escrow & compliance gate (QA-FIN-01): never pay pre-pickup, uncleared, disputed, or cancelled-ABN jobs.
+    const eligibleLines = candidateLines.filter((line) => {
+      if (!line.jobId || !line.job) return true;
+      const trip = line.job.trip;
+      if (trip) {
+        if (trip.status !== TripStatus.COMPLETED || !trip.completedAt) return false;
+        if (nowMs < trip.completedAt.getTime() + clearingMs) return false;
+      } else {
+        // Job has no completed trip yet — never disburse before delivery.
+        return false;
+      }
+      if (Array.isArray(line.job.disputes) && line.job.disputes.length > 0) return false;
+      if (Array.isArray(line.job.tripExceptions) && line.job.tripExceptions.length > 0) return false;
+      if (line.recipientType === SettlementRecipientType.CARRIER) {
+        const carrier = line.job.assignment?.carrierCompany;
+        if (carrier?.abrStatus === 'CANCELLED') return false;
+        if (carrier && carrier.stripeConnectPayoutsEnabled === false) return false;
+      }
+      return true;
     });
 
     let carrierPayoutCents = 0;
@@ -341,14 +406,29 @@ export class SettlementCyclesService {
       };
     }
 
+    // Atomically claim cycle OPEN -> PROCESSING before calling Stripe (prevents multi-pod double disbursement — QA-FIN-01).
+    if (typeof this.prisma.settlementCycle.updateMany === 'function') {
+      const claimed = await this.prisma.settlementCycle.updateMany({
+        where: { id: cycle.id, status: SettlementCycleStatus.OPEN },
+        data: { status: SettlementCycleStatus.PROCESSING },
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException('This settlement cycle is already being processed or completed');
+      }
+    }
+
     // Execute Stripe Transfers BEFORE committing PAID status so failed transfers remain retryable.
     const lineIdsToMarkPaid: string[] = [...lineIdsWithoutTransfer];
     const failedTransferLineIds: string[] = [];
+    let actualCarrierPayoutCents = 0;
+    let actualAdminPayoutCents = 0;
+    const actualHqHoldingCents = hqHoldingCents;
 
     for (const ev of transferEvents) {
       if (ev.destinationAccountId && ev.amountCents > 0) {
         try {
-          const idempotencyKey = `cycle_${cycle.id}_${ev.recipientType}_${ev.lineId}_${ev.amountCents}`;
+          // Deterministic line-scoped idempotency key (never cycle-scoped) prevents double-payout across retries/cycles (QA-FIN-01).
+          const idempotencyKey = `settlement-line:${ev.lineId}`;
           const transfer = await this.stripe.createTransfer({
             amountCents: ev.amountCents,
             destinationAccountId: ev.destinationAccountId,
@@ -358,11 +438,17 @@ export class SettlementCyclesService {
               cycleId: cycle.id,
               cycleNumber: cycle.cycleNumber,
               recipientType: ev.recipientType,
+              settlementLineId: ev.lineId,
               ...(ev.companyId ? { companyId: ev.companyId } : {}),
             },
           });
           ev.transferId = transfer.id;
           lineIdsToMarkPaid.push(ev.lineId);
+          if (ev.recipientType === SettlementRecipientType.CARRIER) {
+            actualCarrierPayoutCents += ev.amountCents;
+          } else {
+            actualAdminPayoutCents += ev.amountCents;
+          }
 
           if (ev.jobId) {
             await this.prisma.paymentEvent.create({
@@ -390,25 +476,34 @@ export class SettlementCyclesService {
             `Transfer failed in cycle ${cycle.id} for line ${ev.lineId} destination ${ev.destinationAccountId}: ${err}`,
           );
         }
+      } else if (ev.amountCents > 0) {
+        // Never mark unpaid CARRIER or STATE_MASTER/LOCAL_BDE lines PAID without a Stripe Connect account (QA-FIN-01).
+        failedTransferLineIds.push(ev.lineId);
+        this.logger.warn(
+          `Skipping ${ev.recipientType} line ${ev.lineId} in cycle ${cycle.id}: missing Stripe Connect account`,
+        );
       } else {
-        // No connected Stripe account on file — do not mark CARRIER line PAID silently; keep retryable.
-        if (ev.recipientType === SettlementRecipientType.CARRIER && ev.amountCents > 0) {
-          failedTransferLineIds.push(ev.lineId);
-          this.logger.warn(
-            `Skipping carrier line ${ev.lineId} in cycle ${cycle.id}: missing Stripe Connect account`,
-          );
-        } else {
-          lineIdsToMarkPaid.push(ev.lineId);
-        }
+        // Zero/negative adjustment settled internally.
+        lineIdsToMarkPaid.push(ev.lineId);
       }
     }
+
+    const actualDisbursedCents =
+      actualCarrierPayoutCents + actualAdminPayoutCents + actualHqHoldingCents;
+    const nextCycleStatus =
+      failedTransferLineIds.length > 0 && lineIdsToMarkPaid.length === 0
+        ? SettlementCycleStatus.FAILED
+        : SettlementCycleStatus.COMPLETED;
 
     // Commit ledger updates only for lines whose payout succeeded (or HQ holding lines).
     const now = new Date();
     await this.prisma.$transaction(async (tx) => {
       if (lineIdsToMarkPaid.length > 0) {
         await tx.settlementLine.updateMany({
-          where: { id: { in: lineIdsToMarkPaid } },
+          where: {
+            id: { in: lineIdsToMarkPaid },
+            status: { in: [SettlementLineStatus.ACCRUED, SettlementLineStatus.PAYABLE] },
+          },
           data: {
             status: SettlementLineStatus.PAID,
             paidAt: now,
@@ -420,13 +515,13 @@ export class SettlementCyclesService {
       await tx.settlementCycle.update({
         where: { id: cycle!.id },
         data: {
-          status: SettlementCycleStatus.COMPLETED,
+          status: nextCycleStatus,
           disbursedAt: now,
           totalAccruedCents,
-          totalDisbursedCents,
-          carrierPayoutCents,
-          adminPayoutCents,
-          hqHoldingCents,
+          totalDisbursedCents: actualDisbursedCents,
+          carrierPayoutCents: actualCarrierPayoutCents,
+          adminPayoutCents: actualAdminPayoutCents,
+          hqHoldingCents: actualHqHoldingCents,
           lineCount: lineIdsToMarkPaid.length,
           notes:
             input?.notes ??
@@ -447,11 +542,11 @@ export class SettlementCyclesService {
       entityId: cycle.id,
       metadata: {
         cycleNumber: cycle.cycleNumber,
-        totalDisbursedCents,
+        totalDisbursedCents: actualDisbursedCents,
         lineCount: lineIdsToMarkPaid.length,
-        carrierPayoutCents,
-        adminPayoutCents,
-        hqHoldingCents,
+        carrierPayoutCents: actualCarrierPayoutCents,
+        adminPayoutCents: actualAdminPayoutCents,
+        hqHoldingCents: actualHqHoldingCents,
       },
     });
 

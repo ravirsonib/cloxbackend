@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -80,6 +81,7 @@ export type RescueCandidate = {
 const OPEN_STATUSES: TripExceptionStatus[] = [
   TripExceptionStatus.OPEN,
   TripExceptionStatus.AWAITING_CARRIER,
+  TripExceptionStatus.AWAITING_SENDER_APPROVAL,
   TripExceptionStatus.REASSIGN_IN_PROGRESS,
   TripExceptionStatus.ESCALATED,
 ];
@@ -1092,17 +1094,29 @@ export class ExceptionsService {
     });
     const previousDriverEmail = previousDriver?.driver?.user.email ?? null;
 
-    const reassigned = await this.carrier.reassignAssignment(
-      carrierPrincipal,
-      row.assignmentId,
-      {
-        vehicleId: row.proposedVehicleId,
-        driverId: row.proposedDriverId,
-        reason: `Exception ${row.kind}`,
-        note: input.note ?? row.resolutionNote ?? undefined,
-      },
-      { allowExceptionResolution: true },
-    );
+    let reassigned;
+    try {
+      reassigned = await this.carrier.reassignAssignment(
+        carrierPrincipal,
+        row.assignmentId,
+        {
+          vehicleId: row.proposedVehicleId,
+          driverId: row.proposedDriverId,
+          reason: `Exception ${row.kind}`,
+          note: input.note ?? row.resolutionNote ?? undefined,
+        },
+        { allowExceptionResolution: true },
+      );
+    } catch (err) {
+      // Roll back REASSIGN_IN_PROGRESS -> AWAITING_SENDER_APPROVAL so exception is never bricked (QA-OPS-05).
+      await this.prisma.tripException
+        .update({
+          where: { id },
+          data: { status: TripExceptionStatus.AWAITING_SENDER_APPROVAL },
+        })
+        .catch(() => undefined);
+      throw err;
+    }
 
     const resolved = await this.prisma.tripException.update({
       where: { id },
@@ -1456,13 +1470,24 @@ export class ExceptionsService {
     }
 
     const row = await this.loadOpenExceptionForCarrier(principal.id, id);
+    if (row.kind === TripExceptionKind.DRIVER_UNAVAILABLE && row.assignment?.driver?.id) {
+      const assignedDriver = await this.prisma.driver.findUnique({
+        where: { id: row.assignment.driver.id },
+        select: { status: true },
+      });
+      if (assignedDriver?.status === DriverStatus.SUSPENDED) {
+        throw new ConflictException(
+          'Cannot continue trip while assigned driver is SUSPENDED — propose a compliant replacement driver',
+        );
+      }
+    }
     const note = input.note.trim();
     const etaNote = input.etaNote?.trim() || null;
 
     const nextTripStatus =
       row.phase === TripExceptionPhase.PRE_TRIP
         ? TripStatus.PENDING_GATES
-        : TripStatus.EN_ROUTE_PICKUP;
+        : TripStatus.IN_TRANSIT;
 
     const resolved = await this.prisma.$transaction(async (tx) => {
       if (row.tripId) {

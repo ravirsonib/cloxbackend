@@ -321,14 +321,14 @@ export class OpsService {
       inviteUrl,
     });
 
+    const isProd = this.config.get('NODE_ENV', { infer: true }) === 'production';
     return {
       ...this.mapAdmin(admin),
       invite: {
-        inviteUrl,
+        inviteUrl: isProd ? undefined : inviteUrl,
         expiresAt: token.expiresAt.toISOString(),
         mailSkipped: Boolean(mail?.skipped),
-        debugToken:
-          this.config.get('NODE_ENV', { infer: true }) !== 'production' ? token.raw : undefined,
+        debugToken: !isProd ? token.raw : undefined,
       },
     };
   }

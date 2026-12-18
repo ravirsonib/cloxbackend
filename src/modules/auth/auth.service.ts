@@ -114,15 +114,15 @@ export class AuthService {
           },
         },
       });
+      const isOnboardingStatus =
+        admin?.status === 'INVITED' ||
+        admin?.status === 'PENDING_DOCS' ||
+        admin?.status === 'PENDING_REVIEW';
       const adminJwtOk =
-        admin &&
-        admin.status !== 'SUSPENDED' &&
-        admin.status !== 'REJECTED' &&
-        (admin.active ||
-          admin.status === 'ACTIVE' ||
-          admin.status === 'INVITED' ||
-          admin.status === 'PENDING_DOCS' ||
-          admin.status === 'PENDING_REVIEW');
+        Boolean(admin) &&
+        admin!.status !== 'SUSPENDED' &&
+        admin!.status !== 'REJECTED' &&
+        (isOnboardingStatus || admin!.active !== false);
       if (adminJwtOk && admin) {
         return {
           kind: 'admin',
@@ -275,7 +275,10 @@ export class AuthService {
         });
     }
 
-    if (this.config.get('EXPOSE_OTP_IN_RESPONSE', { infer: true })) {
+    if (
+      this.config.get('NODE_ENV', { infer: true }) !== 'production' &&
+      this.config.get('EXPOSE_OTP_IN_RESPONSE', { infer: true })
+    ) {
       return { ...generic, debugCode: code };
     }
 
@@ -295,6 +298,18 @@ export class AuthService {
 
     const staticCode = this.resolveStaticOtpForAccount(account);
     if (staticCode !== null) {
+      if (typeof this.prisma.auditEvent?.count === 'function') {
+        const recentFailures = await this.prisma.auditEvent.count({
+          where: {
+            action: AuditAction.AUTH_OTP_FAILED,
+            actorUserId: account.id,
+            createdAt: { gt: new Date(Date.now() - 10 * 60_000) },
+          },
+        });
+        if (recentFailures >= 5) {
+          throw new ForbiddenException('Too many OTP attempts. Try again later.');
+        }
+      }
       if (!safeEqual(hashValue(staticCode), hashValue(input.code))) {
         await this.audit.recordPlatform({
           action: AuditAction.AUTH_OTP_FAILED,
@@ -436,10 +451,20 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    await this.prisma.authSession.update({
-      where: { id: session.id },
+    // Atomic consume: prevent concurrent refresh rotation race (QA-SEC-02).
+    const rotated = await this.prisma.authSession.updateMany({
+      where: { id: session.id, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+    if (rotated.count !== 1) {
+      if (session.familyId) {
+        await this.prisma.authSession.updateMany({
+          where: { familyId: session.familyId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      throw new UnauthorizedException('Invalid refresh token');
+    }
     await this.pushDevices?.deactivateForSession(session.id, 'SESSION_REVOKED');
 
     await this.audit.recordPlatform({
@@ -554,10 +579,20 @@ export class AuthService {
       throw new UnauthorizedException('Session not found');
     }
 
-    await this.prisma.authSession.update({
-      where: { id: session.id },
+    // Atomic consume: prevent concurrent refresh rotation race (QA-SEC-02).
+    const rotated = await this.prisma.authSession.updateMany({
+      where: { id: session.id, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+    if (rotated.count !== 1) {
+      if (session.familyId) {
+        await this.prisma.authSession.updateMany({
+          where: { familyId: session.familyId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      throw new UnauthorizedException('Invalid refresh token');
+    }
     await this.pushDevices?.deactivateForSession(session.id, 'SESSION_REVOKED');
 
     await this.audit.recordPlatform({
@@ -680,15 +715,64 @@ export class AuthService {
     session: { adminUserId: string | null; userId: string | null },
   ): Promise<ResolvedAccount | null> {
     if (principalType === AuthPrincipalType.ADMIN && session.adminUserId) {
-      return this.resolveAccount({
-        email: (
-          await this.prisma.adminUser.findUnique({ where: { id: session.adminUserId } })
-        )?.email,
+      const admin = await this.prisma.adminUser.findUnique({
+        where: { id: session.adminUserId },
+        include: {
+          scopes: {
+            include: {
+              region: true,
+              localTerritory: { include: { region: true } },
+            },
+          },
+        },
       });
+      const isOnboardingStatus =
+        admin?.status === 'INVITED' ||
+        admin?.status === 'PENDING_DOCS' ||
+        admin?.status === 'PENDING_REVIEW';
+      const adminJwtOk =
+        Boolean(admin) &&
+        admin!.status !== 'SUSPENDED' &&
+        admin!.status !== 'REJECTED' &&
+        (isOnboardingStatus || admin!.active !== false);
+      if (!admin || !adminJwtOk) return null;
+      return {
+        kind: 'admin',
+        id: admin.id,
+        email: admin.email,
+        name: admin.name,
+        role: admin.role,
+        locale: admin.locale,
+        regionCodes: [
+          ...new Set(
+            admin.scopes
+              .map((s) => s.region?.code ?? s.localTerritory?.region?.code)
+              .filter((code): code is string => Boolean(code)),
+          ),
+        ],
+        territoryCodes: admin.scopes
+          .map((s) => s.localTerritory?.code)
+          .filter((code): code is string => Boolean(code)),
+        scopes: admin.scopes.map((s) => ({
+          scopeType: s.scopeType,
+          regionCode: s.region?.code ?? s.localTerritory?.region?.code ?? null,
+          territoryCode: s.localTerritory?.code ?? null,
+        })),
+      };
     }
     if (principalType === AuthPrincipalType.USER && session.userId) {
       const user = await this.prisma.user.findUnique({ where: { id: session.userId } });
-      return user ? this.resolveAccount({ email: user.email }) : null;
+      if (!user || user.status !== UserStatus.ACTIVE) return null;
+      return {
+        kind: 'user',
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        locale: user.locale,
+        regionCodes: [],
+        territoryCodes: [],
+      };
     }
     return null;
   }

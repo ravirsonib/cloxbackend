@@ -10,7 +10,14 @@ export class StripeService {
 
   constructor(private readonly config: ConfigService<AppEnv, true>) {}
 
+  private isProduction(): boolean {
+    return this.config.get('NODE_ENV', { infer: true }) === 'production';
+  }
+
   isMockMode() {
+    if (this.isProduction()) {
+      return false;
+    }
     const forced = this.config.get('STRIPE_MOCK', { infer: true });
     const key = this.config.get('STRIPE_SECRET_KEY', { infer: true });
     return Boolean(forced || !key);
@@ -534,7 +541,7 @@ export class StripeService {
 
   /** Retrieve client_secret for SCA recovery on idempotent accept replay. */
   async retrievePaymentIntentClientSecret(paymentIntentId: string): Promise<string | null> {
-    if (this.isMockMode() || paymentIntentId.startsWith('pi_mock_')) {
+    if (this.isMockMode() || (!this.isProduction() && paymentIntentId.startsWith('pi_mock_'))) {
       return `${paymentIntentId}_secret_mock`;
     }
     const intent = await this.getClient().paymentIntents.retrieve(paymentIntentId);
@@ -543,7 +550,7 @@ export class StripeService {
 
   /** Status for stuck-PI recovery (canceled / failed confirms). */
   async retrievePaymentIntentStatus(paymentIntentId: string): Promise<string | null> {
-    if (this.isMockMode() || paymentIntentId.startsWith('pi_mock_')) {
+    if (this.isMockMode() || (!this.isProduction() && paymentIntentId.startsWith('pi_mock_'))) {
       return 'succeeded';
     }
     const intent = await this.getClient().paymentIntents.retrieve(paymentIntentId);
@@ -552,7 +559,7 @@ export class StripeService {
 
   /** Payment method id used on a succeeded PaymentIntent (for saving as company default). */
   async retrievePaymentIntentPaymentMethod(paymentIntentId: string): Promise<string | null> {
-    if (this.isMockMode() || paymentIntentId.startsWith('pi_mock_')) {
+    if (this.isMockMode() || (!this.isProduction() && paymentIntentId.startsWith('pi_mock_'))) {
       return 'pm_mock_default';
     }
     const intent = await this.getClient().paymentIntents.retrieve(paymentIntentId);
@@ -571,7 +578,7 @@ export class StripeService {
     expYear: number | null;
     mock: boolean;
   } | null> {
-    if (this.isMockMode() || paymentMethodId.startsWith('pm_mock_')) {
+    if (this.isMockMode() || (!this.isProduction() && paymentMethodId.startsWith('pm_mock_'))) {
       return {
         id: paymentMethodId || 'pm_mock_default',
         brand: 'visa',

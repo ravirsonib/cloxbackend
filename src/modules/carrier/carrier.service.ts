@@ -1651,6 +1651,19 @@ export class CarrierService {
     const vehicleClass = input.vehicleClass.toUpperCase();
     const combinationConfig = toCombinationConfig(vehicleClass, input.combinationConfig ?? null);
     const registration = input.registration.toUpperCase();
+    // Critical compliance fields changed on an ACTIVE vehicle must trigger re-review (QA-CMP-03).
+    const criticalSpecsChanged =
+      vehicle.registration !== registration ||
+      vehicle.vehicleClass !== vehicleClass ||
+      (vehicle.combinationConfig ?? null) !== (combinationConfig ?? null) ||
+      (vehicle.trailerBodyType ?? null) !== (input.trailerBodyType ?? null) ||
+      Boolean(vehicle.hasMezzanineFloor) !== Boolean(input.hasMezzanineFloor) ||
+      vehicle.gvmKg !== input.gvmKg ||
+      (vehicle.gcmKg ?? null) !== (input.gcmKg ?? null);
+    const nextVehicleStatus =
+      vehicle.status === VehicleStatus.ACTIVE && criticalSpecsChanged
+        ? VehicleStatus.PENDING_REVIEW
+        : vehicle.status;
     const updated = await this.prisma.vehicle.update({
       where: { id: vehicleId },
       data: {
@@ -1663,6 +1676,7 @@ export class CarrierService {
         tareKg: input.tareKg ?? null,
         gvmKg: input.gvmKg,
         gcmKg: input.gcmKg ?? null,
+        status: nextVehicleStatus,
       },
     });
     await this.syncVehicleUnits(

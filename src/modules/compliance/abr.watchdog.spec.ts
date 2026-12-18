@@ -23,6 +23,7 @@ describe('AbrWatchdog (Spec §6, §7.5 — Monthly check & PENDING_ABN_CHECK ret
           { id: 'c-1', abn: '51824753556', legalName: 'Lost GST Co' },
           { id: 'c-2', abn: '48626269387', legalName: 'Cancelled ABN Co' },
         ]),
+        update: jest.fn().mockResolvedValue({}),
       },
       rctiAgreementAcceptance: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),

@@ -94,11 +94,15 @@ describe('JwtAuthGuard', () => {
           role: AppRole.DRIVER,
           typ: 'access',
           kind: 'user',
+          sid: 's1',
         }),
       } as never,
       { get: () => 'secret' } as never,
       {
         isConnected: () => true,
+        authSession: {
+          findUnique: jest.fn().mockResolvedValue({ id: 's1', revokedAt: null }),
+        },
         user: {
           findUnique: jest.fn().mockResolvedValue({
             id: 'u1',
@@ -124,11 +128,15 @@ describe('JwtAuthGuard', () => {
           role: AppRole.TRANSPORT_COMPANY,
           typ: 'access',
           kind: 'user',
+          sid: 's1',
         }),
       } as never,
       { get: () => 'secret' } as never,
       {
         isConnected: () => true,
+        authSession: {
+          findUnique: jest.fn().mockResolvedValue({ id: 's1', revokedAt: null }),
+        },
         user: {
           findUnique: jest.fn().mockResolvedValue({
             id: 'u1',
@@ -154,5 +162,59 @@ describe('JwtAuthGuard', () => {
     await expect(guard.canActivate(mockCtx('Bearer tok') as never)).rejects.toBeInstanceOf(
       ForbiddenException,
     );
+  });
+
+  it('rejects access token missing sid claim (QA-SEC-02)', async () => {
+    const guard = new JwtAuthGuard(
+      {
+        verifyAsync: jest.fn().mockResolvedValue({
+          sub: 'u1',
+          email: 'sender@example.com',
+          role: AppRole.SENDER,
+          typ: 'access',
+          kind: 'user',
+        }),
+      } as never,
+      { get: () => 'secret' } as never,
+      { isConnected: () => true } as never,
+    );
+    await expect(
+      guard.canActivate(mockCtx('Bearer tok') as never),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('rejects admin when status is ACTIVE but active=false (QA-SEC-11)', async () => {
+    const guard = new JwtAuthGuard(
+      {
+        verifyAsync: jest.fn().mockResolvedValue({
+          sub: 'admin-1',
+          email: 'admin@clox.com.au',
+          role: AppRole.SUPER_ADMIN,
+          typ: 'access',
+          kind: 'admin',
+          sid: 's1',
+        }),
+      } as never,
+      { get: () => 'secret' } as never,
+      {
+        isConnected: () => true,
+        authSession: {
+          findUnique: jest.fn().mockResolvedValue({ id: 's1', revokedAt: null }),
+        },
+        adminUser: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'admin-1',
+            email: 'admin@clox.com.au',
+            status: 'ACTIVE',
+            active: false,
+            role: AppRole.SUPER_ADMIN,
+            scopes: [],
+          }),
+        },
+      } as never,
+    );
+    await expect(
+      guard.canActivate(mockCtx('Bearer tok') as never),
+    ).rejects.toMatchObject({ message: 'Account disabled' });
   });
 });

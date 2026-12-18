@@ -1,5 +1,11 @@
 import { createHash } from 'crypto';
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { DailySheetStatus, EwdActivityType, FatigueScheme, TripStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { localDateIso, PLATFORM_TIMEZONE, utcDateFromLocalDateIso } from '../../shared/timezone';
@@ -358,20 +364,58 @@ export class NhvrService {
     const start = new Date(input.startTime);
     const end = new Date(input.endTime);
     if (end <= start) throw new BadRequestException('End time must be after start time');
+    if (end.getTime() > Date.now() + 60_000) {
+      throw new BadRequestException('Manual work/rest records cannot be future-dated');
+    }
+    const tz = this.driverTimezone(driver);
+    const sheetDate = utcDateFromLocalDateIso(localDateIso(start, tz));
+    const existingSheet = await this.prisma.ewdDailySheet.findUnique({
+      where: { driverId_date: { driverId: driver.id, date: sheetDate } },
+      select: { status: true },
+    });
+    if (existingSheet?.status === DailySheetStatus.SUBMITTED) {
+      throw new ForbiddenException('Cannot add or edit records on an already-signed daily sheet');
+    }
+    const overlapping = await this.prisma.ewdWorkRestRecord.findFirst({
+      where: {
+        driverId: driver.id,
+        startTime: { lt: end },
+        OR: [{ endTime: null }, { endTime: { gt: start } }],
+      },
+      select: { id: true },
+    });
+    if (overlapping) {
+      throw new BadRequestException(
+        'Manual record overlaps an existing work/rest interval',
+      );
+    }
     const raw = this.calculator.calculateIntervalDuration(start, end);
     const duration = this.calculator.roundMinutes(raw, input.activity);
     const record = await this.insertManualRecord(driver.id, start, end, duration, input);
-    await this.recomputeSheetTotals(driver.id, this.driverTimezone(driver), start);
+    await this.recomputeSheetTotals(driver.id, tz, start);
     return record;
   }
 
-  private insertManualRecord(
+  private async insertManualRecord(
     driverId: string,
     start: Date,
     end: Date,
     duration: number,
     inDto: ManualRecordInput,
   ) {
+    const latest = await this.prisma.ewdWorkRestRecord.findFirst({
+      where: { driverId, recordHash: { not: null } },
+      orderBy: { startTime: 'desc' },
+      select: { recordHash: true },
+    });
+    const prevHash = latest?.recordHash ?? null;
+    const recordHash = this.computeRecordHash(prevHash, {
+      driverId,
+      activity: inDto.activity,
+      startTime: start.toISOString(),
+      tripId: null,
+      vehicleRego: inDto.vehicleRego ?? null,
+    });
     return this.prisma.ewdWorkRestRecord.create({
       data: {
         driverId,
@@ -385,6 +429,8 @@ export class NhvrService {
         vehicleRego: inDto.vehicleRego,
         isEdited: true,
         editReason: inDto.editReason,
+        prevHash,
+        recordHash,
       },
     });
   }
@@ -432,6 +478,13 @@ export class NhvrService {
     const driver = await this.getDriverByUserId(userId);
     const tz = this.driverTimezone(driver);
     const targetDate = utcDateFromLocalDateIso(input.date);
+    const existing = await this.prisma.ewdDailySheet.findUnique({
+      where: { driverId_date: { driverId: driver.id, date: targetDate } },
+      select: { status: true },
+    });
+    if (existing?.status === DailySheetStatus.SUBMITTED) {
+      throw new BadRequestException('This daily sheet has already been signed and is immutable');
+    }
     await this.recomputeSheetTotals(
       driver.id,
       tz,
@@ -543,13 +596,17 @@ export class NhvrService {
   }
 
   async updateScheme(userId: string, input: UpdateSchemeInput) {
+    // Prevent driver self-escalation to BFM / AFM without Ops-verified NHVAS accreditation (QA-CMP-02).
+    if (
+      input.fatigueScheme === 'BFM_SOLO' ||
+      input.fatigueScheme === 'AFM'
+    ) {
+      throw new ForbiddenException(
+        'BFM and AFM fatigue schemes require Ops-verified NHVAS accreditation and cannot be self-selected',
+      );
+    }
     const driver = await this.getDriverByUserId(userId);
-    const dbScheme: FatigueScheme =
-      input.fatigueScheme === 'BFM_SOLO'
-        ? FatigueScheme.BFM
-        : input.fatigueScheme === 'AFM'
-          ? FatigueScheme.AFM
-          : FatigueScheme.STANDARD;
+    const dbScheme: FatigueScheme = FatigueScheme.STANDARD;
     await this.prisma.driver.update({
       where: { id: driver.id },
       data: { fatigueScheme: dbScheme },

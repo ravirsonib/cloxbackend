@@ -306,6 +306,46 @@ export class FinancialDocumentsService {
     const jobCompletedAt = params.jobCompletedAt ?? new Date();
     const settings = await this.loadCloxSettings();
 
+    // Idempotency guard (QA-FIN-11): never allocate duplicate sequential invoices/RCTIs on retry.
+    const existingOriginals = await this.prisma.financialDocument.findMany({
+      where: {
+        jobId: params.jobId,
+        docType: {
+          in: ['SENDER_TAX_INVOICE', 'CARRIER_RCTI', 'CARRIER_PAYMENT_STATEMENT'],
+        },
+      },
+    });
+    const existingSenderInv = existingOriginals.find(
+      (d) => d.docType === 'SENDER_TAX_INVOICE',
+    );
+    const existingCarrierDoc = existingOriginals.find(
+      (d) => d.docType === 'CARRIER_RCTI' || d.docType === 'CARRIER_PAYMENT_STATEMENT',
+    );
+    if (existingSenderInv && existingCarrierDoc) {
+      return {
+        senderInvoice: {
+          id: existingSenderInv.id,
+          docNumber: existingSenderInv.docNumber,
+          docType: 'SENDER_TAX_INVOICE',
+          amountExGstCents: existingSenderInv.amountExGstCents,
+          gstCents: existingSenderInv.gstCents,
+          amountIncGstCents: existingSenderInv.amountIncGstCents,
+          pdfBuffer: Buffer.alloc(0),
+        },
+        carrierDocument: {
+          id: existingCarrierDoc.id,
+          docNumber: existingCarrierDoc.docNumber,
+          docType: existingCarrierDoc.docType as 'CARRIER_RCTI' | 'CARRIER_PAYMENT_STATEMENT',
+          amountExGstCents: existingCarrierDoc.amountExGstCents,
+          gstCents: existingCarrierDoc.gstCents,
+          amountIncGstCents: existingCarrierDoc.amountIncGstCents,
+          pdfBuffer: Buffer.alloc(0),
+        },
+        payoutHeldForAdminReview: false,
+        holdReason: null,
+      };
+    }
+
     const job = await this.prisma.job.findUnique({
       where: { id: params.jobId },
       include: {
@@ -788,19 +828,24 @@ export class FinancialDocumentsService {
     jobId?: string;
   }) {
     this.ensureDatabase();
-    const isAdmin = ['SUPER_ADMIN', 'STATE_MASTER', 'LOCAL_BDE'].includes(params.role);
+    const isSuperAdmin = params.role === 'SUPER_ADMIN';
+    if (params.role === 'STATE_MASTER' || params.role === 'LOCAL_BDE') {
+      throw new ForbiddenException(
+        'National financial documents are restricted to Super Admin, Sender, or Carrier',
+      );
+    }
     const companyId =
       params.companyId ??
-      (!isAdmin && params.userId
+      (!isSuperAdmin && params.userId
         ? await this.resolveUserCompanyId(params.userId)
         : null);
-    if (!isAdmin && !companyId) {
+    if (!isSuperAdmin && !companyId) {
       throw new ForbiddenException('Company context required to list financial documents');
     }
 
     const where: Prisma.FinancialDocumentWhereInput = {
       ...(params.jobId ? { jobId: params.jobId } : {}),
-      ...(isAdmin
+      ...(isSuperAdmin
         ? {}
         : params.role === 'SENDER'
           ? { companyId: companyId!, recipientRole: 'SENDER' }

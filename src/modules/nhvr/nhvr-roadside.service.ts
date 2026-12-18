@@ -1,22 +1,37 @@
 import { randomInt } from 'crypto';
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+
+const PIN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PIN_LENGTH = 8;
+const FAILED_WINDOW_MS = 5 * 60_000;
+const MAX_FAILED_IN_WINDOW = 20;
 
 @Injectable()
 export class NhvrRoadsideService {
+  private failedAttempts: number[] = [];
+
   constructor(private readonly prisma: PrismaService) {}
+
+  private randomAlphanumericPin(): string {
+    let out = '';
+    for (let i = 0; i < PIN_LENGTH; i += 1) {
+      out += PIN_ALPHABET[randomInt(0, PIN_ALPHABET.length)];
+    }
+    return out;
+  }
 
   private async generateUniquePin(): Promise<string> {
     const now = new Date();
     for (let attempt = 0; attempt < 10; attempt += 1) {
-      const candidate = randomInt(100000, 1000000).toString();
+      const candidate = this.randomAlphanumericPin();
       const collision = await this.prisma.ewdRoadsideSession.findFirst({
         where: { accessPin: candidate, isActive: true, expiresAt: { gt: now } },
         select: { id: true },
       });
       if (!collision) return candidate;
     }
-    return randomInt(100000, 1000000).toString();
+    return this.randomAlphanumericPin();
   }
 
   async createRoadsideSession(driverId: string) {
@@ -32,11 +47,21 @@ export class NhvrRoadsideService {
   }
 
   async verifyPin(pin: string) {
+    const now = Date.now();
+    this.failedAttempts = this.failedAttempts.filter((ts) => now - ts < FAILED_WINDOW_MS);
+    if (this.failedAttempts.length >= MAX_FAILED_IN_WINDOW) {
+      throw new ForbiddenException(
+        'Too many failed roadside PIN attempts. Please wait a few minutes and try again.',
+      );
+    }
+
+    const normalized = pin.trim().toUpperCase();
     const session = await this.prisma.ewdRoadsideSession.findFirst({
-      where: { accessPin: pin, isActive: true, expiresAt: { gt: new Date() } },
+      where: { accessPin: normalized, isActive: true, expiresAt: { gt: new Date() } },
       include: { driver: { include: { user: true } } },
     });
     if (!session) {
+      this.failedAttempts.push(now);
       throw new UnauthorizedException('Invalid or expired roadside inspection PIN');
     }
     await this.prisma.ewdRoadsideSession.update({

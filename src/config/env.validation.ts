@@ -51,9 +51,10 @@ export const envSchema = z.object({
   NOTIFY_EMAIL: z.string().email().optional(),
   INVEST_NOTIFY_EMAIL: z.string().email().optional(),
   ENABLE_OPENAPI: booleanFromString.default(false),
-  /** TEMP testing: include OTP in API response and show on admin login. Turn off for real use. */
+  /** TEMP testing: include OTP in API response and show on admin login. Forbidden in production. */
   EXPOSE_OTP_IN_RESPONSE: booleanFromString.default(false),
-  SEED_SUPER_ADMIN_EMAIL: z.string().email().default('cloxadmin@yopmail.com'),
+  /** Explicit Super Admin seed email (never default to a public disposable inbox). */
+  SEED_SUPER_ADMIN_EMAIL: z.string().email().optional(),
   SEED_SUPER_ADMIN_NAME: z.string().default('CLOX Super Admin'),
   THROTTLE_TTL_MS: z.coerce.number().int().positive().default(60_000),
   THROTTLE_LIMIT: z.coerce.number().int().positive().default(10),
@@ -92,8 +93,8 @@ export const envSchema = z.object({
   STRIPE_CARRIER_CLEARING_DAYS: z.coerce.number().int().nonnegative().default(7),
   /** M9 geofence radius meters (default 200). */
   GEOFENCE_RADIUS_METERS: z.coerce.number().positive().default(200),
-  /** M9 DEV: override free-wait to N seconds for demo (0 = use policy minutes). */
-  GEOFENCE_FREE_WAIT_SECONDS: z.coerce.number().int().nonnegative().default(30),
+  /** M9 DEV: override free-wait to N seconds for demo (0 = use policy minutes; default 0 for prod safety). */
+  GEOFENCE_FREE_WAIT_SECONDS: z.coerce.number().int().nonnegative().default(0),
   /**
    * M10 Phase E — auto “approaching” when haversine ETA (min) is in [MIN, MAX].
    * Set MAX to 0 to disable auto ETA notify.
@@ -126,6 +127,52 @@ export const envSchema = z.object({
   PUSH_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(4),
   /** Pre-trip pickup reminder watchdog interval ms (default 5 min). Set 0 to disable. */
   TRIP_REMINDER_WATCHDOG_MS: z.coerce.number().int().nonnegative().default(300_000),
+}).superRefine((env, ctx) => {
+  if (env.NODE_ENV !== 'production') {
+    return;
+  }
+  if (env.STRIPE_MOCK) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['STRIPE_MOCK'],
+      message: 'STRIPE_MOCK must be false in production',
+    });
+  }
+  if (!env.STRIPE_SECRET_KEY || env.STRIPE_SECRET_KEY.trim().length === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['STRIPE_SECRET_KEY'],
+      message: 'STRIPE_SECRET_KEY is required in production',
+    });
+  }
+  if (!env.STRIPE_WEBHOOK_SECRET || env.STRIPE_WEBHOOK_SECRET.trim().length === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['STRIPE_WEBHOOK_SECRET'],
+      message: 'STRIPE_WEBHOOK_SECRET is required in production',
+    });
+  }
+  if (env.EXPOSE_OTP_IN_RESPONSE) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['EXPOSE_OTP_IN_RESPONSE'],
+      message: 'EXPOSE_OTP_IN_RESPONSE must be false in production',
+    });
+  }
+  if (env.PUSH_MOCK) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['PUSH_MOCK'],
+      message: 'PUSH_MOCK must be false in production',
+    });
+  }
+  if (env.SEED_SUPER_ADMIN_EMAIL?.toLowerCase().endsWith('@yopmail.com')) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['SEED_SUPER_ADMIN_EMAIL'],
+      message: 'SEED_SUPER_ADMIN_EMAIL must not use a public disposable yopmail inbox in production',
+    });
+  }
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

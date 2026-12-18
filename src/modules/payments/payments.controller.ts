@@ -34,7 +34,6 @@ export class PaymentsController {
       module: 'payments',
       status: 'ready',
       milestone: 'M9',
-      stripeMock: this.stripe.isMockMode(),
     };
   }
 
@@ -57,6 +56,18 @@ export class PaymentsController {
     @Param('id') id: string,
   ) {
     return this.payments.paySurcharge(principal, id);
+  }
+
+  @Post('surcharges/:id/sync')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AppRole.SENDER)
+  @ApiOperation({ summary: 'Sync surcharge PaymentIntent from Stripe after 3DS / SCA' })
+  syncSurchargePayment(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('id') id: string,
+  ) {
+    return this.payments.syncSurchargePayment(principal, id);
   }
 
   @Post('surcharges/:id/waive')

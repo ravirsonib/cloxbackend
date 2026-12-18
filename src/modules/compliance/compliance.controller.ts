@@ -83,17 +83,14 @@ export class ComplianceController {
       'Verify ABN via ABR SearchByABNv201408, check GST registration dates, and persist immutable audit history (Spec §7)',
   })
   abrVerify(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
     @Body(new ZodValidationPipe(abrLookupQuerySchema)) body: AbrLookupQuery,
     @Query('companyId') companyId?: string,
   ) {
-    if (companyId) {
-      return this.abrService.verifyAndRecordCompanyAbn({
-        companyId,
-        abn: body.abn,
-        trigger: 'MANUAL',
-      });
-    }
-    return this.abrService.lookupAbn(body.abn);
+    return this.complianceService.verifyCompanyAbn(principal, {
+      abn: body.abn,
+      companyId,
+    });
   }
 
   @Get('ops/compliance/cases')

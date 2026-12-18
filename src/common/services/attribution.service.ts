@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable } from '@nestjs/common';
 import {
   AdminUserStatus,
   CompanyType,
@@ -68,13 +68,27 @@ export class AttributionService {
   }
 
   async markInviteAccepted(inviteId: string, companyId: string) {
-    await this.prisma.companyInvite.update({
-      where: { id: inviteId },
-      data: {
-        acceptedAt: new Date(),
-        companyId,
-      },
-    });
+    // Atomic claim prevents concurrent invite replay / TOCTOU race (QA-CMP-06).
+    if (typeof this.prisma.companyInvite.updateMany === 'function') {
+      const claimed = await this.prisma.companyInvite.updateMany({
+        where: { id: inviteId, acceptedAt: null },
+        data: {
+          acceptedAt: new Date(),
+          companyId,
+        },
+      });
+      if (claimed.count !== 1) {
+        throw new ConflictException('Invite has already been claimed');
+      }
+    } else {
+      await this.prisma.companyInvite.update({
+        where: { id: inviteId },
+        data: {
+          acceptedAt: new Date(),
+          companyId,
+        },
+      });
+    }
     const invite = await this.prisma.companyInvite.findUnique({
       where: { id: inviteId },
       select: { prospectId: true },

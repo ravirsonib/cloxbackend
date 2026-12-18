@@ -177,6 +177,7 @@ describe('AuthService crumb branch leftovers', () => {
       authSession: {
         findUnique: jest.fn().mockResolvedValue(session),
         update: jest.fn().mockResolvedValue(session),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         create: jest.fn().mockResolvedValue({ id: 'sess-2' }),
       },
       adminUser: {
@@ -342,6 +343,7 @@ describe('AuthService crumb branch leftovers', () => {
         findUnique: jest.fn().mockResolvedValue(session),
         findFirst: jest.fn().mockResolvedValue(session),
         update: jest.fn().mockResolvedValue(session),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         create: jest.fn().mockResolvedValue({ id: 'sess-u2' }),
       },
       user: {

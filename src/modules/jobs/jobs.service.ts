@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -2096,6 +2097,23 @@ export class JobsService {
       });
     }
 
+    // Prevent bait-and-switch mutation while live carrier bids exist (QA-OPS-01).
+    if (typeof this.prisma.proposal?.count === 'function') {
+      const liveBids = await this.prisma.proposal.count({
+        where: {
+          jobId: existing.id,
+          status: { in: [ProposalStatus.SUBMITTED, ProposalStatus.ACCEPTED] },
+        },
+      });
+      if (liveBids > 0) {
+        throw new ConflictException({
+          message:
+            'Job cannot be modified while active carrier bids exist. Cancel and re-post if load or route details changed.',
+          code: 'JOB_HAS_LIVE_BIDS',
+        });
+      }
+    }
+
     if (!input.siteDisclaimerAccepted) {
       throw new BadRequestException('Site access disclaimer must be accepted');
     }
@@ -2936,6 +2954,11 @@ export class JobsService {
     if (job.status === JobStatus.COMPLETED) {
       throw new BadRequestException('Cannot cancel a completed job');
     }
+    if (job.status === JobStatus.IN_TRANSIT) {
+      throw new BadRequestException(
+        'Cannot cancel a job that is already in transit. Please contact support.',
+      );
+    }
     if (job.assignment && job.assignment.status === AssignmentStatus.LOCKED) {
       throw new BadRequestException(
         'Cannot cancel job after assignment is confirmed and locked. Please contact support.',
@@ -2943,14 +2966,20 @@ export class JobsService {
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await tx.job.update({
-        where: { id: job.id },
+      const cancelled = await tx.job.updateMany({
+        where: {
+          id: job.id,
+          status: { notIn: [JobStatus.CANCELLED, JobStatus.COMPLETED, JobStatus.IN_TRANSIT] },
+        },
         data: { status: JobStatus.CANCELLED },
       });
+      if (cancelled.count !== 1) {
+        throw new ConflictException('Job status changed concurrently and could not be cancelled');
+      }
 
       if (job.assignment) {
-        await tx.assignment.update({
-          where: { id: job.assignment.id },
+        await tx.assignment.updateMany({
+          where: { id: job.assignment.id, status: { not: AssignmentStatus.LOCKED } },
           data: { status: AssignmentStatus.CANCELLED },
         });
       }

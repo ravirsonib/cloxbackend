@@ -39,7 +39,9 @@ export class ProblemDetailsFilter implements ExceptionFilter {
             ? ((exceptionResponse as { message: string[] }).message).join('; ')
             : String((exceptionResponse as { message: unknown }).message)
           : exception instanceof Error
-            ? exception.message
+            ? process.env.NODE_ENV === 'production' && status >= 500
+              ? 'Internal server error'
+              : exception.message
             : 'Unexpected error';
 
     const body: Record<string, unknown> = {

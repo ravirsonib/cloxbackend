@@ -2,7 +2,7 @@ import { AssignmentStatus, JobStatus, TripStatus } from '@prisma/client';
 import { resolveJobEditMode } from './job-edit-mode';
 
 describe('resolveJobEditMode', () => {
-  it('allows FULL for DRAFT BIDDING and ASSIGNED+PENDING', () => {
+  it('allows FULL for DRAFT and BIDDING (no live bids) and blocks ASSIGNED+PENDING (QA-OPS-01)', () => {
     expect(resolveJobEditMode({ status: JobStatus.DRAFT }).mode).toBe('FULL');
     expect(resolveJobEditMode({ status: JobStatus.BIDDING }).mode).toBe('FULL');
     expect(
@@ -10,7 +10,7 @@ describe('resolveJobEditMode', () => {
         status: JobStatus.ASSIGNED,
         assignment: { status: AssignmentStatus.PENDING },
       }).mode,
-    ).toBe('FULL');
+    ).toBe('NONE');
   });
 
   it('allows RECEIVER after LOCKED before AT_DROPOFF', () => {

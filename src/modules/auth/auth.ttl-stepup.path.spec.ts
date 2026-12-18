@@ -135,6 +135,7 @@ describe('AuthService ttl / step-up / refresh leftovers', () => {
           ipHash: 'ip',
         }),
         update: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         create: jest.fn().mockResolvedValue({ id: 'sess-new' }),
       },
       adminUser: {
@@ -148,7 +149,7 @@ describe('AuthService ttl / step-up / refresh leftovers', () => {
       accessToken: 'signed-token',
       refreshToken: 'signed-token',
     });
-    expect(prisma.authSession.update).toHaveBeenCalled();
+    expect(prisma.authSession.updateMany).toHaveBeenCalled();
     expect(audit.recordPlatform).toHaveBeenCalled();
     expect(prisma.authSession.create).toHaveBeenCalled();
   });

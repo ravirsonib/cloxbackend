@@ -255,10 +255,14 @@ export class FinanceService {
         },
       }),
 
-      // 4. Jobs in period
+      // 4. Paid / active / completed jobs in period (exclude unpaid DRAFT/BIDDING/CANCELLED estimates)
       this.prisma.job.findMany({
         where: {
           createdAt: dateFilter,
+          OR: [
+            { status: { in: ['IN_TRANSIT', 'COMPLETED'] } },
+            { assignment: { status: { in: ['LOCKED', 'COMPLETED'] } } },
+          ],
         },
         select: {
           id: true,

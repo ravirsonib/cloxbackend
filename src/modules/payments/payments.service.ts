@@ -13,6 +13,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import {
   AssignmentStatus,
+  DisputeStatus,
   JobStatus,
   NotificationType,
   PaymentEventStatus,
@@ -27,6 +28,7 @@ import {
   TripStatus,
   type Prisma,
 } from '@prisma/client';
+import { hashValue } from '../../common/utils/crypto';
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import type { AppEnv } from '../../config/env.validation';
 import { AuditAction } from '../../shared/types';
@@ -331,28 +333,39 @@ export class PaymentsService {
     }
 
     const created = await this.prisma.$transaction(async (tx) => {
-      const assignment = job.assignment
-        ? await tx.assignment.update({
-            where: { id: job.assignment.id },
-            data: {
-              proposalId: proposal.id,
-              carrierCompanyId: proposal.carrierCompanyId,
-              vehicleId: proposal.vehicleId,
-              driverId: proposal.driverId,
-              status: AssignmentStatus.PENDING,
-              lockedAt: null,
-            },
-          })
-        : await tx.assignment.create({
-            data: {
-              jobId: job.id,
-              proposalId: proposal.id,
-              carrierCompanyId: proposal.carrierCompanyId,
-              vehicleId: proposal.vehicleId,
-              driverId: proposal.driverId,
-              status: AssignmentStatus.PENDING,
-            },
-          });
+      // Row-level lock on Job prevents concurrent double-accept race on rescue jobs (QA-OPS-03).
+      if (typeof (tx as { $executeRaw?: unknown }).$executeRaw === 'function') {
+        await tx.$executeRaw`SELECT id FROM "Job" WHERE id = ${job.id} FOR UPDATE`;
+      }
+      let assignment;
+      if (job.assignment) {
+        const claimed = await tx.assignment.updateMany({
+          where: { id: job.assignment.id, status: AssignmentStatus.CANCELLED },
+          data: {
+            proposalId: proposal.id,
+            carrierCompanyId: proposal.carrierCompanyId,
+            vehicleId: proposal.vehicleId,
+            driverId: proposal.driverId,
+            status: AssignmentStatus.PENDING,
+            lockedAt: null,
+          },
+        });
+        if (claimed.count !== 1) {
+          throw new ConflictException('Another proposal was already accepted for this job');
+        }
+        assignment = await tx.assignment.findUniqueOrThrow({ where: { id: job.assignment.id } });
+      } else {
+        assignment = await tx.assignment.create({
+          data: {
+            jobId: job.id,
+            proposalId: proposal.id,
+            carrierCompanyId: proposal.carrierCompanyId,
+            vehicleId: proposal.vehicleId,
+            driverId: proposal.driverId,
+            status: AssignmentStatus.PENDING,
+          },
+        });
+      }
 
       await tx.proposal.update({
         where: { id: proposal.id },
@@ -911,6 +924,7 @@ export class PaymentsService {
     return {
       ...this.mapSurcharge(refreshed!),
       clientSecret: pi.clientSecret,
+      publishableKey: this.config?.get('STRIPE_PUBLISHABLE_KEY', { infer: true }) ?? '',
       stripeStatus: pi.status,
       mock: pi.mock,
     };
@@ -1172,6 +1186,46 @@ export class PaymentsService {
       customerId: user.company.stripeCustomerId!,
       paymentMethodId: user.company.stripeDefaultPaymentMethodId,
     });
+  }
+
+  /**
+   * Sync a surcharge PaymentIntent from Stripe after 3DS / PaymentElement confirmation (QA-FIN-08).
+   */
+  async syncSurchargePayment(principal: AuthenticatedPrincipal, surchargeId: string) {
+    this.ensureDatabase();
+    if (principal.role !== 'SENDER') throw new ForbiddenException('Sender required');
+    const user = await this.prisma.user.findUnique({
+      where: { id: principal.id },
+      select: { companyId: true },
+    });
+    if (!user?.companyId) throw new NotFoundException();
+
+    const surcharge = await this.prisma.surcharge.findFirst({
+      where: { id: surchargeId, job: { senderCompanyId: user.companyId } },
+      include: { paymentEvent: true },
+    });
+    if (!surcharge) throw new NotFoundException('Surcharge not found');
+    if (surcharge.status === SurchargeStatus.PAID || surcharge.status === SurchargeStatus.WAIVED) {
+      return this.mapSurcharge(surcharge);
+    }
+
+    const pe = surcharge.paymentEvent;
+    if (pe?.stripePaymentIntentId) {
+      const piStatus = await this.stripe.retrievePaymentIntentStatus(pe.stripePaymentIntentId);
+      if (piStatus === 'succeeded') {
+        await this.markSurchargePaid({
+          paymentEventId: pe.id,
+          paymentIntentId: pe.stripePaymentIntentId,
+          source: 'client_sync',
+        });
+      }
+    }
+
+    const refreshed = await this.prisma.surcharge.findUnique({
+      where: { id: surcharge.id },
+      include: { paymentEvent: true },
+    });
+    return this.mapSurcharge(refreshed!);
   }
 
   async waiveSurcharge(principal: AuthenticatedPrincipal, surchargeId: string) {
@@ -1478,7 +1532,40 @@ export class PaymentsService {
     const meta = (pe.metadata ?? {}) as { assignmentId?: string };
     const assignmentId = meta.assignmentId;
 
+    let jobCancelled = false;
     await this.prisma.$transaction(async (tx) => {
+      // Row-level lock on PaymentEvent prevents concurrent webhook + /sync double-accrual (QA-FIN-05).
+      if (typeof (tx as { $executeRaw?: unknown }).$executeRaw === 'function') {
+        await tx.$executeRaw`SELECT id FROM "PaymentEvent" WHERE id = ${pe.id} FOR UPDATE`;
+      }
+
+      const currentJob = await tx.job.findUnique({
+        where: { id: pe.jobId! },
+        select: {
+          status: true,
+          originRegionId: true,
+          originTerritoryId: true,
+          senderCompanyId: true,
+          assignment: {
+            select: {
+              id: true,
+              status: true,
+              carrierCompanyId: true,
+              carrierCompany: { select: { gstRegistered: true } },
+            },
+          },
+        },
+      });
+
+      // Do not resurrect a CANCELLED job/assignment on late webhook (QA-OPS-03).
+      if (
+        currentJob?.status === JobStatus.CANCELLED ||
+        currentJob?.assignment?.status === AssignmentStatus.CANCELLED
+      ) {
+        jobCancelled = true;
+        return;
+      }
+
       await tx.paymentEvent.update({
         where: { id: pe.id },
         data: {
@@ -1507,7 +1594,7 @@ export class PaymentsService {
         data: { status: JobStatus.ASSIGNED },
       });
 
-      // Ledger accrual (national / per-admin package from sender onboarder). Ignore VOID rows.
+      // Ledger accrual (Principal GST model — QA-FIN-02). Ignore VOID rows.
       const existingLines = await tx.settlementLine.count({
         where: {
           jobId: pe.jobId!,
@@ -1515,22 +1602,24 @@ export class PaymentsService {
         },
       });
       if (existingLines === 0) {
-        const job = await tx.job.findUnique({
-          where: { id: pe.jobId! },
-          select: {
-            originRegionId: true,
-            originTerritoryId: true,
-            senderCompanyId: true,
-            assignment: { select: { carrierCompanyId: true } },
-          },
+        const platformSettings = await tx.platformSettings?.findUnique?.({
+          where: { id: 'default' },
+          select: { gstPercent: true, cloxGstRegistered: true },
         });
+        const carrierGstRegistered = Boolean(
+          currentJob?.assignment?.carrierCompany?.gstRegistered,
+        );
         const resolved = this.revenueSplit
           ? await this.revenueSplit.resolveForJob({
               grossIncGstCents: pe.amountIncGstCents,
-              originRegionId: job?.originRegionId ?? null,
-              originTerritoryId: job?.originTerritoryId ?? null,
-              senderCompanyId: job?.senderCompanyId ?? null,
-              carrierCompanyId: job?.assignment?.carrierCompanyId ?? null,
+              grossExGstCents: pe.amountExGstCents,
+              carrierGstRegistered,
+              gstPercent: platformSettings?.gstPercent ?? 10,
+              cloxGstRegistered: platformSettings?.cloxGstRegistered ?? true,
+              originRegionId: currentJob?.originRegionId ?? null,
+              originTerritoryId: currentJob?.originTerritoryId ?? null,
+              senderCompanyId: currentJob?.senderCompanyId ?? null,
+              carrierCompanyId: currentJob?.assignment?.carrierCompanyId ?? null,
             })
           : null;
 
@@ -1588,6 +1677,13 @@ export class PaymentsService {
         }
       }
     });
+
+    if (jobCancelled) {
+      this.logger.warn(
+        `Skipping markPaidAndLock for cancelled job=${pe.jobId} pe=${pe.id} (prevented zombie resurrection)`,
+      );
+      return { skipped: true as const, jobCancelled: true as const };
+    }
 
     await this.audit.recordPlatform({
       action: AuditAction.PAYMENT_SUCCEEDED,
@@ -2143,84 +2239,150 @@ export class PaymentsService {
       throw new BadRequestException('Invalid webhook signature');
     }
 
+    // Atomic claim at entry prevents concurrent duplicate webhook deliveries (QA-FIN-05).
     const dup = await this.prisma.stripeWebhookEvent.findUnique({
       where: { stripeEventId: event.id },
     });
     if (dup) return { received: true, duplicate: true };
 
-    if (event.type === 'payment_intent.succeeded') {
-      const pi = event.data.object as {
-        id: string;
-        metadata?: Record<string, string>;
-      };
-      const paymentEventId = pi.metadata?.paymentEventId;
-      if (paymentEventId) {
-        await this.resolvePaymentIntentSucceeded({
-          paymentEventId,
-          paymentIntentId: pi.id,
-          source: 'webhook',
-        });
-      } else {
-        const pe = await this.prisma.paymentEvent.findFirst({
-          where: { stripePaymentIntentId: pi.id },
-        });
-        if (pe) {
+    let claimedWebhookEvent = false;
+    try {
+      await this.prisma.stripeWebhookEvent.create({
+        data: {
+          stripeEventId: event.id,
+          type: event.type,
+          payload: event as unknown as object,
+        },
+      });
+      claimedWebhookEvent = true;
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'P2002') {
+        return { received: true, duplicate: true };
+      }
+      throw err;
+    }
+
+    try {
+      if (event.type === 'payment_intent.succeeded') {
+        const pi = event.data.object as {
+          id: string;
+          metadata?: Record<string, string>;
+        };
+        const paymentEventId = pi.metadata?.paymentEventId;
+        if (paymentEventId) {
           await this.resolvePaymentIntentSucceeded({
-            paymentEventId: pe.id,
+            paymentEventId,
             paymentIntentId: pi.id,
             source: 'webhook',
           });
-        }
-      }
-    }
-
-    if (event.type === 'payment_intent.payment_failed') {
-      const pi = event.data.object as {
-        id: string;
-        metadata?: Record<string, string>;
-      };
-      await this.markPaymentFailed({
-        paymentEventId: pi.metadata?.paymentEventId,
-        paymentIntentId: pi.id,
-      });
-    }
-
-    if (event.type === 'account.updated') {
-      const acct = event.data.object as {
-        id?: string;
-        payouts_enabled?: boolean;
-        capabilities?: { transfers?: string };
-      };
-      if (acct.id) {
-        const company = await this.prisma.company.findFirst({
-          where: { stripeConnectAccountId: acct.id },
-          select: { id: true, stripeConnectPayoutsEnabled: true },
-        });
-        if (company) {
-          const nextEnabled = Boolean(
-            acct.payouts_enabled || acct.capabilities?.transfers === 'active',
-          );
-          if (company.stripeConnectPayoutsEnabled !== nextEnabled) {
-            await this.prisma.company.update({
-              where: { id: company.id },
-              data: { stripeConnectPayoutsEnabled: nextEnabled },
+        } else {
+          const pe = await this.prisma.paymentEvent.findFirst({
+            where: { stripePaymentIntentId: pi.id },
+          });
+          if (pe) {
+            await this.resolvePaymentIntentSucceeded({
+              paymentEventId: pe.id,
+              paymentIntentId: pi.id,
+              source: 'webhook',
             });
-            this.logger.log(
-              `Synced Connect payoutsEnabled=${nextEnabled} for company ${company.id} (${acct.id}) via account.updated webhook`,
-            );
           }
         }
       }
-    }
 
-    // Record only after successful processing so failures remain retryable.
-    await this.prisma.stripeWebhookEvent.create({
-      data: {
-        stripeEventId: event.id,
-        type: event.type,
-        payload: event as unknown as object,
-      },
-    });
+      if (event.type === 'payment_intent.payment_failed') {
+        const pi = event.data.object as {
+          id: string;
+          metadata?: Record<string, string>;
+        };
+        await this.markPaymentFailed({
+          paymentEventId: pi.metadata?.paymentEventId,
+          paymentIntentId: pi.id,
+        });
+      }
+
+      if (event.type === 'charge.dispute.created' || event.type === 'charge.dispute.updated') {
+        const disputeObj = event.data.object as {
+          id?: string;
+          payment_intent?: string;
+          amount?: number;
+          reason?: string;
+          status?: string;
+        };
+        const piId = typeof disputeObj.payment_intent === 'string' ? disputeObj.payment_intent : null;
+        const pe = piId
+          ? await this.prisma.paymentEvent.findFirst({ where: { stripePaymentIntentId: piId } })
+          : null;
+        this.logger.error(
+          `STRIPE CHARGEBACK (${event.type}) dispute=${disputeObj.id} pi=${piId} jobId=${pe?.jobId ?? 'unknown'} amount=${disputeObj.amount} reason=${disputeObj.reason}`,
+        );
+        await this.audit.recordPlatform({
+          action: AuditAction.DISPUTE_OPENED,
+          entityType: 'PaymentEvent',
+          entityId: pe?.id ?? disputeObj.id ?? event.id,
+          metadata: {
+            source: 'stripe_webhook_chargeback',
+            stripeEventType: event.type,
+            stripeDisputeId: disputeObj.id,
+            stripePaymentIntentId: piId,
+            jobId: pe?.jobId ?? null,
+            amountCents: disputeObj.amount ?? null,
+            reason: disputeObj.reason ?? null,
+          },
+        });
+      }
+
+      if (event.type === 'charge.refunded' || event.type === 'transfer.reversed') {
+        const obj = event.data.object as { id?: string; payment_intent?: string; amount_refunded?: number; amount_reversed?: number };
+        await this.audit.recordPlatform({
+          action: AuditAction.PAYMENT_REFUND_CREATED,
+          entityType: 'StripeEvent',
+          entityId: obj.id ?? event.id,
+          metadata: {
+            source: 'stripe_webhook',
+            stripeEventType: event.type,
+            stripeObjectId: obj.id ?? null,
+            paymentIntentId: typeof obj.payment_intent === 'string' ? obj.payment_intent : null,
+            amountRefundedCents: obj.amount_refunded ?? obj.amount_reversed ?? null,
+          },
+        });
+      }
+
+      if (event.type === 'account.updated') {
+        const acct = event.data.object as {
+          id?: string;
+          payouts_enabled?: boolean;
+          capabilities?: { transfers?: string };
+        };
+        if (acct.id) {
+          const company = await this.prisma.company.findFirst({
+            where: { stripeConnectAccountId: acct.id },
+            select: { id: true, stripeConnectPayoutsEnabled: true },
+          });
+          if (company) {
+            const nextEnabled = Boolean(
+              acct.payouts_enabled || acct.capabilities?.transfers === 'active',
+            );
+            if (company.stripeConnectPayoutsEnabled !== nextEnabled) {
+              await this.prisma.company.update({
+                where: { id: company.id },
+                data: { stripeConnectPayoutsEnabled: nextEnabled },
+              });
+              this.logger.log(
+                `Synced Connect payoutsEnabled=${nextEnabled} for company ${company.id} (${acct.id}) via account.updated webhook`,
+              );
+            }
+          }
+        }
+      }
+    } catch (err) {
+      // Release claim on transient failure so Stripe retries succeed.
+      if (claimedWebhookEvent) {
+        await this.prisma.stripeWebhookEvent
+          .delete({ where: { stripeEventId: event.id } })
+          .catch(() => undefined);
+      }
+      throw err;
+    }
 
     return { received: true };
   }
@@ -2473,6 +2635,16 @@ export class PaymentsService {
       throw new BadRequestException('Prior charge missing PaymentIntent id');
     }
 
+    // Never silently settle Carrier 2 on a mismatched prior charge amount (QA-OPS-04).
+    if (proposal.amountIncGstCents !== priorCharge.amountIncGstCents) {
+      throw new BadRequestException({
+        code: 'RESCUE_PRICE_MISMATCH',
+        message: `Rescue bid (${proposal.amountIncGstCents}c) differs from prior held charge (${priorCharge.amountIncGstCents}c). Refund prior charge and create a fresh charge for the new bid.`,
+        proposalAmountIncGstCents: proposal.amountIncGstCents,
+        priorChargeAmountIncGstCents: priorCharge.amountIncGstCents,
+      });
+    }
+
     const created = await this.prisma.$transaction(async (tx) => {
       const existingAssignment = await tx.assignment.findUnique({ where: { jobId } });
       const assignment = existingAssignment
@@ -2677,8 +2849,13 @@ export class PaymentsService {
       throw new BadRequestException('No succeeded charge to refund');
     }
 
-    // Reverse carrier payout first if already transferred.
-    await this.adjustForMarketplaceRelease(jobId).catch(() => undefined);
+    // Reverse carrier payout first if already transferred. Never swallow failure (QA-FIN-04).
+    const reversalResult = await this.adjustForMarketplaceRelease(jobId);
+    if (reversalResult && 'reversalFailed' in reversalResult && reversalResult.reversalFailed) {
+      throw new BadRequestException(
+        'Cannot refund sender: carrier transfer reversal failed. Escalate to Super Admin finance.',
+      );
+    }
 
     const idempotencyKey = `refund:${jobId}:${pe.id}`;
     const existingRefund = await this.prisma.paymentEvent.findFirst({
@@ -2697,34 +2874,143 @@ export class PaymentsService {
       paymentIntentId: pe.stripePaymentIntentId,
       idempotencyKey,
     });
-    await this.prisma.paymentEvent.create({
-      data: {
-        jobId,
-        type: PaymentEventType.REFUND,
-        status: PaymentEventStatus.SUCCEEDED,
-        amountExGstCents: pe.amountExGstCents,
-        amountGstCents: pe.amountGstCents,
-        amountIncGstCents: pe.amountIncGstCents,
-        currency: pe.currency,
-        stripeRefundId: refund.id,
-        stripePaymentIntentId: pe.stripePaymentIntentId,
-        idempotencyKey,
-        metadata: { source: 'refund_api', mock: refund.mock },
-      },
-    });
-    await this.prisma.settlementLine.updateMany({
+
+    // Also refund any paid surcharges on this job (QA-FIN-04).
+    const paidSurchargeEvents = await this.prisma.paymentEvent.findMany({
       where: {
         jobId,
-        status: {
-          in: [
-            SettlementLineStatus.ACCRUED,
-            SettlementLineStatus.PAYABLE,
-            SettlementLineStatus.PAID,
-          ],
-        },
+        type: PaymentEventType.SURCHARGE,
+        status: PaymentEventStatus.SUCCEEDED,
+        stripePaymentIntentId: { not: null },
       },
-      data: { status: SettlementLineStatus.VOID },
     });
+    for (const spe of paidSurchargeEvents) {
+      if (!spe.stripePaymentIntentId) continue;
+      const surchargeRefundKey = `refund-surcharge:${jobId}:${spe.id}`;
+      const existingSurchargeRefund = await this.prisma.paymentEvent.findFirst({
+        where: { jobId, type: PaymentEventType.REFUND, idempotencyKey: surchargeRefundKey },
+      });
+      if (!existingSurchargeRefund) {
+        const sRefund = await this.stripe.createRefundStub({
+          paymentIntentId: spe.stripePaymentIntentId,
+          idempotencyKey: surchargeRefundKey,
+        });
+        await this.prisma.paymentEvent.create({
+          data: {
+            jobId,
+            type: PaymentEventType.REFUND,
+            status: PaymentEventStatus.SUCCEEDED,
+            amountExGstCents: spe.amountExGstCents,
+            amountGstCents: spe.amountGstCents,
+            amountIncGstCents: spe.amountIncGstCents,
+            currency: spe.currency,
+            stripeRefundId: sRefund.id,
+            stripePaymentIntentId: spe.stripePaymentIntentId,
+            idempotencyKey: surchargeRefundKey,
+            metadata: { source: 'refund_api_surcharge', mock: sRefund.mock },
+          },
+        });
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.paymentEvent.create({
+        data: {
+          jobId,
+          type: PaymentEventType.REFUND,
+          status: PaymentEventStatus.SUCCEEDED,
+          amountExGstCents: pe.amountExGstCents,
+          amountGstCents: pe.amountGstCents,
+          amountIncGstCents: pe.amountIncGstCents,
+          currency: pe.currency,
+          stripeRefundId: refund.id,
+          stripePaymentIntentId: pe.stripePaymentIntentId,
+          idempotencyKey,
+          metadata: { source: 'refund_api', mock: refund.mock },
+        },
+      });
+
+      // Void ONLY unpaid lines; preserve immutable PAID history and append negative clawbacks for paid admin lines (QA-FIN-04).
+      await tx.settlementLine.updateMany({
+        where: {
+          jobId,
+          status: { in: [SettlementLineStatus.ACCRUED, SettlementLineStatus.PAYABLE] },
+        },
+        data: { status: SettlementLineStatus.VOID },
+      });
+
+      const paidAdminLines = await tx.settlementLine.findMany({
+        where: {
+          jobId,
+          status: SettlementLineStatus.PAID,
+          recipientType: {
+            in: [SettlementRecipientType.STATE_MASTER, SettlementRecipientType.LOCAL_BDE],
+          },
+          amountCents: { gt: 0 },
+        },
+      });
+      if (paidAdminLines.length > 0) {
+        await tx.settlementLine.createMany({
+          data: paidAdminLines.map((line) => ({
+            jobId,
+            recipientType: line.recipientType,
+            sharePercent: line.sharePercent,
+            amountCents: -line.amountCents,
+            currency: line.currency,
+            status: SettlementLineStatus.ACCRUED,
+            regionId: line.regionId,
+            territoryId: line.territoryId,
+            policyVersionId: line.policyVersionId,
+            adminPackageId: line.adminPackageId,
+            adminUserId: line.adminUserId,
+          })),
+        });
+      }
+
+      // Atomically cancel active Job, Assignment, and Trip so refunded loads cannot be picked up (QA-FIN-04).
+      if (job.status !== JobStatus.COMPLETED && job.status !== JobStatus.CANCELLED) {
+        await tx.job.update({
+          where: { id: jobId },
+          data: { status: JobStatus.CANCELLED },
+        });
+      }
+      await tx.assignment.updateMany({
+        where: {
+          jobId,
+          status: { notIn: [AssignmentStatus.COMPLETED, AssignmentStatus.CANCELLED] },
+        },
+        data: { status: AssignmentStatus.CANCELLED },
+      });
+      if (job.trip && job.trip.status !== TripStatus.COMPLETED && job.trip.status !== TripStatus.CANCELLED) {
+        await tx.trip.update({
+          where: { id: job.trip.id },
+          data: { status: TripStatus.CANCELLED },
+        });
+      }
+    });
+
+    // Auto-issue ATO Adjustment Notes if sequential invoices were already issued (QA-FIN-04).
+    if (this.financialDocs) {
+      try {
+        const carrierLine = await this.prisma.settlementLine.findFirst({
+          where: { jobId, recipientType: SettlementRecipientType.CARRIER },
+          select: { amountCents: true },
+          orderBy: { createdAt: 'asc' },
+        });
+        await this.financialDocs.issueAdjustmentNotesForJob({
+          jobId,
+          reason: 'Full job refund',
+          deltaSenderExGstCents: -pe.amountExGstCents,
+          deltaCarrierExGstCents: -(carrierLine?.amountCents ?? 0),
+          actorAdminId: principal.id,
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Adjustment notes skipped on refund job=${jobId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     await this.audit.recordPlatform({
       action: AuditAction.PAYMENT_REFUND_CREATED,
       actorUserId: principal.kind === 'user' ? principal.id : undefined,
@@ -2736,9 +3022,99 @@ export class PaymentsService {
     return {
       success: true,
       refundId: refund.id,
-      message: 'Fare refunded to sender; settlement lines voided',
+      message: 'Fare refunded to sender; active job cancelled and settlement ledger adjusted',
       mock: refund.mock,
     };
+  }
+
+  /**
+   * Refund an already-PAID surcharge (used by DisputesService on FAVOR_SENDER / WAIVE_SURCHARGE — QA-FIN-06).
+   */
+  async refundSurcharge(principal: AuthenticatedPrincipal, surchargeId: string) {
+    this.ensureDatabase();
+    const surcharge = await this.prisma.surcharge.findUnique({
+      where: { id: surchargeId },
+    });
+    if (!surcharge) {
+      throw new NotFoundException('Surcharge not found');
+    }
+    if (surcharge.status !== SurchargeStatus.PAID) {
+      return this.waiveSurcharge(principal, surchargeId);
+    }
+
+    const pe = surcharge.paymentEventId
+      ? await this.prisma.paymentEvent.findUnique({ where: { id: surcharge.paymentEventId } })
+      : null;
+
+    let refundId: string | null = null;
+    if (pe?.stripePaymentIntentId) {
+      const idempotencyKey = `refund-surcharge:${surcharge.jobId}:${pe.id}`;
+      const existing = await this.prisma.paymentEvent.findFirst({
+        where: { jobId: surcharge.jobId, type: PaymentEventType.REFUND, idempotencyKey },
+      });
+      if (existing?.stripeRefundId) {
+        refundId = existing.stripeRefundId;
+      } else {
+        const refund = await this.stripe.createRefundStub({
+          paymentIntentId: pe.stripePaymentIntentId,
+          idempotencyKey,
+        });
+        refundId = refund.id;
+        await this.prisma.paymentEvent.create({
+          data: {
+            jobId: surcharge.jobId,
+            type: PaymentEventType.REFUND,
+            status: PaymentEventStatus.SUCCEEDED,
+            amountExGstCents: pe.amountExGstCents,
+            amountGstCents: pe.amountGstCents,
+            amountIncGstCents: pe.amountIncGstCents,
+            currency: pe.currency,
+            stripeRefundId: refund.id,
+            stripePaymentIntentId: pe.stripePaymentIntentId,
+            idempotencyKey,
+            metadata: { source: 'dispute_surcharge_refund', surchargeId, mock: refund.mock },
+          },
+        });
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.surcharge.update({
+        where: { id: surchargeId },
+        data: {
+          status: SurchargeStatus.WAIVED,
+          waivedAt: new Date(),
+          waivedByAdminId: principal.id,
+        },
+      });
+      // Void unpaid carrier surcharge line or append negative clawback if already paid.
+      const unpaidCarrierLine = await tx.settlementLine.findFirst({
+        where: {
+          jobId: surcharge.jobId,
+          recipientType: SettlementRecipientType.CARRIER,
+          amountCents: surcharge.amountIncGstCents,
+          status: { in: [SettlementLineStatus.ACCRUED, SettlementLineStatus.PAYABLE] },
+        },
+      });
+      if (unpaidCarrierLine) {
+        await tx.settlementLine.update({
+          where: { id: unpaidCarrierLine.id },
+          data: { status: SettlementLineStatus.VOID },
+        });
+      } else {
+        await tx.settlementLine.create({
+          data: {
+            jobId: surcharge.jobId,
+            recipientType: SettlementRecipientType.CARRIER,
+            sharePercent: 100,
+            amountCents: -surcharge.amountIncGstCents,
+            status: SettlementLineStatus.ACCRUED,
+          },
+        });
+      }
+    });
+
+    return { waived: true, refunded: true, refundId };
   }
 
   /**
@@ -3003,6 +3379,45 @@ export class PaymentsService {
       return { transferred: false, reason: 'clearing_hold' };
     }
 
+    // Escrow hold gate: block payout whenever any Dispute or TripException is open (QA-FIN-03).
+    if (typeof this.prisma.dispute?.count === 'function') {
+      const openDisputes = await this.prisma.dispute.count({
+        where: {
+          jobId,
+          status: {
+            in: [
+              DisputeStatus.OPEN_TRIAGE,
+              DisputeStatus.TRIAGED,
+              DisputeStatus.ESCALATED_STATE,
+              DisputeStatus.ESCALATED_SUPER,
+            ],
+          },
+        },
+      });
+      if (openDisputes > 0) {
+        return { transferred: false, reason: 'open_dispute_hold' };
+      }
+    }
+    if (typeof this.prisma.tripException?.count === 'function') {
+      const openExceptions = await this.prisma.tripException.count({
+        where: {
+          jobId,
+          status: {
+            in: [
+              TripExceptionStatus.OPEN,
+              TripExceptionStatus.AWAITING_CARRIER,
+              TripExceptionStatus.AWAITING_SENDER_APPROVAL,
+              TripExceptionStatus.REASSIGN_IN_PROGRESS,
+              TripExceptionStatus.ESCALATED,
+            ],
+          },
+        },
+      });
+      if (openExceptions > 0) {
+        return { transferred: false, reason: 'open_exception_hold' };
+      }
+    }
+
     const carrierLines = await this.prisma.settlementLine.findMany({
       where: {
         jobId,
@@ -3030,7 +3445,9 @@ export class PaymentsService {
     }
 
     const lineIds = carrierLines.map((l) => l.id).sort();
-    const idempotencyKey = `carrier-transfer:${jobId}:${lineIds.join(',')}`;
+    // Deterministic hashed key (never exceeds Stripe's 255-char Idempotency-Key limit — QA-FIN-03).
+    const lineHash = hashValue(lineIds.join(',')).slice(0, 32);
+    const idempotencyKey = `carrier-transfer:${jobId}:${lineHash}`;
     const currency = carrierLines[0]?.currency ?? 'AUD';
 
     const existingTransfer = await this.prisma.paymentEvent.findFirst({
@@ -3128,19 +3545,25 @@ export class PaymentsService {
       };
     }
 
+    const transferGstSplit = carrierCo.gstRegistered
+      ? splitIncGst(amountCents)
+      : { amountExGstCents: amountCents, amountGstCents: 0, amountIncGstCents: amountCents };
+
     await this.prisma.$transaction(async (tx) => {
       await tx.paymentEvent.create({
         data: {
           jobId,
           type: PaymentEventType.TRANSFER,
           status: PaymentEventStatus.SUCCEEDED,
-          amountExGstCents: amountCents,
-          amountGstCents: 0,
+          amountExGstCents: transferGstSplit.amountExGstCents,
+          amountGstCents: transferGstSplit.amountGstCents,
           amountIncGstCents: amountCents,
           currency,
           stripeTransferId: transfer.id,
           idempotencyKey,
           metadata: {
+            recipientType: SettlementRecipientType.CARRIER,
+            companyId: assignment.carrierCompany.id,
             settlementLineIds: lineIds,
             destination: dest,
             mock: transfer.mock,
@@ -3148,7 +3571,7 @@ export class PaymentsService {
         },
       });
       await tx.settlementLine.updateMany({
-        where: { id: { in: lineIds } },
+        where: { id: { in: lineIds }, status: { not: SettlementLineStatus.PAID } },
         data: { status: SettlementLineStatus.PAID, paidAt: new Date() },
       });
     });

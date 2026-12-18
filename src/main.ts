@@ -16,6 +16,11 @@ async function bootstrap() {
   const config = app.get(ConfigService<AppEnv, true>);
   const logger = app.get(Logger);
 
+  app.disable('x-powered-by');
+  if (config.get('NODE_ENV', { infer: true }) === 'production') {
+    app.set('trust proxy', 1);
+  }
+
   // Default Nest/Express JSON limit is ~100kb — too small for POD photo data URLs.
   app.useBodyParser('json', { limit: '12mb' });
   app.useBodyParser('urlencoded', { limit: '12mb', extended: true });

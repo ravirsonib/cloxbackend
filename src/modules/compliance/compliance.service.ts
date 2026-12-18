@@ -118,6 +118,39 @@ export class ComplianceService {
     });
   }
 
+  /**
+   * Scoped ABR verification (closes cross-tenant IDOR QA-SEC-01):
+   * - TRANSPORT_COMPANY: can only verify its own company (and stored ABN if already set).
+   * - STATE_MASTER / LOCAL_BDE: must pass assertCompanyMember (region / book-of-business).
+   * - SUPER_ADMIN: can verify any company.
+   * - Without companyId: read-only ABR lookup only.
+   */
+  async verifyCompanyAbn(
+    principal: AuthenticatedPrincipal,
+    params: { abn: string; companyId?: string },
+  ) {
+    if (!params.companyId) {
+      return this.abr.lookupAbn(params.abn);
+    }
+
+    this.ensureDatabase();
+    const company = await this.assertCompanyMember(principal, params.companyId);
+
+    if (principal.kind === 'user' && company.abn) {
+      const submittedDigits = params.abn.replace(/\D/g, '');
+      const registeredDigits = company.abn.replace(/\D/g, '');
+      if (submittedDigits && registeredDigits && submittedDigits !== registeredDigits) {
+        throw new ForbiddenException('ABN does not match your registered company ABN');
+      }
+    }
+
+    return this.abr.verifyAndRecordCompanyAbn({
+      companyId: company.id,
+      abn: params.abn,
+      trigger: 'MANUAL',
+    });
+  }
+
   private assertCanDecide(principal: AuthenticatedPrincipal) {
     this.scope.assertAdmin(principal);
     if (principal.role === AdminRole.LOCAL_BDE) {

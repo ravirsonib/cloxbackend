@@ -429,9 +429,17 @@ export class TripsService {
     const gpsKm = await this.gpsPathDistanceKm(params.tripId);
     const odoDelta =
       startKm != null ? params.odometerEndKm - startKm : null;
+    const tripRoute = await this.prisma.trip.findUnique({
+      where: { id: params.tripId },
+      select: { job: { select: { routeDistanceKm: true } } },
+    });
+    const plannedRouteKm = tripRoute?.job?.routeDistanceKm ?? 0;
     let discrepancy = false;
     if (odoDelta != null && gpsKm >= 1) {
       discrepancy = Math.abs(odoDelta - gpsKm) / gpsKm > 0.1;
+    } else if (odoDelta != null && gpsKm < 1 && plannedRouteKm >= 5) {
+      // Flag missing GPS telemetry on multi-km routes so turning off GPS cannot bypass audit (QA-OPS-06).
+      discrepancy = true;
     }
     await this.prisma.trip.update({
       where: { id: params.tripId },
@@ -1575,9 +1583,19 @@ export class TripsService {
       throw new BadRequestException('Trip already started');
     }
 
-    // CoR mass limit: never allow departing if actual load mass exceeds the assigned vehicle's legal payload.
-    const vehicleMaxPayloadKg =
-      (trip.assignment.vehicle as { maxPayloadKg?: number | null } | null)?.maxPayloadKg ?? null;
+    // CoR mass limit: derive legal payload from explicit maxPayloadKg or (gvmKg - tareKg) (QA-OPS-08).
+    const vehicleMass = trip.assignment.vehicle as {
+      maxPayloadKg?: number | null;
+      gvmKg?: number | null;
+      tareKg?: number | null;
+    } | null;
+    const derivedPayloadKg =
+      vehicleMass?.gvmKg != null &&
+      vehicleMass?.tareKg != null &&
+      vehicleMass.gvmKg > vehicleMass.tareKg
+        ? vehicleMass.gvmKg - vehicleMass.tareKg
+        : null;
+    const vehicleMaxPayloadKg = vehicleMass?.maxPayloadKg ?? derivedPayloadKg;
     if (
       vehicleMaxPayloadKg != null &&
       vehicleMaxPayloadKg > 0 &&
@@ -1720,6 +1738,21 @@ export class TripsService {
     if (trip.assignment.status !== AssignmentStatus.LOCKED) {
       throw new ForbiddenException({ message: 'Payment required', code: 'TRIP_NOT_PAID' });
     }
+    if (trip.status === TripStatus.BREAKDOWN || trip.status === TripStatus.CANCELLED) {
+      throw new ConflictException({
+        message: `Cannot start a trip in ${trip.status} status`,
+        code: 'TRIP_BLOCKED_STATUS',
+      });
+    }
+    if (
+      (trip.job as { requiresSiteInduction?: boolean }).requiresSiteInduction &&
+      !trip.driverInductionConfirmedAt
+    ) {
+      throw new ForbiddenException({
+        message: 'Mandatory site induction must be confirmed before starting this trip',
+        code: 'SITE_INDUCTION_REQUIRED',
+      });
+    }
     if (!trip.safetyPassedAt || trip.safetyFailedAt) {
       throw new ForbiddenException({ message: 'Safety gate not passed', code: 'SAFETY_REQUIRED' });
     }
@@ -1749,6 +1782,7 @@ export class TripsService {
           driver: user.driver!,
           vehicleId: trip.assignment.vehicleId,
           vehicleClass: vehicle.vehicleClass,
+          companyId: trip.assignment.carrierCompanyId,
         },
         'forbidden',
       );
@@ -1759,6 +1793,7 @@ export class TripsService {
           driver: user.driver!,
           vehicleId: null,
           vehicleClass: trip.assignment.vehicle?.vehicleClass ?? null,
+          companyId: trip.assignment.carrierCompanyId,
         },
         'forbidden',
       );
@@ -2040,8 +2075,12 @@ export class TripsService {
         entered = Boolean(progress.enteredAt);
       }
 
-      if (progress.enteredAt && progress.freeWaitEndsAt) {
-        waitOverage = waitOverageMinutes(progress.freeWaitEndsAt, now);
+      // Exempt HOURLY jobs from WAITING detention surcharges to prevent double-billing (QA-OPS-06).
+      const isHourlyJob =
+        (trip.job as { pricingModel?: string }).pricingModel === 'HOURLY';
+      if (!isHourlyJob && progress.enteredAt && progress.freeWaitEndsAt) {
+        // Cap per-stop detention overage at 360 min (6h) to prevent runaway unbounded charges.
+        waitOverage = Math.min(360, waitOverageMinutes(progress.freeWaitEndsAt, now));
         if (waitOverage !== progress.waitOverageMinutes) {
           progress = await this.prisma.tripStopProgress.update({
             where: { id: progress.id },
@@ -2364,15 +2403,21 @@ export class TripsService {
     const firstArrive = trip.job.stops
       .map((s) => byStop.get(s.id)?.enteredAt)
       .find((d): d is Date => Boolean(d));
-    const lastArrive = [...trip.job.stops]
+    const lastStopProgress = [...trip.job.stops]
       .reverse()
-      .map((s) => byStop.get(s.id)?.enteredAt)
-      .find((d): d is Date => Boolean(d));
+      .map((s) => byStop.get(s.id))
+      .find((p) => Boolean(p?.exitedAt || p?.enteredAt));
+    // Measure hourly engagement through final departure / completion (not just arrival — QA-OPS-06).
+    const finalEnd =
+      lastStopProgress?.exitedAt ??
+      trip.completedAt ??
+      lastStopProgress?.enteredAt ??
+      null;
     let actualHours: number | null = null;
-    if (firstArrive && lastArrive) {
+    if (firstArrive && finalEnd) {
       actualHours = Math.max(
         0,
-        (lastArrive.getTime() - firstArrive.getTime()) / (1000 * 60 * 60),
+        (finalEnd.getTime() - firstArrive.getTime()) / (1000 * 60 * 60),
       );
     }
     const billedHours = Math.max(4, trip.job.billableHours ?? actualHours ?? 4);
@@ -2410,7 +2455,7 @@ export class TripsService {
 
     const driverId = trip.assignment?.driver?.id;
     const windowStart = trip.startedAt ?? firstArrive;
-    const windowEnd = trip.completedAt ?? lastArrive ?? new Date();
+    const windowEnd = trip.completedAt ?? finalEnd ?? new Date();
     const breakTableRows: string[][] = [];
     let totalWorkLabel = '-';
     let totalRestLabel = '-';
@@ -3135,12 +3180,23 @@ export class TripsService {
     // Issue sequential immutable FinancialDocuments (CLX-INV + CLX-RCTI / CLX-PAY — Spec §4)
     if (this.financialDocs) {
       try {
+        const carrierLine = await this.prisma.settlementLine.findFirst({
+          where: {
+            jobId: trip.jobId,
+            recipientType: 'CARRIER',
+            status: { not: 'VOID' },
+            sharePercent: { not: null },
+          },
+          select: { sharePercent: true },
+          orderBy: { createdAt: 'asc' },
+        });
         await this.financialDocs.issueJobCompletionDocuments({
           jobId: trip.jobId,
           tripId: trip.id,
           freightExGstCents:
             freightBase.amountExGstCents + freightFee.amountExGstCents,
           surchargesExGstCents: surchargeEx,
+          carrierPercent: carrierLine?.sharePercent ?? undefined,
           jobCompletedAt: trip.completedAt ?? new Date(),
         });
       } catch (err) {
@@ -3238,9 +3294,13 @@ export class TripsService {
         code: 'TRIP_NOT_STARTED',
       });
     }
-    if (trip.status === TripStatus.COMPLETED || trip.status === TripStatus.CANCELLED) {
+    if (
+      trip.status === TripStatus.COMPLETED ||
+      trip.status === TripStatus.CANCELLED ||
+      trip.status === TripStatus.BREAKDOWN
+    ) {
       throw new ConflictException({
-        message: 'Location ingest is closed for completed or cancelled trips',
+        message: `Location ingest is closed while trip is ${trip.status}`,
         code: 'TRIP_ALREADY_TERMINAL',
       });
     }
@@ -3318,11 +3378,18 @@ export class TripsService {
       },
     });
 
-    const geofence = await this.evaluateGeofence(
-      trip.id,
-      { lat: input.lat, lng: input.lng },
-      user.id,
-    );
+    // Quarantine impossible-speed GPS spoofing samples from advancing geofence state (QA-OPS-02).
+    const geofence = gpsAnomaly
+      ? {
+          quarantined: true,
+          reason: 'IMPOSSIBLE_SPEED',
+          tripCompleted: false,
+        }
+      : await this.evaluateGeofence(
+          trip.id,
+          { lat: input.lat, lng: input.lng },
+          user.id,
+        );
 
     // Never await mail here — SMTP latency must not delay mock/real location → POD.
     void this.maybeAutoNotifyApproaching(
@@ -4350,10 +4417,19 @@ export class TripsService {
     if (progress.podStatus === 'FINALIZED') {
       throw new BadRequestException('POD already finalized');
     }
+    if (!progress.arrivalRecorded) {
+      throw new ForbiddenException({
+        message: 'Arrival at drop-off stop must be recorded before capturing POD signature',
+        code: 'DROPOFF_ARRIVAL_REQUIRED',
+      });
+    }
 
     const { mime, buffer } = parseDataUrl(input.signatureDataUrl);
     if (!mime.startsWith('image/')) {
       throw new BadRequestException('Signature must be an image');
+    }
+    if (buffer.length < 256) {
+      throw new BadRequestException('Signature image is too small or blank');
     }
     const ext = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : 'png';
     const artifact = await writeTripArtifact({
@@ -4400,6 +4476,7 @@ export class TripsService {
     this.ensureDatabase();
     const user = await this.requireDriver(principal);
     const trip = await this.loadTripForDriver(user.driver!.id, tripId);
+    if (!trip.startedAt) throw new BadRequestException('Trip not started');
     await this.assertReadyForPod(trip.id);
     const stop = (trip.job.stops ?? []).find((s) => s.id === input.jobStopId);
     if (!stop || stop.stopType !== 'DROPOFF') {
@@ -4409,10 +4486,19 @@ export class TripsService {
     if (progress.podStatus === 'FINALIZED') {
       throw new BadRequestException('POD already finalized');
     }
+    if (!progress.arrivalRecorded) {
+      throw new ForbiddenException({
+        message: 'Arrival at drop-off stop must be recorded before uploading POD photos',
+        code: 'DROPOFF_ARRIVAL_REQUIRED',
+      });
+    }
 
     const { mime, buffer } = parseDataUrl(input.photoDataUrl);
     if (!mime.startsWith('image/')) {
       throw new BadRequestException('Photo must be an image');
+    }
+    if (buffer.length < 256) {
+      throw new BadRequestException('Photo image is too small or invalid');
     }
     const ext = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : 'png';
     const artifact = await writeTripArtifact({
@@ -4443,6 +4529,7 @@ export class TripsService {
     this.ensureDatabase();
     const user = await this.requireDriver(principal);
     const trip = await this.loadTripForDriver(user.driver!.id, tripId);
+    if (!trip.startedAt) throw new BadRequestException('Trip not started');
     const stop = (trip.job.stops ?? []).find((s) => s.id === input.jobStopId);
     if (!stop || stop.stopType !== 'DROPOFF') {
       throw new BadRequestException('Finalize only applies to dropoff stops');
@@ -4452,6 +4539,12 @@ export class TripsService {
       // Recover stuck trips where POD was saved but completion was gated.
       await this.completeTripIfReady(trip.id, user.id);
       return this.getDriverTrip(principal, tripId);
+    }
+    if (!progress.arrivalRecorded) {
+      throw new ForbiddenException({
+        message: 'Arrival at drop-off stop must be recorded before finalizing POD',
+        code: 'DROPOFF_ARRIVAL_REQUIRED',
+      });
     }
     await this.assertReadyForPod(trip.id);
     if (!progress.signedAt || !progress.signerName || !progress.signatureStorageKey) {

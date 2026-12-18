@@ -404,7 +404,7 @@ export class AtoReportingService {
 
     // Spec §9.3: Base strictly on PAYMENTS MADE in the period (payment date), not job date.
     // Includes CARRIER_TRANSFER (positive) and TRANSFER_REVERSAL (negative) so totals net cleanly.
-    const paymentEvents = await this.prisma.paymentEvent.findMany({
+    const rawPaymentEvents = await this.prisma.paymentEvent.findMany({
       where: {
         type: {
           in: [PaymentEventType.TRANSFER, PaymentEventType.TRANSFER_REVERSAL],
@@ -440,6 +440,16 @@ export class AtoReportingService {
         },
       },
       orderBy: { createdAt: 'asc' },
+    });
+
+    // Filter strictly to CARRIER transfers (QA-FIN-10): never sum STATE_MASTER/LOCAL_BDE
+    // commission payouts into a carrier's TPAR/SERR reported gross income.
+    const paymentEvents = rawPaymentEvents.filter((pe) => {
+      const meta = (pe.metadata ?? {}) as { recipientType?: string };
+      if (meta.recipientType && meta.recipientType !== 'CARRIER') {
+        return false;
+      }
+      return true;
     });
 
     // Fetch carrier financial documents for paid jobs to look up exact document numbers & GST split

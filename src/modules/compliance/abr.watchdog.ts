@@ -6,7 +6,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { CompanyType } from '@prisma/client';
+import { CompanyStatus, CompanyType } from '@prisma/client';
 import type { AppEnv } from '../../config/env.validation';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
@@ -107,6 +107,15 @@ export class AbrWatchdog implements OnModuleInit, OnModuleDestroy {
 
       if (res.abnCancelled) {
         summary.cancelled += 1;
+        // Auto-suspend company on cancelled ABN (QA-CMP-05: never leave cancelled-ABN carrier bidding).
+        await this.prisma.company.update({
+          where: { id: c.id },
+          data: {
+            status: CompanyStatus.SUSPENDED,
+            suspendedReason: 'ABR ABN cancelled',
+            suspendedAt: new Date(),
+          },
+        });
         await this.audit?.recordPlatform({
           action: AuditAction.CARRIER_PROFILE_UPDATED,
           entityType: 'Company',
@@ -114,7 +123,7 @@ export class AbrWatchdog implements OnModuleInit, OnModuleDestroy {
           metadata: {
             event: 'ABR_ABN_CANCELLED',
             abn: c.abn,
-            actionRequired: 'Pause bidding and hold payouts for admin review',
+            actionTaken: 'COMPANY_SUSPENDED',
           },
         });
       }

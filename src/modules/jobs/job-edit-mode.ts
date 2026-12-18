@@ -63,8 +63,8 @@ export function resolveJobEditMode(job: {
     const assignment = job.assignment ?? null;
     if (!assignment || assignment.status === AssignmentStatus.PENDING) {
       return {
-        mode: 'FULL',
-        reason: 'Job can be fully edited until payment is confirmed',
+        mode: 'NONE',
+        reason: 'Job cannot be edited while a bid acceptance and payment are in progress',
       };
     }
     if (assignment.status === AssignmentStatus.LOCKED) {

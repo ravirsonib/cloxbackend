@@ -1,13 +1,18 @@
 import { randomInt } from 'crypto';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   NotFoundException,
+  Optional,
+  forwardRef,
 } from '@nestjs/common';
 import { Prisma, SurchargeStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { PaymentsService } from '../payments/payments.service';
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import {
   AdminRole,
@@ -29,6 +34,9 @@ export class DisputesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Optional()
+    @Inject(forwardRef(() => PaymentsService))
+    private readonly payments?: PaymentsService,
   ) {}
 
   /**
@@ -87,6 +95,30 @@ export class DisputesService {
       disputeNumber = `D-${Date.now().toString().slice(-5)}${randomInt(10, 99)}`;
     }
 
+    // Prevent duplicate open disputes on the same job/surcharge (QA-FIN-06).
+    if (typeof this.prisma.dispute?.findFirst === 'function') {
+      const existingOpen = await this.prisma.dispute.findFirst({
+        where: {
+          jobId: job.id,
+          surchargeId: input.surchargeId ?? null,
+          status: {
+            in: [
+              DisputeStatus.OPEN_TRIAGE,
+              DisputeStatus.TRIAGED,
+              DisputeStatus.ESCALATED_STATE,
+              DisputeStatus.ESCALATED_SUPER,
+            ],
+          },
+        },
+        select: { id: true, disputeNumber: true },
+      });
+      if (existingOpen) {
+        throw new ConflictException(
+          `An open dispute (${existingOpen.disputeNumber}) already exists for this item`,
+        );
+      }
+    }
+
     const disputedAmountCents =
       input.disputedAmountCents ?? surcharge?.amountIncGstCents ?? null;
 
@@ -128,7 +160,8 @@ export class DisputesService {
         },
       });
 
-      if (input.surchargeId) {
+      // Never overwrite an already-PAID surcharge to DISPUTED (QA-FIN-06).
+      if (input.surchargeId && surcharge?.status !== SurchargeStatus.PAID) {
         await tx.surcharge.update({
           where: { id: input.surchargeId },
           data: { status: SurchargeStatus.DISPUTED },
@@ -467,6 +500,23 @@ export class DisputesService {
       );
     }
 
+    let financialResult: Record<string, unknown> | undefined;
+
+    // Execute real payment / surcharge financial actions before marking dispute RESOLVED (QA-FIN-06).
+    if (dispute.surchargeId) {
+      const currentSurcharge = dispute.surcharge;
+      if (input.financialAdjustment === 'WAIVE_SURCHARGE' || input.ruling === DisputeRuling.FAVOR_SENDER) {
+        if (this.payments) {
+          financialResult =
+            currentSurcharge?.status === SurchargeStatus.PAID
+              ? await this.payments.refundSurcharge(principal, dispute.surchargeId)
+              : await this.payments.waiveSurcharge(principal, dispute.surchargeId);
+        }
+      }
+    } else if (input.financialAdjustment === 'REFUND_SENDER' && this.payments) {
+      financialResult = await this.payments.refundStub(principal, dispute.jobId);
+    }
+
     const updated = await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       const res = await tx.dispute.update({
         where: { id },
@@ -481,9 +531,14 @@ export class DisputesService {
         },
       });
 
-      // Execute financial adjustment hooks
+      // Fallback surcharge state sync when PaymentsService is not injected (unit tests) or FAVOR_CARRIER on unpaid surcharge.
       if (dispute.surchargeId) {
-        if (input.financialAdjustment === 'WAIVE_SURCHARGE' || input.ruling === DisputeRuling.FAVOR_SENDER) {
+        const wasPaid = dispute.surcharge?.status === SurchargeStatus.PAID;
+        if (
+          !this.payments &&
+          (input.financialAdjustment === 'WAIVE_SURCHARGE' ||
+            input.ruling === DisputeRuling.FAVOR_SENDER)
+        ) {
           await tx.surcharge.update({
             where: { id: dispute.surchargeId },
             data: {
@@ -492,8 +547,8 @@ export class DisputesService {
               waivedByAdminId: principal.id,
             },
           });
-        } else if (input.ruling === DisputeRuling.FAVOR_CARRIER) {
-          // If ruling in carrier's favor, revert surcharge to pending payment
+        } else if (input.ruling === DisputeRuling.FAVOR_CARRIER && !wasPaid) {
+          // Only revert DISPUTED -> PENDING_PAYMENT when the surcharge was NOT already PAID (QA-FIN-06).
           await tx.surcharge.update({
             where: { id: dispute.surchargeId },
             data: {
@@ -516,6 +571,9 @@ export class DisputesService {
         ruling: input.ruling,
         financialAdjustment: input.financialAdjustment,
         adjustmentAmountCents: input.adjustmentAmountCents ?? null,
+        ...(financialResult
+          ? { financialResult: financialResult as Prisma.InputJsonValue }
+          : {}),
       },
     });
 

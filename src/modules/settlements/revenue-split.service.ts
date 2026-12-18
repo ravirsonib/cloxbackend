@@ -21,6 +21,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../../shared/types';
 import {
+  allocateAdminPoolOnExGstMargin,
+  calculatePrincipalSettlement,
+} from './principal-gst.util';
+import {
   allocateTwoStage,
   applySenderPlatformFee,
   assertAdminPool,
@@ -85,6 +89,16 @@ export class RevenueSplitService {
 
   async resolveForJob(params: {
     grossIncGstCents: number;
+    /**
+     * When provided (Principal GST model — QA-FIN-02), carrier payout is computed
+     * on ex-GST + carrier GST only if carrierGstRegistered, and admin seats are
+     * allocated strictly from Clox's ex-GST margin so ATO GST is never paid out
+     * as admin commissions.
+     */
+    grossExGstCents?: number;
+    carrierGstRegistered?: boolean;
+    gstPercent?: number;
+    cloxGstRegistered?: boolean;
     originRegionId: string | null;
     originTerritoryId: string | null;
     /** Sender company — package % from referredByAdminUserId when present. */
@@ -112,11 +126,35 @@ export class RevenueSplitService {
       at,
     });
 
-    const amounts = allocateTwoStage(
+    const baseAmounts = allocateTwoStage(
       params.grossIncGstCents,
       resolved.percents.carrierPercent,
       resolved.cloxPool,
     );
+
+    let amounts = baseAmounts;
+    if (params.grossExGstCents !== undefined) {
+      const principal = calculatePrincipalSettlement({
+        freightExGstCents: params.grossExGstCents,
+        surchargesExGstCents: 0,
+        carrierGstRegistered: Boolean(params.carrierGstRegistered),
+        carrierPercent: resolved.percents.carrierPercent,
+        gstPercent: params.gstPercent ?? 10,
+        cloxGstRegistered: params.cloxGstRegistered ?? true,
+        includeSurchargesInSplit: false,
+      });
+      const adminPool = allocateAdminPoolOnExGstMargin(
+        principal.ledger.cloxRevenueMarginExGstCents,
+        resolved.cloxPool,
+      );
+      amounts = {
+        ...baseAmounts,
+        carrier: principal.carrierPayout.incGstCents,
+        superShare: adminPool.superExGstCents,
+        stateShare: adminPool.stateExGstCents,
+        localShare: adminPool.localExGstCents,
+      };
+    }
 
     const referrer =
       referredByAdminUserId != null
@@ -337,7 +375,7 @@ export class RevenueSplitService {
         key: REVENUE_SPLIT_POLICY_KEY,
         publishedAt: { not: null, lte: at },
       },
-      orderBy: [{ publishedAt: 'desc' }, { version: 'desc' }],
+      orderBy: [{ version: 'desc' }, { publishedAt: 'desc' }],
       take: 20,
     });
 
@@ -428,7 +466,7 @@ export class RevenueSplitService {
     });
     const latestPublished = await this.prisma.policyVersion.findFirst({
       where: { key: REVENUE_SPLIT_POLICY_KEY, publishedAt: { not: null } },
-      orderBy: [{ publishedAt: 'desc' }, { version: 'desc' }],
+      orderBy: [{ version: 'desc' }, { publishedAt: 'desc' }],
     });
     return {
       carrierPercent: effective.percents.carrierPercent,

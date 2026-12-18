@@ -47,8 +47,9 @@ export class NhvrCalculatorService {
   }
 
   getWorkLimitMinutes(): number {
-    if (process.env.NODE_ENV === 'test') return 330;
-    return Number(process.env.NHVR_WORK_LIMIT_MINUTES) || 330;
+    // HVNL Standard Hours Solo short-term limit is 5h 15m (315 min), not 330 min (QA-CMP-02).
+    if (process.env.NODE_ENV === 'test') return 315;
+    return Number(process.env.NHVR_WORK_LIMIT_MINUTES) || 315;
   }
 
   getMinRestMinutes(): number {
@@ -76,7 +77,7 @@ export class NhvrCalculatorService {
     if (workSinceBreak <= limit) return null;
     const over = workSinceBreak - limit;
     return {
-      ruleName: '5.5h Work Limit (Standard Hours)',
+      ruleName: '5h 15m Work Limit (Standard Hours)',
       severity: over > 30 ? EwdBreachSeverity.SUBSTANTIAL : EwdBreachSeverity.MINOR,
       description: `Exceeded work limit without rest by ${over} minutes.`,
       actualMinutes: workSinceBreak,
@@ -109,8 +110,25 @@ export class NhvrCalculatorService {
   }
 
   filterWindow(intervals: ActivityInterval[], hoursBack: number, now: Date = new Date()): ActivityInterval[] {
-    const cutoff = now.getTime() - hoursBack * 60 * 60 * 1000;
-    return intervals.filter((i) => i.endTime.getTime() >= cutoff);
+    const cutoffMs = now.getTime() - hoursBack * 60 * 60 * 1000;
+    const result: ActivityInterval[] = [];
+    for (const i of intervals) {
+      const endMs = i.endTime.getTime();
+      if (endMs <= cutoffMs) continue;
+      const startMs = i.startTime.getTime();
+      if (startMs < cutoffMs) {
+        // Clamp straddling interval to cutoff and recompute duration (QA-CMP-02).
+        const clippedMinutes = Math.max(0, Math.round((endMs - cutoffMs) / 60_000));
+        result.push({
+          ...i,
+          startTime: new Date(cutoffMs),
+          durationMinutes: clippedMinutes,
+        });
+      } else {
+        result.push(i);
+      }
+    }
+    return result;
   }
 
   check8hBreach(intervals8h: ActivityInterval[]): EwdBreachItem | null {
@@ -207,7 +225,7 @@ export class NhvrCalculatorService {
     switch (fatigueScheme) {
       case 'STANDARD_TWO_UP':
         return {
-          workLimitMinutes: 330,
+          workLimitMinutes: 315, // 5h 15m HVNL Standard Hours
           max24hWork: 720,
           min24hRest: 300, // 5h stationary/sleeper rest in 24h for Two-Up
           max7dWork: 3600, // 60h in 7 days
@@ -216,7 +234,7 @@ export class NhvrCalculatorService {
       case 'BFM_SOLO':
       case 'BFM':
         return {
-          workLimitMinutes: 375, // 6h 15m continuous work limit
+          workLimitMinutes: 360, // 6h 00m HVNL BFM Solo work limit (QA-CMP-02)
           max24hWork: 840, // 14h max work in 24h
           min24hRest: 420, // 7h continuous stationary rest
           max7dWork: 4320,
@@ -234,7 +252,7 @@ export class NhvrCalculatorService {
       case 'STANDARD':
       default:
         return {
-          workLimitMinutes: 330, // 5h 30m
+          workLimitMinutes: 315, // 5h 15m HVNL Standard Hours Solo (QA-CMP-02)
           max24hWork: 720, // 12h
           min24hRest: 420, // 7h
           max7dWork: 4320, // 72h

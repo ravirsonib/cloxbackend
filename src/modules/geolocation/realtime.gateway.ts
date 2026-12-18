@@ -97,7 +97,13 @@ export const rooms = {
 @Injectable()
 @WebSocketGateway({
   namespace: '/tracking',
-  cors: { origin: '*', credentials: true },
+  cors: {
+    origin: (process.env.CORS_ORIGINS ?? 'http://localhost:5173,http://localhost:5174')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean),
+    credentials: true,
+  },
   transports: ['websocket', 'polling'],
 })
 export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -116,7 +122,8 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const principal = await this.authenticate(client);
       (client as Socket & { principal?: WsPrincipal }).principal = principal;
-      if (isAdminRole(principal.role)) {
+      // Only SUPER_ADMIN receives nationwide admin:all live GPS broadcasts (QA-SEC-06).
+      if (principal.role === 'SUPER_ADMIN') {
         await client.join(rooms.admin());
       }
       this.logger.debug(
@@ -192,7 +199,14 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
 
   emitVehicleLocation(payload: VehicleLocationPayload, companyId?: string) {
     const tripRoom = rooms.trip(payload.tripId);
-    this.server?.to(tripRoom)?.to(rooms.admin())?.emit(WS_EVENTS.VEHICLE_LOCATION, payload);
+    // Strip masked carrier/driver identifiers from Sender trip room (QA-SEC-07).
+    const senderSafePayload: VehicleLocationPayload = {
+      ...payload,
+      driverId: '',
+      vehicleId: '',
+    };
+    this.server?.to(tripRoom)?.emit(WS_EVENTS.VEHICLE_LOCATION, senderSafePayload);
+    this.server?.to(rooms.admin())?.emit(WS_EVENTS.VEHICLE_LOCATION, payload);
     if (companyId) {
       this.server?.to(rooms.fleet(companyId))?.emit(WS_EVENTS.VEHICLE_LOCATION, payload);
     }
@@ -351,15 +365,22 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       typeof client.handshake.auth?.token === 'string'
         ? client.handshake.auth.token
         : undefined;
+    // Do NOT accept ?token= query-string JWTs (leaks credentials into proxy/access logs — QA-SEC-07).
     const token =
       authToken ||
-      (client.handshake.query?.token as string) ||
       (client.handshake.headers?.authorization as string)?.replace(/^Bearer\s+/i, '');
 
     if (!token) throw new WsException('Missing token');
 
     const payload = await this.jwt
-      .verifyAsync<{ sub: string; role: AppRole; typ: string; companyId?: string }>(token, {
+      .verifyAsync<{
+        sub: string;
+        role: AppRole;
+        typ: string;
+        kind?: 'admin' | 'user';
+        sid?: string;
+        companyId?: string;
+      }>(token, {
         secret: this.config.get('JWT_ACCESS_SECRET', { infer: true }),
       })
       .catch(() => {
@@ -367,6 +388,37 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       });
 
     if (payload.typ !== 'access') throw new WsException('Invalid token type');
+
+    // Enforce DB session revocation & active status on WS connect (QA-SEC-07).
+    if (this.prisma?.isConnected()) {
+      if (payload.sid && typeof this.prisma.authSession?.findUnique === 'function') {
+        const session = await this.prisma.authSession.findUnique({
+          where: { id: payload.sid },
+          select: { revokedAt: true },
+        });
+        if (!session || session.revokedAt) {
+          throw new WsException('Session revoked');
+        }
+      }
+      if (payload.kind === 'admin' && typeof this.prisma.adminUser?.findUnique === 'function') {
+        const admin = await this.prisma.adminUser.findUnique({
+          where: { id: payload.sub },
+          select: { status: true, active: true },
+        });
+        if (!admin || admin.status !== 'ACTIVE' || admin.active === false) {
+          throw new WsException('Account disabled');
+        }
+      } else if (payload.kind === 'user' && typeof this.prisma.user?.findUnique === 'function') {
+        const user = await this.prisma.user.findUnique({
+          where: { id: payload.sub },
+          select: { status: true },
+        });
+        if (!user || user.status !== 'ACTIVE') {
+          throw new WsException('Account disabled');
+        }
+      }
+    }
+
     return { id: payload.sub, role: payload.role, companyId: payload.companyId };
   }
 

@@ -254,8 +254,8 @@ export class SettlementsController {
   @Get('cycles')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(AdminRole.SUPER_ADMIN, AdminRole.STATE_MASTER)
-  @ApiOperation({ summary: 'List fortnightly settlement cycles' })
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'List fortnightly settlement cycles (Super Admin only)' })
   listCycles(
     @Query(new ZodValidationPipe(listCyclesQuerySchema))
     query: { page?: number; limit?: number },
@@ -280,8 +280,8 @@ export class SettlementsController {
   @Get('cycles/:id')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(AdminRole.SUPER_ADMIN, AdminRole.STATE_MASTER)
-  @ApiOperation({ summary: 'Get settlement cycle breakdown and line items' })
+  @Roles(AdminRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Get settlement cycle breakdown and line items (Super Admin only)' })
   getCycleDetail(@Param('id', ParseUUIDPipe) id: string) {
     if (!this.cyclesService) throw new Error('SettlementCyclesService unavailable');
     return this.cyclesService.getCycleDetail(id);

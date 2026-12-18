@@ -280,15 +280,12 @@ export class DocumentsService {
           if (sharedJob) return;
         }
         if (principal.role === 'SENDER' && this.prisma.proposal?.findFirst) {
+          // Strict DG document scoping (QA-SEC-08): only allow the exact dgDocumentId
+          // attached to a proposal on this sender's job (never all carrier DG_LICENCE PII).
           const sharedProposal = await this.prisma.proposal.findFirst({
             where: {
               job: { senderCompanyId: user.companyId },
-              OR: [
-                { dgDocumentId: doc.id },
-                ...(doc.docType === ComplianceDocType.DG_LICENCE
-                  ? [{ carrierCompanyId: doc.companyId }]
-                  : []),
-              ],
+              dgDocumentId: doc.id,
             },
             select: { id: true },
           });
@@ -648,25 +645,8 @@ export class DocumentsService {
       );
     }
 
-    if (
-      updated.docType === ComplianceDocType.DG_LICENCE &&
-      updated.companyId
-    ) {
-      const carrier = await this.prisma.company.findUnique({
-        where: { id: updated.companyId },
-        select: { id: true, type: true, capabilities: true },
-      });
-      if (
-        carrier &&
-        carrier.type === CompanyType.CARRIER &&
-        !carrier.capabilities.includes('DG')
-      ) {
-        await this.prisma.company.update({
-          where: { id: carrier.id },
-          data: { capabilities: [...carrier.capabilities, 'DG'] },
-        });
-      }
-    }
+    // Do NOT grant 'DG' capability on raw upload confirm (QA-SEC-08):
+    // capability must only be granted after Ops approves the DG compliance review case.
 
     return {
       id: updated.id,

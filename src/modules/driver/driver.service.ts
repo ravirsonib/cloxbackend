@@ -474,12 +474,18 @@ export class DriverService {
       isCarrierCompany &&
       (company.status === CompanyStatus.BID_ELIGIBLE ||
         company.status === CompanyStatus.ACTIVE);
-    // Proactive licence renewal: keep an already-ACTIVE driver with an unexpired licence
-    // ACTIVE while Ops reviews the newly uploaded renewal document (do not lock them out of work).
+    // Proactive licence renewal (QA-CMP-04):
+    // Keep an already-ACTIVE driver with an unexpired licence ACTIVE ONLY if licenceClass
+    // is unchanged — never allow instant self-upgrade (e.g. C -> MC Road Train) or self-extended
+    // live licenceExpiry before Ops approves the renewal document!
+    const classChanged =
+      Boolean(driver.licenceClass) &&
+      input.licenceClass.trim().toUpperCase() !== driver.licenceClass!.trim().toUpperCase();
     const isProactiveRenewal = Boolean(
       driver.status === DriverStatus.ACTIVE &&
         driver.licenceExpiry &&
-        driver.licenceExpiry > new Date(),
+        driver.licenceExpiry > new Date() &&
+        !classChanged,
     );
     const nextStatus =
       isPostKybCarrier && !isProactiveRenewal
@@ -491,8 +497,9 @@ export class DriverService {
         where: { id: driver.id },
         data: {
           licenceNo: input.licenceNo,
-          licenceClass: input.licenceClass,
-          licenceExpiry: expiry,
+          // Keep verified licenceClass & licenceExpiry intact during proactive renewal until Ops approves.
+          licenceClass: isProactiveRenewal ? driver.licenceClass! : input.licenceClass,
+          licenceExpiry: isProactiveRenewal ? driver.licenceExpiry! : expiry,
           nhvrAcknowledgedAt: new Date(),
           emergencyContactName: input.emergencyContactName,
           emergencyContactPhone: input.emergencyContactPhone,

@@ -88,14 +88,16 @@ export class JwtAuthGuard implements CanActivate {
         throw new ServiceUnavailableException('Auth unavailable — database offline');
       }
 
-      if (payload.sid) {
-        const session = await this.prisma.authSession.findUnique({
-          where: { id: payload.sid },
-          select: { id: true, revokedAt: true },
-        });
-        if (!session || session.revokedAt) {
-          throw new UnauthorizedException('Session revoked');
-        }
+      if (!payload.sid) {
+        throw new UnauthorizedException('Invalid access token');
+      }
+
+      const session = await this.prisma.authSession.findUnique({
+        where: { id: payload.sid },
+        select: { id: true, revokedAt: true },
+      });
+      if (!session || session.revokedAt) {
+        throw new UnauthorizedException('Session revoked');
       }
 
       if (payload.kind === 'admin') {
@@ -107,11 +109,15 @@ export class JwtAuthGuard implements CanActivate {
             },
           },
         });
+        const isOnboardingStatus =
+          admin?.status === AdminUserStatus.INVITED ||
+          admin?.status === AdminUserStatus.PENDING_DOCS ||
+          admin?.status === AdminUserStatus.PENDING_REVIEW;
         const jwtEligible =
-          admin &&
-          (admin.active || ADMIN_JWT_ELIGIBLE_STATUSES.includes(admin.status)) &&
-          admin.status !== AdminUserStatus.SUSPENDED &&
-          admin.status !== AdminUserStatus.REJECTED;
+          Boolean(admin) &&
+          admin!.status !== AdminUserStatus.SUSPENDED &&
+          admin!.status !== AdminUserStatus.REJECTED &&
+          (isOnboardingStatus || admin!.active !== false);
         if (!admin || !jwtEligible) {
           throw new UnauthorizedException('Account disabled');
         }

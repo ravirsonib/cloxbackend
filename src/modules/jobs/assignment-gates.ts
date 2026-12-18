@@ -1,5 +1,6 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import {
+  CompanyStatus,
   ComplianceDocStatus,
   ComplianceDocType,
   DriverStatus,
@@ -7,10 +8,8 @@ import {
 } from '@prisma/client';
 import { licenceCoversVehicleClass, loadVehicleClassMaps } from './job-pricing.util';
 
-/** Uploaded (or further) — not pending intent, rejected, or expired. */
+/** Strictly Ops-APPROVED compliance documents only (QA-CMP-01: never accept unreviewed UPLOADED/UNDER_REVIEW docs). */
 export const USABLE_COMPLIANCE_DOC_STATUSES: ComplianceDocStatus[] = [
-  ComplianceDocStatus.UPLOADED,
-  ComplianceDocStatus.UNDER_REVIEW,
   ComplianceDocStatus.APPROVED,
 ];
 
@@ -32,7 +31,10 @@ export type AssignmentGateOk = { ok: true };
 
 export type AssignmentGateResult = AssignmentGateOk | AssignmentGateFailure;
 
-type PrismaDocClient = Pick<PrismaClient, 'complianceDocument'>;
+type PrismaDocClient = Pick<PrismaClient, 'complianceDocument'> & {
+  company?: Pick<PrismaClient['company'], 'findUnique'>;
+  vehicleUnit?: Pick<PrismaClient['vehicleUnit'], 'findMany'>;
+};
 
 export function evaluateDriverLicenceFields(
   driver: DriverAssignmentFields,
@@ -95,6 +97,30 @@ export async function hasUsableVehicleRwcDocument(
   now: Date = new Date(),
 ): Promise<boolean> {
   if (!prisma.complianceDocument?.findFirst) return false;
+  // Multi-unit check (QA-CMP-01): when vehicle has VehicleUnits (e.g. prime mover + trailers),
+  // EVERY unit must have a valid APPROVED non-expired RWC.
+  if (typeof prisma.vehicleUnit?.findMany === 'function') {
+    const units = await prisma.vehicleUnit.findMany({
+      where: { vehicleId },
+      select: { id: true },
+    });
+    if (units.length > 0) {
+      for (const unit of units) {
+        const unitDoc = await prisma.complianceDocument.findFirst({
+          where: {
+            vehicleId,
+            vehicleUnitId: unit.id,
+            docType: ComplianceDocType.RWC,
+            status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          },
+          select: { id: true },
+        });
+        if (!unitDoc) return false;
+      }
+      return true;
+    }
+  }
   const doc = await prisma.complianceDocument.findFirst({
     where: {
       vehicleId,
@@ -107,15 +133,68 @@ export async function hasUsableVehicleRwcDocument(
   return Boolean(doc);
 }
 
+export async function evaluateCarrierInsuranceGate(
+  prisma: PrismaDocClient,
+  companyId: string,
+  now: Date = new Date(),
+): Promise<AssignmentGateResult> {
+  if (typeof prisma.company?.findUnique === 'function') {
+    const company = await prisma.company.findUnique({
+      where: { id: companyId },
+      select: { status: true },
+    });
+    if (
+      company &&
+      company.status !== CompanyStatus.BID_ELIGIBLE &&
+      company.status !== CompanyStatus.ACTIVE
+    ) {
+      return {
+        ok: false,
+        code: 'CARRIER_NOT_ELIGIBLE',
+        message: `Carrier company is ${company.status} and cannot operate trips`,
+      };
+    }
+  }
+  if (!prisma.complianceDocument?.findFirst) return { ok: true };
+  for (const docType of [
+    ComplianceDocType.PUBLIC_LIABILITY,
+    ComplianceDocType.CARGO_INSURANCE,
+  ]) {
+    const doc = await prisma.complianceDocument.findFirst({
+      where: {
+        companyId,
+        docType,
+        status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      select: { id: true },
+    });
+    if (!doc) {
+      return {
+        ok: false,
+        code: 'CARRIER_INSURANCE_EXPIRED',
+        message: `Carrier ${docType} insurance is missing, unapproved, or expired`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 export async function evaluateAssignmentCompliance(
   prisma: PrismaDocClient,
   params: {
     driver: DriverAssignmentFields;
     vehicleId: string | null | undefined;
     vehicleClass: string | null | undefined;
+    companyId?: string | null;
   },
   now: Date = new Date(),
 ): Promise<AssignmentGateResult> {
+  if (params.companyId) {
+    const insuranceGate = await evaluateCarrierInsuranceGate(prisma, params.companyId, now);
+    if (!insuranceGate.ok) return insuranceGate;
+  }
+
   const { minLicenceMap } = await loadVehicleClassMaps(
     prisma as Parameters<typeof loadVehicleClassMaps>[0],
   );
@@ -171,6 +250,7 @@ export async function assertAssignmentCompliance(
     driver: DriverAssignmentFields;
     vehicleId: string | null | undefined;
     vehicleClass: string | null | undefined;
+    companyId?: string | null;
   },
   mode: 'badRequest' | 'forbidden' = 'badRequest',
   now: Date = new Date(),

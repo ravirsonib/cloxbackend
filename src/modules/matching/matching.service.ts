@@ -178,8 +178,17 @@ export class MatchingService {
         hardFloorEx = floor.floorExGstCents;
         hardFloorVersionId = floor.versionId;
         hardFloorBreakdown = floor.breakdown;
-      } catch {
-        // Keep job snapshot when live calc fails.
+      } catch (err) {
+        // Fail closed when vehicle class is missing from active RateFloorVersion (QA-FIN-13).
+        const resp = (err as { getResponse?: () => unknown })?.getResponse?.();
+        const code =
+          typeof resp === 'object' && resp !== null && 'code' in resp
+            ? String((resp as { code?: unknown }).code)
+            : '';
+        if (code === 'RATE_FLOOR_CLASS_MISSING') {
+          throw err;
+        }
+        // Keep job snapshot for transient non-policy calc errors.
       }
     }
     return { hardFloorInc, hardFloorEx, hardFloorVersionId, hardFloorBreakdown };
@@ -1115,10 +1124,14 @@ export class MatchingService {
       throw new BadRequestException('Cannot withdraw proposal after it has been awarded and locked');
     }
 
-    const updated = await this.prisma.proposal.update({
-      where: { id: proposal.id },
+    const withdrawn = await this.prisma.proposal.updateMany({
+      where: { id: proposal.id, status: ProposalStatus.SUBMITTED },
       data: { status: ProposalStatus.WITHDRAWN },
     });
+    if (withdrawn.count !== 1) {
+      throw new ConflictException('Proposal is no longer SUBMITTED and cannot be withdrawn');
+    }
+    const updated = { ...proposal, status: ProposalStatus.WITHDRAWN };
 
     await this.audit.recordPlatform({
       action: AuditAction.PROPOSAL_WITHDRAWN,
