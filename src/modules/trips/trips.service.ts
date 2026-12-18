@@ -67,6 +67,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import {
+  collectReceiverEmails,
+  collectStopReceiverEmails,
+} from '../notifications/receiver-email.util';
 import { NhvrService } from '../nhvr/nhvr.service';
 import { RealtimeGateway } from '../geolocation/realtime.gateway';
 import { ValhallaClientService } from '../geolocation/valhalla-client.service';
@@ -3235,7 +3239,8 @@ export class TripsService {
       ...(carrier?.users.map((u) => u.email) ?? []),
       ...(carrier?.email ? [carrier.email] : []),
     ];
-    const receiverEmail = trip.job.receiverEmail ?? null;
+    const receiverEmails = collectReceiverEmails(trip.job);
+    const receiverEmail = receiverEmails[0] ?? trip.job.receiverEmail ?? null;
 
     let podAttachment: {
       filename: string;
@@ -3260,6 +3265,7 @@ export class TripsService {
       senderEmails,
       carrierEmails,
       receiverEmail,
+      receiverEmails,
       jobId: trip.jobId,
       jobTitle: trip.job.title,
       totalIncGstCents: totalInc,
@@ -3957,6 +3963,11 @@ export class TripsService {
       ...trip.assignment.carrierCompany.users.map((u) => u.email),
     ];
     const receiverEmail = stop.receiverEmail || trip.job.receiverEmail || null;
+    const receiverEmails = collectStopReceiverEmails({
+      stopReceiverEmail: stop.receiverEmail,
+      jobReceiverEmail: trip.job.receiverEmail,
+      jobReceiverAltEmail: trip.job.receiverAltEmail,
+    });
     const dropAddress = [stop.addressLine, stop.suburb, stop.state, stop.postcode]
       .filter(Boolean)
       .join(', ');
@@ -3994,6 +4005,7 @@ export class TripsService {
       senderEmails,
       carrierEmails,
       receiverEmail,
+      receiverEmails,
       dropSuburb: stop.suburb,
       dropAddress: dropAddress || null,
       jobTitle: trip.job.title,
@@ -4039,6 +4051,7 @@ export class TripsService {
         senderEmails: parties.senderEmails,
         carrierEmails: parties.carrierEmails,
         receiverEmail: parties.receiverEmail,
+        receiverEmails: parties.receiverEmails,
         jobId: parties.jobId,
         jobTitle: parties.jobTitle,
         dropSuburb: parties.dropSuburb,
@@ -4205,6 +4218,7 @@ export class TripsService {
       const mail = await this.notifications.notifyTripApproaching({
         senderEmails: parties.senderEmails,
         receiverEmail: parties.receiverEmail,
+        receiverEmails: parties.receiverEmails,
         jobId: parties.jobId,
         jobTitle: parties.jobTitle,
         dropSuburb: parties.dropSuburb,
@@ -4942,6 +4956,7 @@ export class TripsService {
       await this.notifications.notifyPodFinalized({
         senderEmails: parties.senderEmails,
         receiverEmail: parties.receiverEmail,
+        receiverEmails: parties.receiverEmails,
         carrierEmails: parties.carrierEmails,
         jobId: parties.jobId,
         jobTitle: parties.jobTitle,

@@ -12,6 +12,10 @@ import {
   type EmailDetailRow,
   type EmailNextStep,
 } from './email-layout';
+import {
+  filterReceiverOnlyEmails,
+  receiverExceptionKindLabel,
+} from './receiver-email.util';
 
 @Injectable()
 export class NotificationsService {
@@ -1322,11 +1326,12 @@ export class NotificationsService {
     };
   }
 
-  /** Trip exception opened — notify carrier (action) + sender (delay) + driver confirm. */
+  /** Trip exception opened — notify carrier (action) + sender (delay) + driver confirm (+ receiver on MID_TRIP). */
   async notifyTripExceptionOpened(params: {
     driverEmail: string;
     carrierEmails: string[];
     senderEmail: string | null;
+    receiverEmails?: string[];
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
@@ -1420,11 +1425,40 @@ export class NotificationsService {
       });
     }
 
+    const receiverResults = [];
+    if (params.phase === 'MID_TRIP') {
+      const receiverOnlyTargets = filterReceiverOnlyEmails(
+        params.receiverEmails ?? [],
+        [params.driverEmail, ...params.carrierEmails, params.senderEmail, opsTo],
+      );
+      const kindLabel = receiverExceptionKindLabel(params.kind);
+      const receiverDetails: EmailDetailRow[] = [
+        { label: 'Job', value: params.jobTitle || jobRef },
+        { label: 'Job ID', value: jobRef },
+        { label: 'Status', value: kindLabel },
+      ];
+      for (const to of receiverOnlyTargets) {
+        receiverResults.push(
+          await this.sendBranded({
+            to,
+            subject: 'CLOX — delivery update: possible delay',
+            text: `Your incoming delivery (${params.jobTitle || jobRef}) may be delayed due to a ${kindLabel.toLowerCase()}. We will email you with an updated ETA or replacement vehicle details shortly. No CLOX login is required.`,
+            eyebrow: 'Delivery update',
+            title: 'Your delivery may be delayed',
+            intro:
+              'There has been a transit disruption on your incoming delivery. The carrier is arranging a response and we will email you with an updated ETA or replacement vehicle details shortly. No CLOX login is required.',
+            details: receiverDetails,
+          }),
+        );
+      }
+    }
+
     return {
       driver: driverResult,
       carrier: carrierResults,
       sender: senderResult,
       ops: opsResult,
+      receiver: receiverResults,
     };
   }
 
@@ -1432,6 +1466,7 @@ export class NotificationsService {
     driverEmail: string | null;
     carrierEmails: string[];
     senderEmail: string | null;
+    receiverEmails?: string[];
     jobTitle: string;
     jobId: string;
 
@@ -1465,6 +1500,36 @@ export class NotificationsService {
           intro:
             'The carrier chose to continue this trip after the reported issue. Check the latest ETA and status in the app.',
           details,
+        }),
+      );
+    }
+
+    const receiverOnlyTargets = filterReceiverOnlyEmails(
+      params.receiverEmails ?? [],
+      [...targets],
+    );
+    const receiverDetails: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
+      ...(params.etaNote ? [{ label: 'Updated ETA', value: params.etaNote }] : []),
+    ];
+    for (const to of receiverOnlyTargets) {
+      results.push(
+        await this.sendBranded({
+          to,
+          subject: 'CLOX — delivery update: back on track',
+          text: [
+            `Your incoming delivery (${params.jobTitle || jobRef}) is continuing after a brief delay.`,
+            params.etaNote ? `Updated ETA: ${params.etaNote}` : null,
+            'No CLOX login is required.',
+          ]
+            .filter(Boolean)
+            .join(' '),
+          eyebrow: 'Delivery update',
+          title: 'Your delivery is continuing',
+          intro:
+            'Good news — the transit issue has been resolved and your incoming delivery is continuing. No CLOX login is required.',
+          details: receiverDetails,
         }),
       );
     }
@@ -1540,6 +1605,7 @@ export class NotificationsService {
     driverEmail: string | null;
     carrierEmails: string[];
     senderEmail: string | null;
+    receiverEmails?: string[];
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
@@ -1575,6 +1641,29 @@ export class NotificationsService {
           intro:
             'The carrier explicitly released this trip (cancel / marketplace path). This is never silent. Stripe/marketplace re-list hooks are queued for M10.',
           details,
+        }),
+      );
+    }
+
+    const receiverOnlyTargets = filterReceiverOnlyEmails(
+      params.receiverEmails ?? [],
+      [...targets],
+    );
+    const receiverDetails: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
+    ];
+    for (const to of receiverOnlyTargets) {
+      results.push(
+        await this.sendBranded({
+          to,
+          subject: 'CLOX — delivery update: being rescheduled',
+          text: `Your incoming delivery (${params.jobTitle || jobRef}) is being reassigned to a replacement carrier. We will notify you once a new vehicle and driver are confirmed. Please contact the sender if you need to adjust your receiving window. No CLOX login is required.`,
+          eyebrow: 'Delivery update',
+          title: 'Delivery delayed — arranging a replacement',
+          intro:
+            'The assigned carrier is no longer able to complete this delivery, and a replacement carrier is being arranged. We will email you once a new vehicle and driver are confirmed. Please contact the sender if you need to adjust your receiving window. No CLOX login is required.',
+          details: receiverDetails,
         }),
       );
     }
@@ -1654,6 +1743,7 @@ export class NotificationsService {
     carrierEmails: string[];
     senderEmail: string | null;
     driverEmail: string | null;
+    receiverEmails?: string[];
     jobTitle: string;
     jobId: string;
 
@@ -1691,6 +1781,29 @@ export class NotificationsService {
             label: 'Open CLOX →',
             href: this.adminAppUrl(),
           },
+        }),
+      );
+    }
+
+    const receiverOnlyTargets = filterReceiverOnlyEmails(
+      params.receiverEmails ?? [],
+      [...targets],
+    );
+    const receiverDetails: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
+    ];
+    for (const to of receiverOnlyTargets) {
+      results.push(
+        await this.sendBranded({
+          to,
+          subject: 'CLOX — delivery update: delivery cancelled',
+          text: `Your scheduled delivery (${params.jobTitle || jobRef}) has been cancelled. Please contact the sender for rescheduled delivery arrangements. No CLOX login is required.`,
+          eyebrow: 'Delivery update',
+          title: 'Scheduled delivery cancelled',
+          intro:
+            'This scheduled delivery has been cancelled. Please contact the sender for rescheduled delivery arrangements. No CLOX login is required.',
+          details: receiverDetails,
         }),
       );
     }
@@ -1791,6 +1904,7 @@ export class NotificationsService {
   async notifyTripApproaching(params: {
     senderEmails: string[];
     receiverEmail: string | null;
+    receiverEmails?: string[];
     jobId: string;
 
     jobRefCode?: string | null;
@@ -1829,11 +1943,12 @@ export class NotificationsService {
     }
 
     const targets = new Set<string>();
-    for (const e of params.senderEmails) {
+    for (const e of [
+      ...params.senderEmails,
+      params.receiverEmail,
+      ...(params.receiverEmails ?? []),
+    ]) {
       if (e?.includes('@')) targets.add(e.trim().toLowerCase());
-    }
-    if (params.receiverEmail?.includes('@')) {
-      targets.add(params.receiverEmail.trim().toLowerCase());
     }
 
     const driverLabel = params.driverName || 'The driver';
@@ -1869,6 +1984,7 @@ export class NotificationsService {
     senderEmails: string[];
     carrierEmails: string[];
     receiverEmail: string | null;
+    receiverEmails?: string[];
     jobId: string;
 
     jobRefCode?: string | null;
@@ -1885,11 +2001,13 @@ export class NotificationsService {
     ];
 
     const targets = new Set<string>();
-    for (const e of [...params.senderEmails, ...params.carrierEmails]) {
+    for (const e of [
+      ...params.senderEmails,
+      ...params.carrierEmails,
+      params.receiverEmail,
+      ...(params.receiverEmails ?? []),
+    ]) {
       if (e?.includes('@')) targets.add(e.trim().toLowerCase());
-    }
-    if (params.receiverEmail?.includes('@')) {
-      targets.add(params.receiverEmail.trim().toLowerCase());
     }
 
     const results = [];
@@ -1914,6 +2032,7 @@ export class NotificationsService {
   async notifyPodFinalized(params: {
     senderEmails: string[];
     receiverEmail: string | null;
+    receiverEmails?: string[];
     carrierEmails?: string[];
     jobId: string;
 
@@ -1940,13 +2059,17 @@ export class NotificationsService {
           : 'None',
       },
     ];
-    const targets = new Set<string>();
+    const platformTargets = new Set<string>();
     for (const e of [...params.senderEmails, ...(params.carrierEmails ?? [])]) {
-      if (e?.includes('@')) targets.add(e.trim().toLowerCase());
+      if (e?.includes('@')) platformTargets.add(e.trim().toLowerCase());
     }
-    if (params.receiverEmail?.includes('@')) {
-      targets.add(params.receiverEmail.trim().toLowerCase());
-    }
+    const receiverOnlyTargets = new Set<string>(
+      filterReceiverOnlyEmails(
+        [params.receiverEmail, ...(params.receiverEmails ?? [])],
+        [...platformTargets],
+      ).map((e) => e.toLowerCase()),
+    );
+    const targets = new Set<string>([...platformTargets, ...receiverOnlyTargets]);
     if (targets.size === 0) {
       this.logger.warn(
         `POD finalized email skipped — no sender/carrier/receiver addresses for job ${params.jobId}`,
@@ -1956,6 +2079,7 @@ export class NotificationsService {
 
     const results: Array<{ skipped: boolean; to: string; error?: string }> = [];
     for (const to of targets) {
+      const isReceiverOnly = receiverOnlyTargets.has(to);
       try {
         const result = await this.sendBranded({
           to,
@@ -1970,10 +2094,11 @@ export class NotificationsService {
             .join('\n'),
           eyebrow: 'Proof of delivery',
           title: 'Delivery completed',
-          intro:
-            'Proof of delivery has been captured on the driver’s SOG (signature + photos). The POD PDF is attached to this email.',
+          intro: isReceiverOnly
+            ? 'Proof of delivery has been captured on the driver’s device (signature + photos). Your POD PDF is attached to this email. No CLOX login is required.'
+            : 'Proof of delivery has been captured on the driver’s SOG (signature + photos). The POD PDF is attached to this email.',
           details,
-          cta: this.loginCta(),
+          ...(isReceiverOnly ? {} : { cta: this.loginCta() }),
           attachments: params.attachments,
         });
         results.push({ ...result, to });
@@ -1999,6 +2124,7 @@ export class NotificationsService {
     senderEmails: string[];
     carrierEmails: string[];
     receiverEmail?: string | null;
+    receiverEmails?: string[];
     jobId: string;
 
     jobRefCode?: string | null;
@@ -2041,6 +2167,7 @@ export class NotificationsService {
       intro: string;
       attachments: Attach[];
       includeTotal: boolean;
+      includeLoginCta?: boolean;
     }) => {
       if (opts.to.length === 0 || opts.attachments.length === 0) {
         return { sentTo: [] as string[], results: [] as unknown[] };
@@ -2075,7 +2202,7 @@ export class NotificationsService {
             title: opts.title,
             intro: opts.intro,
             details,
-            cta: this.loginCta(),
+            ...(opts.includeLoginCta === false ? {} : { cta: this.loginCta() }),
             attachments: opts.attachments,
           }),
         );
@@ -2085,7 +2212,10 @@ export class NotificationsService {
 
     const senderTo = normalize(params.senderEmails);
     const carrierTo = normalize(params.carrierEmails);
-    const receiverTo = normalize([params.receiverEmail]);
+    const receiverTo = normalize([
+      params.receiverEmail,
+      ...(params.receiverEmails ?? []),
+    ]);
 
     const senderAttach: Attach[] = [];
     if (params.taxInvoice) senderAttach.push(params.taxInvoice);
@@ -2136,9 +2266,10 @@ export class NotificationsService {
       subject: 'CLOX — proof of delivery · trip complete',
       title: 'Proof of delivery attached',
       intro:
-        'The delivery is complete. Your proof of delivery PDF is attached.',
+        'The delivery is complete. Your proof of delivery PDF is attached. No CLOX login is required.',
       attachments: receiverAttach,
       includeTotal: false,
+      includeLoginCta: false,
     });
 
     return {

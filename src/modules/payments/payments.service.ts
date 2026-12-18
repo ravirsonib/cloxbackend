@@ -1708,6 +1708,7 @@ export class PaymentsService {
             pickupAt: true,
             receiverName: true,
             receiverEmail: true,
+            receiverAltEmail: true,
             stops: {
               where: { stopType: 'DROPOFF' },
               orderBy: { sequence: 'asc' },
@@ -1840,6 +1841,7 @@ export class PaymentsService {
       | {
           receiverName: string | null;
           receiverEmail: string | null;
+          receiverAltEmail?: string | null;
           stops: Array<{
             receiverName: string | null;
             receiverEmail: string | null;
@@ -1912,6 +1914,23 @@ export class PaymentsService {
         addressLine: null,
         state: null,
         postcode: null,
+      });
+    }
+    if (job.receiverAltEmail) {
+      const jobEmailNorm = job.receiverEmail?.trim().toLowerCase() ?? null;
+      const primaryDrop = job.stops.find(
+        (s) =>
+          !s.receiverEmail?.trim() ||
+          (jobEmailNorm !== null &&
+            s.receiverEmail.trim().toLowerCase() === jobEmailNorm),
+      );
+      push({
+        email: job.receiverAltEmail,
+        name: job.receiverName,
+        suburb: primaryDrop?.suburb ?? null,
+        addressLine: primaryDrop?.addressLine ?? null,
+        state: primaryDrop?.state ?? null,
+        postcode: primaryDrop?.postcode ?? null,
       });
     }
     return out;

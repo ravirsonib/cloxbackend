@@ -50,6 +50,7 @@ import { AuditService } from '../audit/audit.service';
 import { CarrierService } from '../carrier/carrier.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { collectReceiverEmails } from '../notifications/receiver-email.util';
 import { PaymentsService } from '../payments/payments.service';
 import {
   buildBrandedPdf,
@@ -309,6 +310,9 @@ export class ExceptionsService {
     const trip = await this.prisma.trip.findFirst({
       where: { id: input.tripId, assignment: { driverId: user.driver.id } },
       include: {
+        stopProgress: {
+          select: { jobStopId: true, podStatus: true },
+        },
         assignment: {
           include: {
             vehicle: { select: { registration: true, label: true } },
@@ -336,6 +340,11 @@ export class ExceptionsService {
             senderCompanyId: true,
             originRegionId: true,
             receiverEmail: true,
+            receiverAltEmail: true,
+            stops: {
+              where: { stopType: 'DROPOFF' },
+              select: { id: true, receiverEmail: true },
+            },
             senderCompany: {
               select: {
                 email: true,
@@ -485,8 +494,15 @@ export class ExceptionsService {
     const senderEmail =
       trip.job.senderCompany.users[0]?.email ??
       trip.job.senderCompany.email ??
-      trip.job.receiverEmail ??
       null;
+    const completedStopIds = new Set(
+      (trip.stopProgress ?? [])
+        .filter((sp) => sp.podStatus === 'FINALIZED')
+        .map((sp) => sp.jobStopId),
+    );
+    const receiverEmails = collectReceiverEmails(trip.job, undefined, {
+      completedStopIds,
+    });
 
     // Async email notification & PDF breakdown generation
     try {
@@ -511,6 +527,7 @@ export class ExceptionsService {
           driverEmail: user.email,
           carrierEmails,
           senderEmail,
+          receiverEmails,
           jobTitle: trip.job.title ?? '',
           jobId: trip.job.id,
           kind: created.kind,
@@ -528,6 +545,10 @@ export class ExceptionsService {
           metadata: {
             carrierCount: carrierEmails.length,
             senderNotified: Boolean(senderEmail),
+            receiverCount:
+              created.phase === TripExceptionPhase.MID_TRIP
+                ? receiverEmails.length
+                : 0,
             notify: notifyResult,
           },
         });
@@ -958,7 +979,6 @@ export class ExceptionsService {
     const senderEmail =
       row.job.senderCompany.users[0]?.email ??
       row.job.senderCompany.email ??
-      row.job.receiverEmail ??
       null;
 
     const vehicleLabel =
@@ -1356,6 +1376,7 @@ export class ExceptionsService {
       carrierEmails: notify.carrierEmails,
       senderEmail: notify.senderEmail,
       driverEmail: notify.driverEmail,
+      receiverEmails: notify.receiverEmails,
       jobTitle: notify.jobTitle,
       jobId: notify.jobId,
       note,
@@ -1527,6 +1548,7 @@ export class ExceptionsService {
       driverEmail: notify.driverEmail,
       carrierEmails: notify.carrierEmails,
       senderEmail: notify.senderEmail,
+      receiverEmails: notify.receiverEmails,
       jobTitle: notify.jobTitle,
       jobId: notify.jobId,
       note,
@@ -1772,6 +1794,7 @@ export class ExceptionsService {
       driverEmail: notify.driverEmail,
       carrierEmails: notify.carrierEmails,
       senderEmail: notify.senderEmail,
+      receiverEmails: notify.receiverEmails,
       opsEmail: this.config.get('NOTIFY_EMAIL', { infer: true }) ?? null,
       jobTitle: notify.jobTitle,
       jobId: notify.jobId,
@@ -2465,11 +2488,12 @@ export class ExceptionsService {
   private async loadNotifyTargets(row: {
     id: string;
     jobId: string;
+    tripId?: string | null;
     companyId: string;
     reportedByUserId: string;
     job?: { id: string; title: string | null } | null;
   }) {
-    const [reporter, company, job] = await Promise.all([
+    const [reporter, company, job, completedProgress] = await Promise.all([
       this.prisma.user.findUnique({
         where: { id: row.reportedByUserId },
         select: { email: true },
@@ -2496,9 +2520,10 @@ export class ExceptionsService {
           senderCompanyId: true,
           originRegionId: true,
           receiverEmail: true,
+          receiverAltEmail: true,
           stops: {
             where: { stopType: 'DROPOFF' },
-            select: { receiverEmail: true },
+            select: { id: true, receiverEmail: true },
           },
           senderCompany: {
             select: {
@@ -2516,6 +2541,12 @@ export class ExceptionsService {
           },
         },
       }),
+      row.tripId && this.prisma.tripStopProgress?.findMany
+        ? this.prisma.tripStopProgress.findMany({
+            where: { tripId: row.tripId, podStatus: 'FINALIZED' },
+            select: { jobStopId: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     const carrierEmails = [
@@ -2527,18 +2558,13 @@ export class ExceptionsService {
     const senderEmail =
       job?.senderCompany?.users[0]?.email ??
       job?.senderCompany?.email ??
-      job?.receiverEmail ??
       null;
-    const receiverEmails = [
-      ...new Set(
-        [
-          job?.receiverEmail,
-          ...(job?.stops?.map((s) => s.receiverEmail) ?? []),
-        ]
-          .map((e) => e?.trim())
-          .filter((e): e is string => Boolean(e)),
-      ),
-    ];
+    const completedStopIds = new Set(
+      (completedProgress ?? []).map((sp) => sp.jobStopId),
+    );
+    const receiverEmails = collectReceiverEmails(job, undefined, {
+      completedStopIds,
+    });
     const senderUserIds =
       job?.senderCompany?.users.map((u) => u.id).filter((id): id is string => Boolean(id)) ?? [];
     const senderCompanyId = job?.senderCompanyId ?? job?.senderCompany?.id ?? null;

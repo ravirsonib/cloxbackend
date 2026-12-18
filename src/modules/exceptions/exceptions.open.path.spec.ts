@@ -127,8 +127,8 @@ describe('ExceptionsService.open', () => {
           job: {
             id: 'job-1',
             title: 'Load A',
-            receiverEmail: 'sender@yopmail.com',
-            senderCompany: { email: null, users: [] },
+            receiverEmail: 'receiver@yopmail.com',
+            senderCompany: { email: 'sender@yopmail.com', users: [] },
           },
         }),
       },
@@ -168,6 +168,7 @@ describe('ExceptionsService.open', () => {
     expect(notifications.notifyTripExceptionOpened).toHaveBeenCalledWith(
       expect.objectContaining({
         senderEmail: 'sender@yopmail.com',
+        receiverEmails: ['receiver@yopmail.com'],
         carrierEmails: expect.arrayContaining(['carrier@yopmail.com']),
       }),
     );
