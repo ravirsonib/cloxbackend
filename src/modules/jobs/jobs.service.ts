@@ -749,6 +749,9 @@ export class JobsService {
       lng: { toNumber(): number } | number | null;
       receiverName: string | null;
       receiverEmail: string | null;
+      pickupContactName?: string | null;
+      pickupContactEmail?: string | null;
+      pickupContactPhone?: string | null;
       weightKg?: number | null;
       siteInductionUrl?: string | null;
       siteInductionNotes?: string | null;
@@ -897,6 +900,9 @@ export class JobsService {
         lng: s.lng == null ? null : typeof s.lng === 'number' ? s.lng : s.lng.toNumber(),
         receiverName: s.receiverName,
         receiverEmail: s.receiverEmail,
+        pickupContactName: s.pickupContactName ?? null,
+        pickupContactEmail: s.pickupContactEmail ?? null,
+        pickupContactPhone: s.pickupContactPhone ?? null,
         weightKg: s.weightKg ?? null,
         siteInductionUrl: s.siteInductionUrl ?? null,
         siteInductionNotes: s.siteInductionNotes ?? null,
@@ -1994,8 +2000,20 @@ export class JobsService {
             postcode: s.postcode,
             lat: s.lat,
             lng: s.lng,
-            receiverName: s.receiverName,
-            receiverEmail: s.receiverEmail,
+            receiverName: s.stopType === 'DROPOFF' ? (s.receiverName ?? null) : null,
+            receiverEmail: s.stopType === 'DROPOFF' ? (s.receiverEmail ?? null) : null,
+            pickupContactName:
+              s.stopType === 'PICKUP'
+                ? ((s as { pickupContactName?: string | null }).pickupContactName?.trim() || null)
+                : null,
+            pickupContactEmail:
+              s.stopType === 'PICKUP'
+                ? ((s as { pickupContactEmail?: string | null }).pickupContactEmail?.trim() || null)
+                : null,
+            pickupContactPhone:
+              s.stopType === 'PICKUP'
+                ? ((s as { pickupContactPhone?: string | null }).pickupContactPhone?.trim() || null)
+                : null,
             weightKg: s.weightKg ?? null,
             siteInductionUrl: (s as { siteInductionUrl?: string | null }).siteInductionUrl ?? null,
             siteInductionNotes:
@@ -2052,7 +2070,12 @@ export class JobsService {
       where: { id: jobId, senderCompanyId },
       include: {
         assignment: { select: { status: true } },
-        trip: { select: { status: true } },
+        trip: {
+          select: {
+            status: true,
+            stopProgress: { select: { jobStopId: true, exitedAt: true } },
+          },
+        },
         stops: { select: { id: true, stopType: true } },
       },
     });
@@ -2365,8 +2388,20 @@ export class JobsService {
             postcode: s.postcode,
             lat: s.lat,
             lng: s.lng,
-            receiverName: s.receiverName,
-            receiverEmail: s.receiverEmail,
+            receiverName: s.stopType === 'DROPOFF' ? (s.receiverName ?? null) : null,
+            receiverEmail: s.stopType === 'DROPOFF' ? (s.receiverEmail ?? null) : null,
+            pickupContactName:
+              s.stopType === 'PICKUP'
+                ? ((s as { pickupContactName?: string | null }).pickupContactName?.trim() || null)
+                : null,
+            pickupContactEmail:
+              s.stopType === 'PICKUP'
+                ? ((s as { pickupContactEmail?: string | null }).pickupContactEmail?.trim() || null)
+                : null,
+            pickupContactPhone:
+              s.stopType === 'PICKUP'
+                ? ((s as { pickupContactPhone?: string | null }).pickupContactPhone?.trim() || null)
+                : null,
             weightKg: s.weightKg ?? null,
             siteInductionUrl: (s as { siteInductionUrl?: string | null }).siteInductionUrl ?? null,
             siteInductionNotes:
@@ -2457,27 +2492,54 @@ export class JobsService {
     }
 
     if (input.stops?.length) {
-      const known = new Set(existing.stops.map((s) => s.id));
+      const stopById = new Map(existing.stops.map((s) => [s.id, s]));
+      const exitedStopIds = new Set(
+        ((existing.trip as { stopProgress?: Array<{ jobStopId: string; exitedAt: Date | null }> } | null)
+          ?.stopProgress ?? [])
+          .filter((p) => Boolean(p.exitedAt))
+          .map((p) => p.jobStopId),
+      );
       for (const stop of input.stops) {
-        if (!known.has(stop.id)) {
+        const existingStop = stopById.get(stop.id);
+        if (!existingStop) {
           throw new BadRequestException({
             message: `Stop ${stop.id} does not belong to this job`,
             code: 'JOB_STOP_NOT_FOUND',
           });
         }
+        const editingPickup =
+          stop.pickupContactName !== undefined ||
+          stop.pickupContactEmail !== undefined ||
+          stop.pickupContactPhone !== undefined;
+        if (editingPickup && existingStop.stopType === 'PICKUP' && exitedStopIds.has(stop.id)) {
+          throw new BadRequestException({
+            message: 'Pickup contact cannot be changed after the driver has departed that pickup stop',
+            code: 'PICKUP_STOP_ALREADY_COMPLETED',
+          });
+        }
       }
     }
 
+    const stopTypeById = new Map(existing.stops.map((s) => [s.id, s.stopType]));
     const job = await this.prisma.$transaction(async (tx) => {
       if (input.stops?.length) {
         for (const stop of input.stops) {
-          await tx.jobStop.update({
-            where: { id: stop.id },
-            data: {
-              ...(stop.receiverName !== undefined ? { receiverName: stop.receiverName } : {}),
-              ...(stop.receiverEmail !== undefined ? { receiverEmail: stop.receiverEmail } : {}),
-            },
-          });
+          const stopType = stopTypeById.get(stop.id);
+          const data: Record<string, unknown> = {};
+          if (stopType === 'DROPOFF') {
+            if (stop.receiverName !== undefined) data.receiverName = stop.receiverName;
+            if (stop.receiverEmail !== undefined) data.receiverEmail = stop.receiverEmail;
+          } else if (stopType === 'PICKUP') {
+            if (stop.pickupContactName !== undefined) data.pickupContactName = stop.pickupContactName;
+            if (stop.pickupContactEmail !== undefined) data.pickupContactEmail = stop.pickupContactEmail;
+            if (stop.pickupContactPhone !== undefined) data.pickupContactPhone = stop.pickupContactPhone;
+          }
+          if (Object.keys(data).length > 0) {
+            await tx.jobStop.update({
+              where: { id: stop.id },
+              data,
+            });
+          }
         }
       }
       return tx.job.update({

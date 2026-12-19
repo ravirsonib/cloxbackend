@@ -1,5 +1,7 @@
 import {
+  collectPickupContactEmails,
   collectReceiverEmails,
+  collectStopPickupContactEmails,
   collectStopReceiverEmails,
   filterReceiverOnlyEmails,
   receiverExceptionKindLabel,
@@ -122,6 +124,43 @@ describe('receiver-email.util', () => {
       );
 
       expect(result).toEqual(['dock@recv.com.au', 'alt@recv.com.au']);
+    });
+  });
+
+  describe('collectPickupContactEmails', () => {
+    it('collects only PICKUP stop pickupContactEmail with case-insensitive dedupe and ignores DROPOFF stops', () => {
+      const result = collectPickupContactEmails({
+        stops: [
+          { id: 'p1', stopType: 'PICKUP', pickupContactEmail: ' WarehouseA@supplier.com.au ' },
+          { id: 'p2', stopType: 'PICKUP', pickupContactEmail: 'warehousea@supplier.com.au' },
+          { id: 'p3', stopType: 'PICKUP', pickupContactEmail: 'dockB@supplierB.com.au' },
+          { id: 'd1', stopType: 'DROPOFF', pickupContactEmail: 'leaked@dropoff.com.au' },
+        ],
+      });
+
+      expect(result).toEqual(['WarehouseA@supplier.com.au', 'dockB@supplierB.com.au']);
+    });
+
+    it('excludes already-departed pickup stops when completedStopIds is provided', () => {
+      const result = collectPickupContactEmails(
+        {
+          stops: [
+            { id: 'p1', stopType: 'PICKUP', pickupContactEmail: 'dockA@supplierA.com.au' },
+            { id: 'p2', stopType: 'PICKUP', pickupContactEmail: 'dockB@supplierB.com.au' },
+          ],
+        },
+        { completedStopIds: new Set(['p1']) },
+      );
+
+      expect(result).toEqual(['dockB@supplierB.com.au']);
+    });
+
+    it('collectStopPickupContactEmails returns normalized single email or empty array', () => {
+      expect(collectStopPickupContactEmails({ pickupContactEmail: ' dock@site.com.au ' })).toEqual([
+        'dock@site.com.au',
+      ]);
+      expect(collectStopPickupContactEmails({ pickupContactEmail: '  ' })).toEqual([]);
+      expect(collectStopPickupContactEmails({ pickupContactEmail: null })).toEqual([]);
     });
   });
 

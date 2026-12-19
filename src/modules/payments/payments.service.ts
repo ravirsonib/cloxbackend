@@ -1709,12 +1709,25 @@ export class PaymentsService {
             receiverName: true,
             receiverEmail: true,
             receiverAltEmail: true,
+            senderCompany: {
+              select: {
+                email: true,
+                users: {
+                  where: { role: PlatformRole.SENDER },
+                  select: { email: true },
+                  take: 10,
+                },
+              },
+            },
             stops: {
-              where: { stopType: 'DROPOFF' },
               orderBy: { sequence: 'asc' },
               select: {
+                stopType: true,
                 receiverName: true,
                 receiverEmail: true,
+                pickupContactName: true,
+                pickupContactEmail: true,
+                weightKg: true,
                 addressLine: true,
                 suburb: true,
                 state: true,
@@ -1761,6 +1774,11 @@ export class PaymentsService {
         ],
         pickupAt: locked.job?.pickupAt ?? null,
         receivers: this.collectJobReceiversForNotify(locked.job),
+        pickupContacts: this.collectJobPickupContactsForNotify(locked.job),
+        senderEmails: [
+          ...(locked.job?.senderCompany?.users?.map((u) => u.email) ?? []),
+          ...(locked.job?.senderCompany?.email ? [locked.job.senderCompany.email] : []),
+        ],
       });
       await this.notifyExpiredPeerCarriersAfterLock({
         jobId: pe.jobId,
@@ -1843,6 +1861,7 @@ export class PaymentsService {
           receiverEmail: string | null;
           receiverAltEmail?: string | null;
           stops: Array<{
+            stopType?: string | null;
             receiverName: string | null;
             receiverEmail: string | null;
             addressLine: string | null;
@@ -1895,7 +1914,10 @@ export class PaymentsService {
       });
     };
 
-    for (const stop of job.stops) {
+    const dropoffStops = job.stops.filter(
+      (s) => !s.stopType || s.stopType === 'DROPOFF',
+    );
+    for (const stop of dropoffStops) {
       push({
         email: stop.receiverEmail || job.receiverEmail,
         name: stop.receiverName || job.receiverName,
@@ -1918,7 +1940,7 @@ export class PaymentsService {
     }
     if (job.receiverAltEmail) {
       const jobEmailNorm = job.receiverEmail?.trim().toLowerCase() ?? null;
-      const primaryDrop = job.stops.find(
+      const primaryDrop = dropoffStops.find(
         (s) =>
           !s.receiverEmail?.trim() ||
           (jobEmailNorm !== null &&
@@ -1931,6 +1953,63 @@ export class PaymentsService {
         addressLine: primaryDrop?.addressLine ?? null,
         state: primaryDrop?.state ?? null,
         postcode: primaryDrop?.postcode ?? null,
+      });
+    }
+    return out;
+  }
+
+  /** Optional per-PICKUP-stop warehouse / supplier contacts for assignment-locked email. */
+  private collectJobPickupContactsForNotify(
+    job:
+      | {
+          stops: Array<{
+            stopType?: string | null;
+            pickupContactName?: string | null;
+            pickupContactEmail?: string | null;
+            weightKg?: number | null;
+            addressLine: string | null;
+            suburb: string | null;
+            state: string | null;
+            postcode: string | null;
+          }>;
+        }
+      | null
+      | undefined,
+  ): Array<{
+    email: string;
+    name: string | null;
+    pickupSuburb: string | null;
+    pickupAddress: string | null;
+    weightKg: number | null;
+  }> {
+    if (!job?.stops?.length) return [];
+    const out: Array<{
+      email: string;
+      name: string | null;
+      pickupSuburb: string | null;
+      pickupAddress: string | null;
+      weightKg: number | null;
+    }> = [];
+    const seen = new Set<string>();
+    for (const stop of job.stops) {
+      if (stop.stopType !== 'PICKUP') continue;
+      const email = stop.pickupContactEmail?.trim().toLowerCase();
+      if (!email?.includes('@') || seen.has(email)) continue;
+      seen.add(email);
+      const pickupAddress = [
+        stop.addressLine,
+        stop.suburb,
+        stop.state,
+        stop.postcode,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      out.push({
+        email,
+        name: stop.pickupContactName?.trim() || null,
+        pickupSuburb: stop.suburb?.trim() || null,
+        pickupAddress: pickupAddress || null,
+        weightKg: typeof stop.weightKg === 'number' ? stop.weightKg : null,
       });
     }
     return out;
@@ -1953,6 +2032,14 @@ export class PaymentsService {
       dropSuburb: string | null;
       dropAddress: string | null;
     }>;
+    pickupContacts?: Array<{
+      email: string;
+      name: string | null;
+      pickupSuburb: string | null;
+      pickupAddress: string | null;
+      weightKg?: number | null;
+    }>;
+    senderEmails?: string[];
     pickupAt: Date | null;
   }) {
     const jobLabel = params.jobTitle || params.jobId.slice(0, 8);

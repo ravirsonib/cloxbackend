@@ -1722,6 +1722,16 @@ const jobStopSchema = z
     lng: z.number().min(-180).max(180),
     receiverName: z.string().trim().min(2).max(120).optional(),
     receiverEmail: z.string().trim().email().optional(),
+    /** Optional pickup-site / warehouse / supplier contact (PICKUP stops only). */
+    pickupContactName: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+      z.string().trim().min(2).max(120).optional().nullable(),
+    ),
+    pickupContactEmail: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+      z.string().trim().email().optional().nullable(),
+    ),
+    pickupContactPhone: optionalPhoneInput,
     /** Optional per-stop load (kg): PICKUP = load on, DROPOFF = load off. When omitted, job-level deadWeightKg is used. */
     weightKg: z.number().positive().max(MAX_JOB_DEAD_WEIGHT_KG).optional().nullable(),
     siteInductionUrl: z
@@ -2041,6 +2051,15 @@ export const jobReceiverUpdateSchema = z.object({
         id: z.string().uuid(),
         receiverName: z.string().trim().min(2).max(120).optional().nullable(),
         receiverEmail: z.string().trim().email().optional().nullable(),
+        pickupContactName: z.preprocess(
+          (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+          z.string().trim().min(2).max(120).optional().nullable(),
+        ),
+        pickupContactEmail: z.preprocess(
+          (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+          z.string().trim().email().optional().nullable(),
+        ),
+        pickupContactPhone: optionalPhoneInput,
       }),
     )
     .max(50)

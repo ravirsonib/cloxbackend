@@ -72,7 +72,7 @@ describe('NotificationsService — receiver exception & delivery notifications',
     expect(sent.filter((m) => m.to === 'sender@shipper.com.au')).toHaveLength(1);
   });
 
-  it('notifyTripExceptionOpened does NOT email receiver on PRE_TRIP', async () => {
+  it('notifyTripExceptionOpened does NOT email receiver on PRE_TRIP, but DOES email configured pickupContactEmails with pickup-safe copy', async () => {
     const { svc, sent } = makeService();
 
     const res = await svc.notifyTripExceptionOpened({
@@ -80,17 +80,146 @@ describe('NotificationsService — receiver exception & delivery notifications',
       carrierEmails: ['dispatch@carrier.com.au'],
       senderEmail: 'sender@shipper.com.au',
       receiverEmails: ['dock@receiver.com.au'],
+      pickupContactEmails: [
+        'warehouse@supplier.com.au',
+        'sender@shipper.com.au', // deduped against senderEmail
+      ],
       jobTitle: 'Local Brisbane Run',
       jobId: 'job-2',
       jobRefCode: 'JOB-26-00043',
       kind: 'DRIVER_UNAVAILABLE',
       phase: 'PRE_TRIP',
-      note: 'Driver sick',
+      note: 'Internal: driver called in sick',
       exceptionId: 'exc-pre-1',
     });
 
     expect(res.receiver).toHaveLength(0);
     expect(sent.find((m) => m.to === 'dock@receiver.com.au')).toBeUndefined();
+    expect(res.pickupContacts).toHaveLength(1);
+    const pickupMail = sent.find((m) => m.to === 'warehouse@supplier.com.au');
+    expect(pickupMail).toBeDefined();
+    expect(pickupMail?.subject).toBe('CLOX — pickup update: possible delay');
+    expect(pickupMail?.html).not.toContain('driver called in sick');
+    expect(pickupMail?.html).not.toContain('exc-pre-1');
+    expect(sent.filter((m) => m.to === 'sender@shipper.com.au')).toHaveLength(1);
+  });
+
+  it('notifyAssignmentLocked emails pickupContacts with pickup-only details (no pricing, no dropoff info) and dedupes senderEmails', async () => {
+    const { svc, sent } = makeService();
+
+    const res = await svc.notifyAssignmentLocked({
+      carrierEmails: ['dispatch@carrier.com.au'],
+      driverEmail: 'driver@carrier.com.au',
+      senderEmails: ['sender@shipper.com.au'],
+      receivers: [
+        {
+          email: 'customer@dropoff.com.au',
+          name: 'End Customer',
+          dropSuburb: 'Geelong',
+          dropAddress: '99 Customer Rd, Geelong VIC 3220',
+        },
+      ],
+      pickupContacts: [
+        {
+          email: 'warehouse@supplier.com.au',
+          name: 'Dandenong Dock',
+          pickupSuburb: 'Dandenong',
+          pickupAddress: '10 Steel Way, Dandenong VIC 3175',
+          weightKg: 1200,
+        },
+        {
+          email: 'sender@shipper.com.au', // duplicate of sender -> excluded
+          name: 'Sender Own Site',
+          pickupSuburb: 'Hallam',
+          pickupAddress: '20 Sender Rd, Hallam VIC 3803',
+        },
+      ],
+      jobId: 'job-3',
+      jobRefCode: 'JOB-26-00099',
+      jobTitle: 'Steel & Timber Multi-Pickup',
+      amountIncGstCents: 185000,
+      vehicleLabel: 'VIC-TRK1',
+      driverName: 'Sam',
+      pickupAt: new Date('2026-12-20T02:00:00.000Z'),
+    });
+
+    expect(res.notifiedPickupContacts).toBe(1);
+    const pickupMail = sent.find((m) => m.to === 'warehouse@supplier.com.au');
+    expect(pickupMail).toBeDefined();
+    expect(pickupMail?.subject).toContain('pickup booked');
+    expect(pickupMail?.html).toContain('Dandenong');
+    expect(pickupMail?.html).toContain('1200 kg');
+    expect(pickupMail?.html).not.toContain('1850.00');
+    expect(pickupMail?.html).not.toContain('Geelong');
+    expect(pickupMail?.html).not.toContain('End Customer');
+  });
+
+  it('notifyTripExceptionOpened still emails sender even if driver email fails SMTP', async () => {
+    const { svc, sent } = makeService();
+    jest.spyOn(svc, 'sendMail').mockImplementation(async (params) => {
+      if (params.to === 'driver@carrier.com.au') {
+        throw new Error('SMTP 421 rate limit');
+      }
+      sent.push({
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+      });
+      return { skipped: false as const };
+    });
+
+    const res = await svc.notifyTripExceptionOpened({
+      driverEmail: 'driver@carrier.com.au',
+      carrierEmails: ['dispatch@carrier.com.au'],
+      senderEmail: 'sender@shipper.com.au',
+      receiverEmails: ['dock@receiver.com.au'],
+      jobTitle: 'Pre-Trip Sick Call',
+      jobId: 'job-5',
+      jobRefCode: 'JOB-26-00105',
+      kind: 'DRIVER_UNAVAILABLE',
+      phase: 'PRE_TRIP',
+      note: 'Driver sick',
+      exceptionId: 'exc-pre-2',
+    });
+
+    expect(res.driver.skipped).toBe(true);
+    expect(res.sender?.skipped).toBe(false);
+    expect(sent.find((m) => m.to === 'sender@shipper.com.au')).toBeDefined();
+    expect(sent.find((m) => m.to === 'dock@receiver.com.au')).toBeUndefined();
+  });
+
+  it('notifyTripApproachingPickup and notifyTripAtPickup send pickup-specific emails', async () => {
+    const { svc, sent } = makeService();
+
+    await svc.notifyTripApproachingPickup({
+      pickupContactEmails: ['warehouse@supplier.com.au'],
+      jobId: 'job-4',
+      jobRefCode: 'JOB-26-00100',
+      jobTitle: 'Warehouse Collection',
+      pickupSuburb: 'Laverton',
+      pickupAddress: '5 Dock Rd, Laverton VIC 3028',
+      etaLabel: '~8 min',
+      source: 'ETA_AUTO',
+      driverName: 'Alex',
+      vehicleRego: 'VIC-999',
+    });
+
+    await svc.notifyTripAtPickup({
+      pickupContactEmails: ['warehouse@supplier.com.au'],
+      jobId: 'job-4',
+      jobRefCode: 'JOB-26-00100',
+      jobTitle: 'Warehouse Collection',
+      pickupSuburb: 'Laverton',
+      pickupAddress: '5 Dock Rd, Laverton VIC 3028',
+      driverName: 'Alex',
+      vehicleRego: 'VIC-999',
+    });
+
+    expect(sent).toHaveLength(2);
+    expect(sent[0].subject).toBe('CLOX — driver approaching pickup');
+    expect(sent[0].html).toContain('~8 min');
+    expect(sent[1].subject).toBe('CLOX — driver arrived at pickup site');
   });
 
   it('notifyTripExceptionContinued emails receiver with updated ETA and no internal note', async () => {

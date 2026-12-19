@@ -228,6 +228,20 @@ export class NotificationsService {
     });
   }
 
+  private async sendBrandedSafe(
+    params: Parameters<NotificationsService['sendBranded']>[0],
+  ): Promise<{ skipped: boolean; error?: string }> {
+    try {
+      return await this.sendBranded(params);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `Email delivery failed for ${params.to} (${params.subject}): ${message}`,
+      );
+      return { skipped: true, error: message };
+    }
+  }
+
   async sendOtpEmail(params: {
     to: string;
     code: string;
@@ -1143,6 +1157,15 @@ export class NotificationsService {
   async notifyAssignmentLocked(params: {
     carrierEmails: string[];
     driverEmail: string | null;
+    /** Optional third-party pickup-site contacts (per PICKUP stop); pickup-only details. */
+    pickupContacts?: Array<{
+      email: string;
+      name?: string | null;
+      pickupSuburb?: string | null;
+      pickupAddress?: string | null;
+      weightKg?: number | null;
+    }>;
+    senderEmails?: string[];
     /** Drop receivers (job-level and/or per DROPOFF stop); emailed once each. */
     receivers?: Array<{
       email: string;
@@ -1323,7 +1346,150 @@ export class NotificationsService {
       notifiedCarrier: carrierEmails.length,
       notifiedDriver: Boolean(driverTo),
       notifiedReceiver: receiversByEmail.size,
+      ...(await this.sendPickupBookedEmails({
+        pickupContacts: params.pickupContacts,
+        excludeEmails: [
+          params.driverEmail,
+          ...params.carrierEmails,
+          ...(params.senderEmails ?? []),
+        ],
+        jobLabel,
+        jobRef,
+        pickupLabel,
+        vehicleLabel: params.vehicleLabel,
+        driverName: params.driverName,
+      })),
     };
+  }
+
+  private async sendPickupBookedEmails(params: {
+    pickupContacts?: Array<{
+      email: string;
+      name?: string | null;
+      pickupSuburb?: string | null;
+      pickupAddress?: string | null;
+      weightKg?: number | null;
+    }>;
+    excludeEmails: Array<string | null | undefined>;
+    jobLabel: string;
+    jobRef: string;
+    pickupLabel: string | null;
+    vehicleLabel: string;
+    driverName: string;
+  }) {
+    const exclude = new Set<string>(
+      params.excludeEmails
+        .filter((e): e is string => Boolean(e?.includes('@')))
+        .map((e) => e.trim().toLowerCase()),
+    );
+    const byEmail = new Map<
+      string,
+      {
+        email: string;
+        name?: string | null;
+        pickupSuburb?: string | null;
+        pickupAddress?: string | null;
+        weightKg?: number | null;
+      }
+    >();
+    for (const p of params.pickupContacts ?? []) {
+      const key = p.email?.trim().toLowerCase();
+      if (!key?.includes('@') || exclude.has(key) || byEmail.has(key)) continue;
+      byEmail.set(key, { ...p, email: p.email.trim() });
+    }
+    const pickupContacts = await Promise.all(
+      [...byEmail.values()].map((pickup) => {
+        const greetingName = pickup.name?.trim() || 'there';
+        const pickupDetails: EmailDetailRow[] = [
+          { label: 'Job', value: params.jobLabel },
+          ...(params.pickupLabel
+            ? [{ label: 'Scheduled pickup', value: params.pickupLabel }]
+            : []),
+          ...(pickup.pickupSuburb
+            ? [{ label: 'Pickup suburb', value: pickup.pickupSuburb }]
+            : []),
+          ...(pickup.pickupAddress
+            ? [{ label: 'Pickup address', value: pickup.pickupAddress }]
+            : []),
+          ...(typeof pickup.weightKg === 'number' && pickup.weightKg > 0
+            ? [{ label: 'Load weight', value: `${pickup.weightKg} kg` }]
+            : []),
+          { label: 'Vehicle', value: params.vehicleLabel },
+          { label: 'Driver', value: params.driverName },
+          { label: 'Job ID', value: params.jobRef },
+        ];
+        return this.sendBranded({
+          to: pickup.email,
+          subject: `CLOX — pickup booked · ${params.jobLabel}`,
+          text: [
+            `Hi ${greetingName},`,
+            '',
+            `A freight pickup has been booked at your site on CLOX (${params.jobLabel}).`,
+            pickup.pickupAddress
+              ? `Pickup address: ${pickup.pickupAddress}`
+              : pickup.pickupSuburb
+                ? `Pickup suburb: ${pickup.pickupSuburb}`
+                : null,
+            params.pickupLabel ? `Scheduled pickup: ${params.pickupLabel}` : null,
+            `Vehicle: ${params.vehicleLabel} · Driver: ${params.driverName}`,
+            '',
+            'You do not need a CLOX account. We will email you when the driver is approaching and when they arrive at the gate to load.',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          eyebrow: 'Pickup booked',
+          title: 'A truck is scheduled to collect freight',
+          intro: `Hi ${greetingName} — a carrier has been confirmed to collect freight from your site. We will email you again when the driver is approaching and when they arrive to load (no CLOX login needed).`,
+          details: pickupDetails,
+          nextSteps: [
+            {
+              title: 'Prepare load for dispatch',
+              body: 'Have the freight staged and ready for loading ahead of the scheduled pickup window.',
+            },
+          ],
+        });
+      }),
+    );
+    return {
+      pickupContacts,
+      notifiedPickupContacts: byEmail.size,
+    };
+  }
+
+  private async sendPickupExceptionEmails(params: {
+    pickupContactEmails?: string[];
+    excludeEmails: Array<string | null | undefined>;
+    jobTitle: string;
+    jobRef: string;
+    kind: string;
+  }) {
+    const targets = filterReceiverOnlyEmails(
+      params.pickupContactEmails ?? [],
+      params.excludeEmails,
+    );
+    if (targets.length === 0) return [];
+    const kindLabel = receiverExceptionKindLabel(params.kind);
+    const details: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || params.jobRef },
+      { label: 'Job ID', value: params.jobRef },
+      { label: 'Status', value: kindLabel },
+    ];
+    const results = [];
+    for (const to of targets) {
+      results.push(
+        await this.sendBrandedSafe({
+          to,
+          subject: 'CLOX — pickup update: possible delay',
+          text: `Your scheduled freight pickup (${params.jobTitle || params.jobRef}) may be delayed due to a ${kindLabel.toLowerCase()}. We will email you with an updated ETA or replacement vehicle details shortly. No CLOX login is required.`,
+          eyebrow: 'Pickup update',
+          title: 'Your scheduled pickup may be delayed',
+          intro:
+            'There has been a disruption affecting the assigned truck for your pickup. The carrier is arranging a response and we will email you with an updated ETA or replacement crew details shortly. No CLOX login is required.',
+          details,
+        }),
+      );
+    }
+    return results;
   }
 
   /** Trip exception opened — notify carrier (action) + sender (delay) + driver confirm (+ receiver on MID_TRIP). */
@@ -1332,6 +1498,7 @@ export class NotificationsService {
     carrierEmails: string[];
     senderEmail: string | null;
     receiverEmails?: string[];
+    pickupContactEmails?: string[];
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
@@ -1356,7 +1523,7 @@ export class NotificationsService {
       { label: 'Exception ID', value: params.exceptionId },
     ];
 
-    const driverResult = await this.sendBranded({
+    const driverResult = await this.sendBrandedSafe({
       to: params.driverEmail,
       subject: 'CLOX — issue report received',
       text: `We received your trip issue report (${params.kind}). Your carrier has been notified.`,
@@ -1399,7 +1566,7 @@ export class NotificationsService {
 
     let senderResult: { skipped: boolean } | null = null;
     if (params.senderEmail) {
-      senderResult = await this.sendBranded({
+      senderResult = await this.sendBrandedSafe({
         to: params.senderEmail,
         subject: 'CLOX — update on your shipment',
         text: `There is an issue on job ${params.jobTitle || jobRef} (${params.kind}). Your carrier is handling it.`,
@@ -1414,7 +1581,7 @@ export class NotificationsService {
     let opsResult: { skipped: boolean } | null = null;
     const opsTo = params.opsEmail ?? this.config.get('NOTIFY_EMAIL', { infer: true });
     if (opsTo && !params.carrierEmails.includes(opsTo)) {
-      opsResult = await this.sendBranded({
+      opsResult = await this.sendBrandedSafe({
         to: opsTo,
         subject: `CLOX Ops — trip exception ${params.kind}`,
         text: `Trip exception ${params.exceptionId} opened (${params.phase}).`,
@@ -1458,6 +1625,13 @@ export class NotificationsService {
       carrier: carrierResults,
       sender: senderResult,
       ops: opsResult,
+      pickupContacts: await this.sendPickupExceptionEmails({
+        pickupContactEmails: params.pickupContactEmails,
+        excludeEmails: [params.driverEmail, ...params.carrierEmails, params.senderEmail, opsTo],
+        jobTitle: params.jobTitle,
+        jobRef,
+        kind: params.kind,
+      }),
       receiver: receiverResults,
     };
   }
@@ -1540,6 +1714,7 @@ export class NotificationsService {
     driverEmail: string | null;
     carrierEmails: string[];
     senderEmail: string | null;
+    pickupContactEmails?: string[];
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
@@ -1606,6 +1781,7 @@ export class NotificationsService {
     carrierEmails: string[];
     senderEmail: string | null;
     receiverEmails?: string[];
+    pickupContactEmails?: string[];
     opsEmail?: string | null;
     jobTitle: string;
     jobId: string;
@@ -1813,6 +1989,7 @@ export class NotificationsService {
   async notifyTripExceptionReassigned(params: {
     driverEmail: string | null;
     previousDriverEmail: string | null;
+    pickupContactEmails?: string[];
     carrierEmails: string[];
     senderEmail: string | null;
     receiverEmails?: string[];
@@ -1850,6 +2027,31 @@ export class NotificationsService {
       params.senderEmail,
     ]) {
       pushUnique(platformTargets, email);
+    }
+
+    const pickupOnlyTargets: string[] = [];
+    for (const email of params.pickupContactEmails ?? []) {
+      pushUnique(pickupOnlyTargets, email);
+    }
+    if (pickupOnlyTargets.length > 0) {
+      const pickupReassignDetails: EmailDetailRow[] = [
+        { label: 'Job', value: params.jobTitle || jobRef },
+        { label: 'Job ID', value: jobRef },
+        { label: 'New vehicle', value: params.vehicleLabel },
+        { label: 'New driver', value: params.driverName },
+      ];
+      for (const to of pickupOnlyTargets) {
+        await this.sendBranded({
+          to,
+          subject: 'CLOX — pickup update: crew reassigned',
+          text: `Your scheduled pickup (${params.jobTitle || jobRef}) has been reassigned to ${params.driverName} (${params.vehicleLabel}). No account is needed — we will notify you again when the driver is approaching.`,
+          eyebrow: 'Pickup update',
+          title: 'Pickup reassigned to a new crew',
+          intro:
+            'Your scheduled freight pickup has been reassigned to a replacement vehicle and driver so loading can proceed smoothly. No CLOX login is required.',
+          details: pickupReassignDetails,
+        });
+      }
     }
 
     const receiverOnlyTargets: string[] = [];
@@ -1898,6 +2100,123 @@ export class NotificationsService {
       );
     }
     return results;
+  }
+
+  /** Approaching alert for an optional third-party pickup site / warehouse contact */
+  async notifyTripApproachingPickup(params: {
+    pickupContactEmails: string[];
+    jobId: string;
+    jobRefCode?: string | null;
+    jobTitle: string | null;
+    pickupSuburb: string | null;
+    pickupAddress: string | null;
+    etaLabel: string | null;
+    source: 'DRIVER' | 'ETA_AUTO';
+    driverName?: string | null;
+    vehicleRego?: string | null;
+    facePhoto?: {
+      filename: string;
+      content: Buffer;
+      contentType?: string;
+    } | null;
+  }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
+    const details: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
+      { label: 'Driver', value: params.driverName || '—' },
+      { label: 'Vehicle', value: params.vehicleRego || '—' },
+      { label: 'Pickup suburb', value: params.pickupSuburb || '—' },
+      { label: 'Pickup address', value: params.pickupAddress || '—' },
+    ];
+    if (params.etaLabel) details.push({ label: 'ETA', value: params.etaLabel });
+    details.push({
+      label: 'Source',
+      value: params.source === 'DRIVER' ? 'Driver notified early' : 'System ETA alert',
+    });
+    if (params.facePhoto) {
+      details.push({
+        label: 'Driver photo',
+        value: `Attached: ${params.facePhoto.filename}`,
+      });
+    }
+
+    const targets = new Set<string>();
+    for (const e of params.pickupContactEmails) {
+      if (e?.includes('@')) targets.add(e.trim().toLowerCase());
+    }
+
+    const driverLabel = params.driverName || 'The driver';
+    const results = [];
+    for (const to of targets) {
+      results.push(
+        await this.sendBranded({
+          to,
+          subject: 'CLOX — driver approaching pickup',
+          text: [
+            `${driverLabel} is approaching for pickup on job ${params.jobTitle || jobRef} (${params.pickupSuburb || 'pickup'}).`,
+            params.vehicleRego ? `Vehicle: ${params.vehicleRego}` : null,
+            params.etaLabel ? `ETA: ${params.etaLabel}` : null,
+            params.facePhoto ? `Driver photo attached: ${params.facePhoto.filename}` : null,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          eyebrow: 'Pickup update',
+          title: 'Driver approaching pickup',
+          intro:
+            `${driverLabel} is on the way to your pickup site` +
+            (params.vehicleRego ? ` in ${params.vehicleRego}` : '') +
+            '. Please have the load ready for loading. A driver photo is attached when available. No CLOX login is required.',
+          details,
+          attachments: params.facePhoto ? [params.facePhoto] : undefined,
+        }),
+      );
+    }
+    return { sentTo: [...targets], results };
+  }
+
+  /** Informational arrival email for optional third-party pickup site contact */
+  async notifyTripAtPickup(params: {
+    pickupContactEmails: string[];
+    jobId: string;
+    jobRefCode?: string | null;
+    jobTitle: string | null;
+    pickupSuburb: string | null;
+    pickupAddress: string | null;
+    driverName?: string | null;
+    vehicleRego?: string | null;
+  }) {
+    const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
+    const details: EmailDetailRow[] = [
+      { label: 'Job', value: params.jobTitle || jobRef },
+      { label: 'Job ID', value: jobRef },
+      ...(params.driverName ? [{ label: 'Driver', value: params.driverName }] : []),
+      ...(params.vehicleRego ? [{ label: 'Vehicle', value: params.vehicleRego }] : []),
+      { label: 'Pickup suburb', value: params.pickupSuburb || '—' },
+      { label: 'Pickup address', value: params.pickupAddress || '—' },
+    ];
+
+    const targets = new Set<string>();
+    for (const e of params.pickupContactEmails) {
+      if (e?.includes('@')) targets.add(e.trim().toLowerCase());
+    }
+
+    const results = [];
+    for (const to of targets) {
+      results.push(
+        await this.sendBranded({
+          to,
+          subject: 'CLOX — driver arrived at pickup site',
+          text: `Driver has arrived at the pickup site for job ${params.jobTitle || jobRef} (${params.pickupSuburb || 'pickup'}).`,
+          eyebrow: 'Pickup update',
+          title: 'Driver arrived at pickup site',
+          intro:
+            'The driver has arrived at your pickup location to collect the load. No CLOX login is required.',
+          details,
+        }),
+      );
+    }
+    return { sentTo: [...targets], results };
   }
 
   /** M10 — driver early notify / auto approaching */

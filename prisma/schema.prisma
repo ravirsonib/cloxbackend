@@ -1556,6 +1556,10 @@ model JobStop {
   /// Drop-level receiver (multi-drop); job-level used when null
   receiverName  String?
   receiverEmail String?
+  /// Optional pickup-site / warehouse / supplier contact (PICKUP stops only)
+  pickupContactName  String?
+  pickupContactEmail String?
+  pickupContactPhone String?
   /// PICKUP = load on; DROPOFF = load off (kg). Null = legacy job-level weight only.
   weightKg      Float?
   /// Optional per-stop third-party site induction URL (https://) and notes

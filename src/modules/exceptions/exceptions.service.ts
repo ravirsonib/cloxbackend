@@ -50,7 +50,10 @@ import { AuditService } from '../audit/audit.service';
 import { CarrierService } from '../carrier/carrier.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { collectReceiverEmails } from '../notifications/receiver-email.util';
+import {
+  collectPickupContactEmails,
+  collectReceiverEmails,
+} from '../notifications/receiver-email.util';
 import { PaymentsService } from '../payments/payments.service';
 import {
   buildBrandedPdf,
@@ -311,7 +314,7 @@ export class ExceptionsService {
       where: { id: input.tripId, assignment: { driverId: user.driver.id } },
       include: {
         stopProgress: {
-          select: { jobStopId: true, podStatus: true },
+          select: { jobStopId: true, podStatus: true, exitedAt: true },
         },
         assignment: {
           include: {
@@ -342,14 +345,21 @@ export class ExceptionsService {
             receiverEmail: true,
             receiverAltEmail: true,
             stops: {
-              where: { stopType: 'DROPOFF' },
-              select: { id: true, receiverEmail: true },
+              select: {
+                id: true,
+                stopType: true,
+                receiverEmail: true,
+                pickupContactEmail: true,
+              },
             },
             senderCompany: {
               select: {
                 email: true,
                 users: {
-                  where: { role: 'SENDER', status: UserStatus.ACTIVE },
+                  where: {
+                    role: 'SENDER',
+                    status: { in: [UserStatus.ACTIVE, UserStatus.PENDING] },
+                  },
                   select: { id: true, email: true },
                   take: 5,
                 },
@@ -500,8 +510,16 @@ export class ExceptionsService {
         .filter((sp) => sp.podStatus === 'FINALIZED')
         .map((sp) => sp.jobStopId),
     );
+    const completedPickupStopIds = new Set(
+      (trip.stopProgress ?? [])
+        .filter((sp) => Boolean((sp as { exitedAt?: Date | null }).exitedAt))
+        .map((sp) => sp.jobStopId),
+    );
     const receiverEmails = collectReceiverEmails(trip.job, undefined, {
       completedStopIds,
+    });
+    const pickupContactEmails = collectPickupContactEmails(trip.job, {
+      completedStopIds: completedPickupStopIds,
     });
 
     // Async email notification & PDF breakdown generation
@@ -528,6 +546,7 @@ export class ExceptionsService {
           carrierEmails,
           senderEmail,
           receiverEmails,
+          pickupContactEmails,
           jobTitle: trip.job.title ?? '',
           jobId: trip.job.id,
           kind: created.kind,
@@ -1228,6 +1247,7 @@ export class ExceptionsService {
       carrierEmails: notify.carrierEmails,
       senderEmail: notify.senderEmail,
       receiverEmails: notify.receiverEmails,
+      pickupContactEmails: notify.pickupContactEmails,
       jobTitle: notify.jobTitle,
       jobId: notify.jobId,
       vehicleLabel,
@@ -2522,8 +2542,12 @@ export class ExceptionsService {
           receiverEmail: true,
           receiverAltEmail: true,
           stops: {
-            where: { stopType: 'DROPOFF' },
-            select: { id: true, receiverEmail: true },
+            select: {
+              id: true,
+              stopType: true,
+              receiverEmail: true,
+              pickupContactEmail: true,
+            },
           },
           senderCompany: {
             select: {
@@ -2543,10 +2567,16 @@ export class ExceptionsService {
       }),
       row.tripId && this.prisma.tripStopProgress?.findMany
         ? this.prisma.tripStopProgress.findMany({
-            where: { tripId: row.tripId, podStatus: 'FINALIZED' },
-            select: { jobStopId: true },
+            where: { tripId: row.tripId },
+            select: { jobStopId: true, podStatus: true, exitedAt: true },
           })
-        : Promise.resolve([]),
+        : Promise.resolve(
+            [] as Array<{
+              jobStopId: string;
+              podStatus?: string | null;
+              exitedAt?: Date | null;
+            }>,
+          ),
     ]);
 
     const carrierEmails = [
@@ -2560,10 +2590,20 @@ export class ExceptionsService {
       job?.senderCompany?.email ??
       null;
     const completedStopIds = new Set(
-      (completedProgress ?? []).map((sp) => sp.jobStopId),
+      (completedProgress ?? [])
+        .filter((sp) => sp.podStatus === 'FINALIZED' || sp.podStatus === undefined)
+        .map((sp) => sp.jobStopId),
+    );
+    const completedPickupStopIds = new Set(
+      (completedProgress ?? [])
+        .filter((sp) => Boolean((sp as { exitedAt?: Date | null }).exitedAt))
+        .map((sp) => sp.jobStopId),
     );
     const receiverEmails = collectReceiverEmails(job, undefined, {
       completedStopIds,
+    });
+    const pickupContactEmails = collectPickupContactEmails(job, {
+      completedStopIds: completedPickupStopIds,
     });
     const senderUserIds =
       job?.senderCompany?.users.map((u) => u.id).filter((id): id is string => Boolean(id)) ?? [];
@@ -2575,6 +2615,7 @@ export class ExceptionsService {
       carrierUserIds,
       senderEmail,
       receiverEmails,
+      pickupContactEmails,
       senderUserIds,
       senderCompanyId,
       jobTitle: job?.title ?? row.job?.title ?? '',

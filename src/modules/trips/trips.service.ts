@@ -69,7 +69,9 @@ import { InAppNotificationsService } from '../notifications/in-app-notifications
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   collectReceiverEmails,
+  collectStopPickupContactEmails,
   collectStopReceiverEmails,
+  filterReceiverOnlyEmails,
 } from '../notifications/receiver-email.util';
 import { NhvrService } from '../nhvr/nhvr.service';
 import { RealtimeGateway } from '../geolocation/realtime.gateway';
@@ -2053,6 +2055,10 @@ export class TripsService {
           void this.notifyAtDropoffIfNeeded(trip.id, activeStop.id, actorUserId).catch(
             () => undefined,
           );
+        } else if (activeStop.stopType === 'PICKUP') {
+          void this.notifyAtPickupIfNeeded(trip.id, activeStop.id, actorUserId).catch(
+            () => undefined,
+          );
         }
         await this.audit.recordPlatform({
           action: AuditAction.TRIP_GEOFENCE_ENTER,
@@ -3398,17 +3404,20 @@ export class TripsService {
         );
 
     // Never await mail here — SMTP latency must not delay mock/real location → POD.
-    void this.maybeAutoNotifyApproaching(
-      trip.id,
-      { lat: input.lat, lng: input.lng },
-      user.id,
-    ).catch(() => undefined);
+    // Also skip approaching + live ETA/location broadcast for quarantined spoofed GPS (IMPOSSIBLE_SPEED).
+    if (!gpsAnomaly) {
+      void this.maybeAutoNotifyApproaching(
+        trip.id,
+        { lat: input.lat, lng: input.lng },
+        user.id,
+      ).catch(() => undefined);
 
-    // Broadcast real-time location via Socket.io non-blocking (suppressed while driver is on break)
-    if (this.realtimeGateway && !trip.onBreak) {
-      void this.broadcastLocationUpdate(trip, user.driver!.id, input, sample.recordedAt).catch(
-        (err) => this.logger.warn({ err }, 'Failed to emit realtime vehicle location'),
-      );
+      // Broadcast real-time location via Socket.io non-blocking (suppressed while driver is on break)
+      if (this.realtimeGateway && !trip.onBreak) {
+        void this.broadcastLocationUpdate(trip, user.driver!.id, input, sample.recordedAt).catch(
+          (err) => this.logger.warn({ err }, 'Failed to emit realtime vehicle location'),
+        );
+      }
     }
 
     return {
@@ -3512,6 +3521,7 @@ export class TripsService {
       ? {
           route: null,
           etaMinutes: null,
+          totalRemainingEtaMinutes: null,
           distanceKmRemaining: null,
           nextStopId: null,
         }
@@ -3539,6 +3549,7 @@ export class TripsService {
       latest,
       route: routeSnapshot.route,
       etaMinutes: routeSnapshot.etaMinutes,
+      totalRemainingEtaMinutes: routeSnapshot.totalRemainingEtaMinutes,
       distanceKmRemaining: routeSnapshot.distanceKmRemaining,
       nextStopId: routeSnapshot.nextStopId,
       stopsProgress: this.mapStopProgress(trip.stopProgress),
@@ -3549,6 +3560,22 @@ export class TripsService {
       requiresNhvrEwd: Boolean(trip.requiresNhvrEwd),
       podStorageKey: trip.podStorageKey,
     };
+  }
+
+  private fallbackEtaSpeedKmh(): number {
+    return this.config.get('APPROACHING_ETA_SPEED_KMH', { infer: true }) ?? 40;
+  }
+
+  private async computeStopEtaMinutes(
+    from: { lat: number; lng: number },
+    to: { lat: number; lng: number },
+  ): Promise<number> {
+    const speedKmh = this.fallbackEtaSpeedKmh();
+    if (this.valhalla?.isEnabled) {
+      return this.valhalla.etaMinutes(from, to, speedKmh);
+    }
+    const meters = haversineMeters(from.lat, from.lng, to.lat, to.lng);
+    return meters > 0 ? Math.max(1, Math.ceil(((meters / 1000) / speedKmh) * 60)) : 0;
   }
 
   private async buildTripRouteSnapshot(params: {
@@ -3573,11 +3600,13 @@ export class TripsService {
       source: 'valhalla';
     } | null;
     etaMinutes: number | null;
+    totalRemainingEtaMinutes: number | null;
     distanceKmRemaining: number | null;
     nextStopId: string | null;
   }> {
     const remainingStops = this.getRemainingTripStops(params.stops, params.stopProgress);
-    const nextStopId = remainingStops[0]?.id ?? null;
+    const nextStop = remainingStops[0] ?? null;
+    const nextStopId = nextStop?.id ?? null;
 
     const plannedStops = params.stops
       .filter((s) => s.lat != null && s.lng != null)
@@ -3591,35 +3620,57 @@ export class TripsService {
       : plannedStops;
 
     if (waypoints.length >= 2) {
+      const speedKmh = this.fallbackEtaSpeedKmh();
       const valRoute = await this.getCachedValhallaRoute(waypoints);
+      let route: {
+        encodedPolyline: string;
+        distanceKm: number;
+        durationMinutes: number;
+        source: 'valhalla';
+      } | null = null;
+      let totalRemainingEtaMinutes: number;
+      let distanceKmRemaining: number;
+
       if (valRoute && valRoute.encodedPolyline) {
-        const roundedKm = Math.round(valRoute.distanceKm * 10) / 10;
-        return {
-          route: {
-            encodedPolyline: valRoute.encodedPolyline,
-            distanceKm: roundedKm,
-            durationMinutes: valRoute.durationMin,
-            source: 'valhalla',
-          },
-          etaMinutes: valRoute.durationMin,
-          distanceKmRemaining: roundedKm,
-          nextStopId,
+        distanceKmRemaining = Math.round(valRoute.distanceKm * 10) / 10;
+        totalRemainingEtaMinutes = valRoute.durationMin;
+        route = {
+          encodedPolyline: valRoute.encodedPolyline,
+          distanceKm: distanceKmRemaining,
+          durationMinutes: valRoute.durationMin,
+          source: 'valhalla',
         };
+      } else {
+        let totalMeters = 0;
+        for (let i = 0; i < waypoints.length - 1; i += 1) {
+          totalMeters += haversineMeters(
+            waypoints[i].lat,
+            waypoints[i].lng,
+            waypoints[i + 1].lat,
+            waypoints[i + 1].lng,
+          );
+        }
+        distanceKmRemaining = Math.round((totalMeters / 1000) * 10) / 10;
+        totalRemainingEtaMinutes =
+          distanceKmRemaining > 0
+            ? Math.max(1, Math.ceil((distanceKmRemaining / speedKmh) * 60))
+            : 0;
       }
-      let totalMeters = 0;
-      for (let i = 0; i < waypoints.length - 1; i += 1) {
-        totalMeters += haversineMeters(
-          waypoints[i].lat,
-          waypoints[i].lng,
-          waypoints[i + 1].lat,
-          waypoints[i + 1].lng,
-        );
-      }
-      const distKm = Math.round((totalMeters / 1000) * 10) / 10;
+
+      // Keep REST `etaMinutes` aligned 1:1 with WebSocket `emitLiveEtaUpdate` (ETA to next stop).
+      const etaMinutes =
+        params.latest && nextStop && remainingStops.length > 1
+          ? await this.computeStopEtaMinutes(params.latest, {
+              lat: nextStop.lat,
+              lng: nextStop.lng,
+            })
+          : totalRemainingEtaMinutes;
+
       return {
-        route: null,
-        etaMinutes: distKm > 0 ? Math.max(1, Math.ceil((distKm / 40) * 60)) : 0,
-        distanceKmRemaining: distKm,
+        route,
+        etaMinutes,
+        totalRemainingEtaMinutes,
+        distanceKmRemaining,
         nextStopId,
       };
     }
@@ -3628,6 +3679,7 @@ export class TripsService {
       return {
         route: null,
         etaMinutes: 0,
+        totalRemainingEtaMinutes: 0,
         distanceKmRemaining: 0,
         nextStopId: null,
       };
@@ -3636,6 +3688,7 @@ export class TripsService {
     return {
       route: null,
       etaMinutes: null,
+      totalRemainingEtaMinutes: null,
       distanceKmRemaining: null,
       nextStopId,
     };
@@ -3885,14 +3938,10 @@ export class TripsService {
     const nextStop = remaining[0];
     if (!nextStop) return;
 
-    const etaMinutes = this.valhalla?.isEnabled
-      ? await this.valhalla.etaMinutes(origin, { lat: nextStop.lat, lng: nextStop.lng })
-      : Math.max(
-          1,
-          Math.ceil(
-            (haversineMeters(origin.lat, origin.lng, nextStop.lat, nextStop.lng) / 1000 / 40) * 60,
-          ),
-        );
+    const etaMinutes = await this.computeStopEtaMinutes(origin, {
+      lat: nextStop.lat,
+      lng: nextStop.lng,
+    });
 
     this.realtimeGateway.emitEtaUpdate(
       {
@@ -3999,6 +4048,16 @@ export class TripsService {
         })
       : null;
 
+    const pickupContactEmails =
+      stop.stopType === 'PICKUP'
+        ? filterReceiverOnlyEmails(
+            collectStopPickupContactEmails({
+              pickupContactEmail: (stop as { pickupContactEmail?: string | null }).pickupContactEmail,
+            }),
+            [...senderEmails, ...carrierEmails],
+          )
+        : [];
+
     return {
       trip,
       stop,
@@ -4006,6 +4065,7 @@ export class TripsService {
       carrierEmails,
       receiverEmail,
       receiverEmails,
+      pickupContactEmails,
       dropSuburb: stop.suburb,
       dropAddress: dropAddress || null,
       jobTitle: trip.job.title,
@@ -4024,6 +4084,41 @@ export class TripsService {
     if (existing) return existing;
     return this.prisma.tripStopProgress.create({
       data: { tripId, jobStopId, podStatus: 'PENDING' },
+    });
+  }
+
+  private async notifyAtPickupIfNeeded(
+    tripId: string,
+    jobStopId: string,
+    actorUserId?: string,
+  ) {
+    const parties = await this.resolveNotifyParties(tripId, jobStopId);
+    if (parties.stop.stopType !== 'PICKUP' || parties.pickupContactEmails.length === 0) {
+      return;
+    }
+    try {
+      await this.notifications.notifyTripAtPickup({
+        pickupContactEmails: parties.pickupContactEmails,
+        jobId: parties.jobId,
+        jobTitle: parties.jobTitle,
+        pickupSuburb: parties.dropSuburb,
+        pickupAddress: parties.dropAddress,
+        driverName: extractDriverFirstName(parties.driverName),
+        vehicleRego: parties.vehicleRego,
+      });
+    } catch {
+      // Email is best-effort after arrival is recorded.
+    }
+    await this.audit.recordPlatform({
+      action: AuditAction.TRIP_GEOFENCE_ENTER,
+      actorUserId,
+      entityType: 'Trip',
+      entityId: tripId,
+      metadata: {
+        jobStopId,
+        stopType: 'PICKUP',
+        pickupContactNotified: parties.pickupContactEmails.length,
+      },
     });
   }
 
@@ -4088,8 +4183,8 @@ export class TripsService {
   ) {
     const maxEta = this.config.get('APPROACHING_ETA_MAX_MINUTES', { infer: true });
     if (!maxEta || maxEta <= 0) return;
-    const minEta = this.config.get('APPROACHING_ETA_MIN_MINUTES', { infer: true }) ?? 15;
-    const speedKmh = this.config.get('APPROACHING_ETA_SPEED_KMH', { infer: true }) ?? 40;
+    const speedKmh = this.fallbackEtaSpeedKmh();
+    const policy = await this.loadGeofencePolicy();
 
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
@@ -4098,7 +4193,7 @@ export class TripsService {
         stopProgress: true,
       },
     });
-    if (!trip?.startedAt || trip.onBreak) return;
+    if (!trip || trip.onBreak) return;
     if (
       trip.status !== TripStatus.IN_TRANSIT &&
       trip.status !== TripStatus.EN_ROUTE_PICKUP
@@ -4107,6 +4202,52 @@ export class TripsService {
     }
 
     const progressByStop = new Map(trip.stopProgress.map((p) => [p.jobStopId, p]));
+
+    // 1. Check earliest unfinished PICKUP stop with an optional pickupContactEmail first.
+    const pickupTarget = trip.job.stops.find((s) => {
+      if (s.stopType !== 'PICKUP') return false;
+      const email = (s as { pickupContactEmail?: string | null }).pickupContactEmail?.trim();
+      if (!email || !email.includes('@')) return false;
+      const p = progressByStop.get(s.id);
+      if (p?.approachingNotifiedAt) return false;
+      if (p?.enteredAt || p?.exitedAt) return false;
+      if (s.lat == null || s.lng == null) return false;
+      return true;
+    });
+    if (pickupTarget) {
+      // Do not auto-notify Pickup #2+ while an earlier pickup stop is still unfinished.
+      const hasUnfinishedEarlierPickup = trip.job.stops.some((s) => {
+        if (s.stopType !== 'PICKUP' || s.sequence >= pickupTarget.sequence) return false;
+        const p = progressByStop.get(s.id);
+        return !(p?.arrivalRecorded && p?.exitedAt);
+      });
+      if (!hasUnfinishedEarlierPickup) {
+        const pLat = typeof pickupTarget.lat === 'number' ? pickupTarget.lat : Number(pickupTarget.lat);
+        const pLng = typeof pickupTarget.lng === 'number' ? pickupTarget.lng : Number(pickupTarget.lng);
+        if (Number.isFinite(pLat) && Number.isFinite(pLng)) {
+          const pMeters = haversineMeters(point.lat, point.lng, pLat, pLng);
+          if (pMeters > policy.radiusMeters) {
+            const pEta = this.valhalla?.isEnabled
+              ? await this.valhalla.etaMinutes(point, { lat: pLat, lng: pLng }, speedKmh)
+              : ((pMeters / 1000) / speedKmh) * 60;
+            if (pEta <= maxEta) {
+              const pRounded = Math.max(1, Math.round(pEta));
+              await this.recordApproachingNotify({
+                tripId: trip.id,
+                jobStopId: pickupTarget.id,
+                source: 'ETA_AUTO',
+                actorUserId,
+                etaLabel: `~${pRounded} min`,
+              });
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Otherwise check earliest unfinished DROPOFF stop (requires trip started + prior pickups finished).
+    if (!trip.startedAt) return;
     const targetStop = trip.job.stops.find((s) => {
       if (s.stopType !== 'DROPOFF') return false;
       const p = progressByStop.get(s.id);
@@ -4131,6 +4272,10 @@ export class TripsService {
       typeof targetStop.lng === 'number' ? targetStop.lng : Number(targetStop.lng);
     if (!Number.isFinite(stopLat) || !Number.isFinite(stopLng)) return;
 
+    const meters = haversineMeters(point.lat, point.lng, stopLat, stopLng);
+    // Already inside arrival geofence — geofence entry notification handles arrival.
+    if (meters <= policy.radiusMeters) return;
+
     let etaMinutes: number;
     if (this.valhalla?.isEnabled) {
       etaMinutes = await this.valhalla.etaMinutes(
@@ -4139,12 +4284,11 @@ export class TripsService {
         speedKmh,
       );
     } else {
-      const meters = haversineMeters(point.lat, point.lng, stopLat, stopLng);
       etaMinutes = ((meters / 1000) / speedKmh) * 60;
     }
-    if (etaMinutes < minEta || etaMinutes > maxEta) return;
+    if (etaMinutes > maxEta) return;
 
-    const roundedMin = Math.round(etaMinutes);
+    const roundedMin = Math.max(1, Math.round(etaMinutes));
     await this.recordApproachingNotify({
       tripId: trip.id,
       jobStopId: targetStop.id,
@@ -4215,26 +4359,44 @@ export class TripsService {
           // Photo missing on disk — still send text identity.
         }
       }
-      const mail = await this.notifications.notifyTripApproaching({
-        senderEmails: parties.senderEmails,
-        receiverEmail: parties.receiverEmail,
-        receiverEmails: parties.receiverEmails,
-        jobId: parties.jobId,
-        jobTitle: parties.jobTitle,
-        dropSuburb: parties.dropSuburb,
-        dropAddress: parties.dropAddress,
-        etaLabel: params.etaLabel,
-        source: params.source,
-        driverName: extractDriverFirstName(parties.driverName),
-        vehicleRego: parties.vehicleRego,
-        facePhoto: facePhotoAttachment,
-      });
-      sentTo = mail.sentTo;
+      if (parties.stop.stopType === 'PICKUP') {
+        if (parties.pickupContactEmails.length > 0) {
+          const mail = await this.notifications.notifyTripApproachingPickup({
+            pickupContactEmails: parties.pickupContactEmails,
+            jobId: parties.jobId,
+            jobTitle: parties.jobTitle,
+            pickupSuburb: parties.dropSuburb,
+            pickupAddress: parties.dropAddress,
+            etaLabel: params.etaLabel,
+            source: params.source,
+            driverName: extractDriverFirstName(parties.driverName),
+            vehicleRego: parties.vehicleRego,
+            facePhoto: facePhotoAttachment,
+          });
+          sentTo = mail.sentTo;
+        }
+      } else {
+        const mail = await this.notifications.notifyTripApproaching({
+          senderEmails: parties.senderEmails,
+          receiverEmail: parties.receiverEmail,
+          receiverEmails: parties.receiverEmails,
+          jobId: parties.jobId,
+          jobTitle: parties.jobTitle,
+          dropSuburb: parties.dropSuburb,
+          dropAddress: parties.dropAddress,
+          etaLabel: params.etaLabel,
+          source: params.source,
+          driverName: extractDriverFirstName(parties.driverName),
+          vehicleRego: parties.vehicleRego,
+          facePhoto: facePhotoAttachment,
+        });
+        sentTo = mail.sentTo;
+      }
     } catch {
       // Best-effort email after state is recorded.
     }
 
-    if (this.inbox && parties.jobId) {
+    if (this.inbox && parties.jobId && parties.stop.stopType !== 'PICKUP') {
       try {
         const tripRow = await this.prisma.trip.findUnique({
           where: { id: params.tripId },
