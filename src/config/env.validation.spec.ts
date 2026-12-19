@@ -53,5 +53,12 @@ describe('validateEnv (M0-3)', () => {
     expect(() =>
       validateEnv({ ...prodBase, SEED_SUPER_ADMIN_EMAIL: 'cloxadmin@yopmail.com' }),
     ).toThrow(/yopmail/);
+    expect(
+      validateEnv({
+        ...prodBase,
+        SEED_SUPER_ADMIN_EMAIL: 'cloxadmin@yopmail.com',
+        ALLOW_DISPOSABLE_ADMIN_EMAIL: 'true',
+      }).ALLOW_DISPOSABLE_ADMIN_EMAIL,
+    ).toBe(true);
   });
 });

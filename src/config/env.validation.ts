@@ -55,6 +55,8 @@ export const envSchema = z.object({
   EXPOSE_OTP_IN_RESPONSE: booleanFromString.default(false),
   /** Explicit Super Admin seed email (never default to a public disposable inbox). */
   SEED_SUPER_ADMIN_EMAIL: z.string().email().optional(),
+  /** Staging/QA only: allow @yopmail.com on SEED_SUPER_ADMIN_EMAIL when NODE_ENV=production. */
+  ALLOW_DISPOSABLE_ADMIN_EMAIL: booleanFromString.default(false),
   SEED_SUPER_ADMIN_NAME: z.string().default('CLOX Super Admin'),
   THROTTLE_TTL_MS: z.coerce.number().int().positive().default(60_000),
   THROTTLE_LIMIT: z.coerce.number().int().positive().default(10),
@@ -166,7 +168,10 @@ export const envSchema = z.object({
       message: 'PUSH_MOCK must be false in production',
     });
   }
-  if (env.SEED_SUPER_ADMIN_EMAIL?.toLowerCase().endsWith('@yopmail.com')) {
+  if (
+    !env.ALLOW_DISPOSABLE_ADMIN_EMAIL &&
+    env.SEED_SUPER_ADMIN_EMAIL?.toLowerCase().endsWith('@yopmail.com')
+  ) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['SEED_SUPER_ADMIN_EMAIL'],
