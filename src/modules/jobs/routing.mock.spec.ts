@@ -1,5 +1,9 @@
 import {
+  LINEHAUL_LOCK_KM,
+  RECOMMEND_HOURLY_MAX_KM,
+  isSingleStopLinehaulLockedPerKm,
   orderStopsTspObjects,
+  recommendPricingModel,
   estimateRoute,
   routeFromDistanceKm,
   haversineKm,
@@ -86,6 +90,31 @@ describe('routing.mock', () => {
   describe('haversineKm', () => {
     it('is ~0 for identical points', () => {
       expect(haversineKm({ lat: 1, lng: 2 }, { lat: 1, lng: 2 })).toBeLessThan(0.001);
+    });
+  });
+
+  describe('AU pricing recommendation & linehaul lock boundaries', () => {
+    it('recommends HOURLY at <= 100 km and PER_KM at > 100 km for 2-stop runs', () => {
+      expect(RECOMMEND_HOURLY_MAX_KM).toBe(100);
+      expect(recommendPricingModel({ distanceKm: 100, stopCount: 2 })).toEqual({
+        recommendedPricingModel: 'HOURLY',
+        recommendationReason: 'METRO_UNDER_100KM',
+      });
+      expect(recommendPricingModel({ distanceKm: 100.1, stopCount: 2 })).toEqual({
+        recommendedPricingModel: 'PER_KM',
+        recommendationReason: 'REGIONAL_OVER_100KM',
+      });
+      expect(recommendPricingModel({ distanceKm: 300, stopCount: 3 })).toEqual({
+        recommendedPricingModel: 'HOURLY',
+        recommendationReason: 'MULTI_STOP',
+      });
+    });
+
+    it('locks single-stop runs strictly over 250 km to PER_KM', () => {
+      expect(LINEHAUL_LOCK_KM).toBe(250);
+      expect(isSingleStopLinehaulLockedPerKm({ distanceKm: 250, stopCount: 2 })).toBe(false);
+      expect(isSingleStopLinehaulLockedPerKm({ distanceKm: 250.1, stopCount: 2 })).toBe(true);
+      expect(isSingleStopLinehaulLockedPerKm({ distanceKm: 400, stopCount: 3 })).toBe(false);
     });
   });
 });

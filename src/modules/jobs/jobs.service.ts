@@ -75,7 +75,9 @@ import {
   vehicleClassFitsCargo,
 } from './job-pricing.util';
 import {
+  LINEHAUL_LOCK_KM,
   estimateRoute,
+  isSingleStopLinehaulLockedPerKm,
   orderStopsTspObjects,
   recommendPricingModel,
   routeFromDistanceKm,
@@ -260,6 +262,31 @@ export class JobsService {
       vehicleClass: params.vehicleClass,
       requiresDg: params.requiresDg,
     });
+  }
+
+  /**
+   * AU linehaul guardrail: single-stop (A -> B) runs strictly over 250 km must use PER_KM.
+   * Mirrors frontend LINEHAUL_LOCK_KM so API callers cannot bypass the UI lock.
+   */
+  private assertLinehaulPricingModel(params: {
+    pricingModel: 'PER_KM' | 'HOURLY';
+    stopCount: number;
+    distanceKm: number;
+  }): void {
+    if (
+      params.pricingModel === 'HOURLY' &&
+      isSingleStopLinehaulLockedPerKm({
+        distanceKm: params.distanceKm,
+        stopCount: params.stopCount,
+      })
+    ) {
+      throw new BadRequestException({
+        message: `Single-stop linehaul runs over ${LINEHAUL_LOCK_KM} km must use Per-km pricing (route is ${params.distanceKm.toFixed(1)} km).`,
+        code: 'LINEHAUL_REQUIRES_PER_KM',
+        linehaulLockKm: LINEHAUL_LOCK_KM,
+        distanceKm: params.distanceKm,
+      });
+    }
   }
 
   /**
@@ -1864,6 +1891,11 @@ export class JobsService {
       requiresDg,
       fallbackDistanceKm: input.distanceKm,
     });
+    this.assertLinehaulPricingModel({
+      pricingModel: input.pricingModel,
+      stopCount: persistedStops.length,
+      distanceKm: route.distanceKm,
+    });
 
     const pricingVehicleClass = minClass;
     const pricingRow = vehicleClasses.find((c) => c.code === pricingVehicleClass);
@@ -2249,6 +2281,11 @@ export class JobsService {
       vehicleClass: minClass,
       requiresDg,
       fallbackDistanceKm: input.distanceKm,
+    });
+    this.assertLinehaulPricingModel({
+      pricingModel: input.pricingModel,
+      stopCount: persistedStops.length,
+      distanceKm: route.distanceKm,
     });
 
     const pricingVehicleClass = minClass;
@@ -2672,6 +2709,16 @@ export class JobsService {
     }
     if (!job.siteManeuverability || !job.siteFacility) {
       throw new BadRequestException('Site access assessment required');
+    }
+    if (
+      (job.pricingModel === 'HOURLY' || job.pricingModel === 'PER_KM') &&
+      job.routeDistanceKm != null
+    ) {
+      this.assertLinehaulPricingModel({
+        pricingModel: job.pricingModel,
+        stopCount: job.stops.length,
+        distanceKm: job.routeDistanceKm,
+      });
     }
 
     // W3.2 — re-check hard floor at publish (fuel/version may have moved since draft).

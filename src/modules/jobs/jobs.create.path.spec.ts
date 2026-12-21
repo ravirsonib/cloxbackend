@@ -350,4 +350,64 @@ describe('JobsService createJob + list/get paths', () => {
       }),
     );
   });
+
+  it('createJob rejects 2-stop HOURLY jobs strictly over 250 km (LINEHAUL_REQUIRES_PER_KM)', async () => {
+    const valhalla = {
+      isEnabled: true,
+      getRoute: jest.fn().mockResolvedValue({
+        encodedPolyline: 'linehaul_poly6',
+        distanceKm: 260,
+        durationMin: 185,
+        hasToll: false,
+      }),
+    };
+    const prisma = {
+      isConnected: () => true,
+      user: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'user-sender',
+          company: { id: 'co-s', type: CompanyType.SENDER, homeRegionId: null },
+        }),
+      },
+      platformSettings: { findUnique: jest.fn().mockResolvedValue(null) },
+      vehicleClassConfig: { findMany: jest.fn().mockResolvedValue([]) },
+      region: { findUnique: jest.fn().mockResolvedValue(null) },
+      job: {
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn(),
+      },
+    };
+    const senderService = {
+      getBookingEligibility: jest.fn().mockResolvedValue({
+        canBook: true,
+        canDraft: true,
+        goNoGo: { canBook: true },
+      }),
+    };
+    const service = new JobsService(
+      prisma as never,
+      audit as never,
+      senderService as never,
+      payments as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      valhalla as never,
+    );
+
+    await expect(
+      service.createJob(senderPrincipal, {
+        ...createInput(),
+        pricingModel: 'HOURLY',
+        hourlyPattern: 'A',
+      }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({
+        code: 'LINEHAUL_REQUIRES_PER_KM',
+        linehaulLockKm: 250,
+      }),
+    });
+    expect(prisma.job.create).not.toHaveBeenCalled();
+  });
 });

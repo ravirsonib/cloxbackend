@@ -1114,10 +1114,12 @@ export class TripsService {
       }
     }
 
-    if (
-      trip.status === TripStatus.COMPLETED &&
-      (kind === 'tax-invoice' || kind === 'run-sheet' || kind === 'ewd')
-    ) {
+    const kindApplicable =
+      kind === 'tax-invoice' ||
+      (kind === 'run-sheet' && trip.job.pricingModel === 'HOURLY') ||
+      (kind === 'ewd' && this.isNhvrRequiredTrip(trip));
+
+    if (trip.status === TripStatus.COMPLETED && kindApplicable) {
       let fileMissing = !storageKey;
       if (
         !fileMissing &&
@@ -2677,8 +2679,9 @@ export class TripsService {
 
   /**
    * Determines whether a trip falls under NHVR Fatigue/EWD rules (>100 km
-   * total distance or crossing state borders) versus a local run sheet trip
-   * (<=100 km within a single state).
+   * route/odometer distance). Under Australian HVNL, local area work is
+   * <= 100 km (including short border-town runs like Gold Coast <-> Tweed Heads
+   * or Albury <-> Wodonga), while > 100 km triggers Work Diary / EWD rules.
    */
   private isNhvrRequiredTrip(trip: {
     odometerStartKm?: number | null;
@@ -2689,12 +2692,6 @@ export class TripsService {
       stops?: Array<{ state?: string | null }>;
     } | null;
   }): boolean {
-    const states = new Set(
-      (trip.job?.stops ?? [])
-        .map((s) => (s.state ?? '').trim().toUpperCase())
-        .filter((s) => s.length > 0),
-    );
-    if (states.size > 1) return true;
     const odoDistance =
       trip.odometerStartKm != null && trip.odometerEndKm != null
         ? Math.max(0, trip.odometerEndKm - trip.odometerStartKm)
@@ -2709,8 +2706,7 @@ export class TripsService {
 
   /**
    * Generates a Trip-level NHVR Electronic Work Diary (EWD) PDF for trips
-   * exceeding 100 km or crossing state borders, including HVNL s319 work/rest
-   * intervals recorded during the trip.
+   * exceeding 100 km, including HVNL s319 work/rest intervals recorded during the trip.
    */
   private async buildTripEwdPdf(params: {
     trip: {
@@ -2839,7 +2835,7 @@ export class TripsService {
               label: 'Classification',
               value:
                 states.length > 1
-                  ? `Long-Haul (Interstate: ${states.join(' -> ')})`
+                  ? `Long-Haul Interstate (>100 km: ${states.join(' -> ')})`
                   : `Long-Haul (>100 km: ${trip.job.routeDistanceKm ?? '-'} km)`,
             },
             { label: 'Odometer Start', value: trip.odometerStartKm != null ? `${trip.odometerStartKm} km` : '-' },
@@ -2860,7 +2856,7 @@ export class TripsService {
         {
           title: 'Record Notice',
           paragraphs: [
-            'This Trip EWD record is generated for journeys exceeding 100 km or crossing state/territory borders.',
+            'This Trip EWD record is generated for journeys exceeding 100 km.',
             'Work & rest log records are retained in append-only storage for internal review and 3-year auditability. Drivers must continue to maintain an official written or approved work diary where required by law.',
           ],
         },
@@ -3127,10 +3123,12 @@ export class TripsService {
       buffer: invoicePdf,
     });
 
-    // NHVR v1.0 rule:
-    // - Trips > 100 km or interstate require NHVR Electronic Work Diary (Trip EWD PDF).
-    // - Local trips (<= 100 km within a single state) receive an Official Run Sheet PDF.
+    // Decoupled billing vs compliance artifacts (AU HVNL + Clox Run Sheet spec):
+    // - Trip EWD PDF: generated for trips > 100 km (NHVR fatigue/work-rest compliance).
+    // - Hourly Run Sheet PDF: generated for all HOURLY jobs (billing/payroll record),
+    //   independently of distance (a > 100 km HOURLY job receives both; a <= 100 km PER_KM job receives neither).
     const requiresNhvrEwd = this.isNhvrRequiredTrip(trip);
+    const requiresHourlyRunSheet = trip.job.pricingModel === 'HOURLY';
     let runSheetKey: string | null = null;
     let runSheetPdf: Buffer | null = null;
     let ewdKey: string | null = null;
@@ -3151,7 +3149,9 @@ export class TripsService {
         buffer: ewdPdf,
       });
       ewdKey = ewdArtifact.storageKey;
-    } else {
+    }
+
+    if (requiresHourlyRunSheet) {
       runSheetPdf = await this.buildHourlyRunSheetPdf({
         trip,
         driverName,

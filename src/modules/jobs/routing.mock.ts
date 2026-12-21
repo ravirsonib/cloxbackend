@@ -34,8 +34,22 @@ export type PricingRecommendationReason =
   | 'METRO_UNDER_100KM'
   | 'REGIONAL_OVER_100KM';
 
-/** Australian metro/regional recommendation threshold (km). */
+/** Australian metro/regional recommendation threshold (km): <= 100 km -> HOURLY, > 100 km -> PER_KM. */
 export const RECOMMEND_HOURLY_MAX_KM = 100;
+
+/** Single-stop routes strictly over this distance (km) must use PER_KM (AU linehaul lock). */
+export const LINEHAUL_LOCK_KM = 250;
+
+export function isSingleStopLinehaulLockedPerKm(params: {
+  distanceKm: number;
+  stopCount: number;
+}): boolean {
+  return (
+    params.stopCount <= 2 &&
+    Number.isFinite(params.distanceKm) &&
+    params.distanceKm > LINEHAUL_LOCK_KM
+  );
+}
 
 export function recommendPricingModel(params: {
   distanceKm: number;
