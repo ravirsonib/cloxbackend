@@ -37,10 +37,19 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import {
-  hasUsableDriverLicenceDocument,
-  USABLE_COMPLIANCE_DOC_STATUSES,
-} from '../jobs/assignment-gates';
+import { hasUsableDriverLicenceDocument } from '../jobs/assignment-gates';
+
+/**
+ * Document statuses accepted when a driver submits onboarding/renewal files for Ops review
+ * (UPLOADED right after confirm, UNDER_REVIEW once attached to a carrier review case,
+ * or APPROVED when retaining an already-verified document).
+ * Operational assignability gates still strictly require USABLE_COMPLIANCE_DOC_STATUSES (APPROVED only).
+ */
+const SUBMITTED_DRIVER_DOC_STATUSES: ComplianceDocStatus[] = [
+  ComplianceDocStatus.UPLOADED,
+  ComplianceDocStatus.UNDER_REVIEW,
+  ComplianceDocStatus.APPROVED,
+];
 
 @Injectable()
 export class DriverService {
@@ -293,39 +302,54 @@ export class DriverService {
     this.ensureDatabase();
     const user = await this.requireDriver(principal);
     const driver = user.driver!;
-    const licenceDocumentUploaded = await hasUsableDriverLicenceDocument(
-      this.prisma,
-      driver.id,
-    );
-    const [bfmDoc, dgDoc] = await Promise.all([
-      this.prisma.complianceDocument.findFirst({
-        where: {
-          driverId: driver.id,
-          docType: ComplianceDocType.BFM_CERTIFICATE,
-          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
-        },
-        orderBy: { updatedAt: 'desc' },
-        select: { id: true, status: true, expiresAt: true },
-      }),
-      this.prisma.complianceDocument.findFirst({
-        where: {
-          driverId: driver.id,
-          docType: ComplianceDocType.DG_LICENCE,
-          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
-        },
-        orderBy: { updatedAt: 'desc' },
-        select: { id: true, status: true, expiresAt: true },
-      }),
-    ]);
+    const now = new Date();
+    const [licenceDocumentApproved, submittedLicenceDoc, bfmDoc, dgDoc] =
+      await Promise.all([
+        hasUsableDriverLicenceDocument(this.prisma, driver.id, now),
+        this.prisma.complianceDocument?.findFirst
+          ? this.prisma.complianceDocument.findFirst({
+              where: {
+                driverId: driver.id,
+                docType: ComplianceDocType.DRIVER_LICENCE,
+                status: { in: SUBMITTED_DRIVER_DOC_STATUSES },
+                OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+              },
+              select: { id: true },
+            })
+          : Promise.resolve(null),
+        this.prisma.complianceDocument?.findFirst
+          ? this.prisma.complianceDocument.findFirst({
+              where: {
+                driverId: driver.id,
+                docType: ComplianceDocType.BFM_CERTIFICATE,
+                status: { in: SUBMITTED_DRIVER_DOC_STATUSES },
+              },
+              orderBy: { updatedAt: 'desc' },
+              select: { id: true, status: true, expiresAt: true },
+            })
+          : Promise.resolve(null),
+        this.prisma.complianceDocument?.findFirst
+          ? this.prisma.complianceDocument.findFirst({
+              where: {
+                driverId: driver.id,
+                docType: ComplianceDocType.DG_LICENCE,
+                status: { in: SUBMITTED_DRIVER_DOC_STATUSES },
+              },
+              orderBy: { updatedAt: 'desc' },
+              select: { id: true, status: true, expiresAt: true },
+            })
+          : Promise.resolve(null),
+      ]);
+    const licenceDocumentSubmitted = Boolean(submittedLicenceDoc);
     const goNoGo = this.goNoGo(driver, {
-      licenceDocumentUploaded,
+      licenceDocumentUploaded: licenceDocumentApproved,
       userName: user.name,
       userPhone: user.phone,
     });
     let step = this.wizardStep(driver, { name: user.name, phone: user.phone });
-    // Stay on licence until a usable DRIVER_LICENCE file exists (even if fields + NHVR are set).
+    // Stay on licence until a submitted DRIVER_LICENCE file exists (even if fields + NHVR are set).
     if (
-      !licenceDocumentUploaded &&
+      !licenceDocumentSubmitted &&
       driver.inviteAcceptedAt &&
       driver.status !== DriverStatus.SUSPENDED &&
       step !== 'accept'
@@ -396,7 +420,7 @@ export class DriverService {
         id: input.licenceDocumentId,
         driverId: driver.id,
         docType: ComplianceDocType.DRIVER_LICENCE,
-        status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+        status: { in: SUBMITTED_DRIVER_DOC_STATUSES },
       },
     });
     if (!doc) {
@@ -413,7 +437,7 @@ export class DriverService {
           id: input.facePhotoDocumentId,
           driverId: driver.id,
           docType: ComplianceDocType.SELFIE,
-          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+          status: { in: SUBMITTED_DRIVER_DOC_STATUSES },
         },
       });
       if (!face) {
@@ -431,7 +455,7 @@ export class DriverService {
           id: input.bfmDocumentId,
           driverId: driver.id,
           docType: ComplianceDocType.BFM_CERTIFICATE,
-          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+          status: { in: SUBMITTED_DRIVER_DOC_STATUSES },
         },
       });
       if (!bfm) {
@@ -448,7 +472,7 @@ export class DriverService {
           id: input.dgDocumentId,
           driverId: driver.id,
           docType: ComplianceDocType.DG_LICENCE,
-          status: { in: USABLE_COMPLIANCE_DOC_STATUSES },
+          status: { in: SUBMITTED_DRIVER_DOC_STATUSES },
         },
       });
       if (!dg) {

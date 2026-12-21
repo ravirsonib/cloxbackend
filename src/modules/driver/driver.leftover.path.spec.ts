@@ -466,6 +466,99 @@ describe('DriverService acceptInvite + submitProfile leftovers', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  it('submitProfile accepts newly uploaded/under-review docs while getOnboarding keeps canBeAssigned false until APPROVED', async () => {
+    const future = new Date(Date.now() + 86_400_000 * 30)
+      .toISOString()
+      .slice(0, 10);
+    const docs = [
+      { id: 'doc-lic', driverId: 'drv-1', docType: 'DRIVER_LICENCE', status: ComplianceDocStatus.UNDER_REVIEW },
+      { id: 'doc-selfie', driverId: 'drv-1', docType: 'SELFIE', status: ComplianceDocStatus.UPLOADED },
+      { id: 'doc-bfm', driverId: 'drv-1', docType: 'BFM_CERTIFICATE', status: ComplianceDocStatus.UNDER_REVIEW },
+      { id: 'doc-dg', driverId: 'drv-1', docType: 'DG_LICENCE', status: ComplianceDocStatus.UPLOADED },
+    ];
+    const findFirst = jest.fn(
+      ({ where }: { where: { id?: string; driverId?: string; docType?: string; status?: { in: ComplianceDocStatus[] } } }) =>
+        Promise.resolve(
+          docs.find(
+            (d) =>
+              (!where.id || d.id === where.id) &&
+              (!where.driverId || d.driverId === where.driverId) &&
+              (!where.docType || d.docType === where.docType) &&
+              (!where.status?.in || where.status.in.includes(d.status)),
+          ) ?? null,
+        ),
+    );
+    const prisma = {
+      isConnected: () => true,
+      user: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValueOnce(driverUser())
+          .mockResolvedValueOnce(
+            driverUser({
+              licenceNo: 'L1',
+              licenceClass: 'HC',
+              licenceExpiry: new Date(`${future}T23:59:59.000Z`),
+              nhvrAcknowledgedAt: new Date(),
+              status: DriverStatus.PENDING_REVIEW,
+              emergencyContactName: personalProfile.emergencyContactName,
+              emergencyContactPhone: personalProfile.emergencyContactPhone,
+              addressLine1: personalProfile.addressLine1,
+              suburb: personalProfile.suburb,
+              state: personalProfile.state,
+              postcode: personalProfile.postcode,
+            }),
+          ),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      company: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'co-c',
+          status: CompanyStatus.BID_ELIGIBLE,
+          homeRegionId: 'reg-vic',
+          type: CompanyType.CARRIER,
+          legalName: 'Carrier Co',
+        }),
+      },
+      complianceCase: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({
+          id: 'case-drv',
+          status: ComplianceCaseStatus.OPEN,
+          caseType: ComplianceCaseType.CARRIER_DRIVER_LICENCE,
+          regionId: 'reg-vic',
+        }),
+      },
+      complianceDocument: {
+        findFirst,
+        findMany: jest.fn().mockResolvedValue([{ id: 'doc-lic', driverId: 'drv-1' }]),
+        updateMany: jest.fn(),
+      },
+      driver: {
+        update: jest.fn().mockResolvedValue({ id: 'drv-1', status: DriverStatus.PENDING_REVIEW }),
+      },
+      $transaction: jest.fn(async (ops: unknown[]) => ops),
+    };
+    const result = await makeService(prisma).submitProfile(driverPrincipal, {
+      ...personalProfile,
+      licenceNo: 'L1',
+      licenceClass: 'HC',
+      licenceExpiry: future,
+      nhvrAcknowledged: true,
+      licenceDocumentId: 'doc-lic',
+      facePhotoDocumentId: 'doc-selfie',
+      bfmDocumentId: 'doc-bfm',
+      dgDocumentId: 'doc-dg',
+    });
+    expect(result.step).toBe('complete');
+    expect(result.driver.status).toBe(DriverStatus.PENDING_REVIEW);
+    expect(result.driver.bfmDocument?.id).toBe('doc-bfm');
+    expect(result.driver.dgDocument?.id).toBe('doc-dg');
+    // Operational assignability gate still requires Ops-APPROVED DRIVER_LICENCE (QA-CMP-01).
+    expect(result.goNoGo.licenceDocumentUploaded).toBe(false);
+    expect(result.goNoGo.canBeAssigned).toBe(false);
+  });
+
   it('suspendExpiredLicences returns 0 when db down', async () => {
     const service = makeService({ isConnected: () => false });
     await expect(service.suspendExpiredLicences()).resolves.toEqual({ suspended: 0 });
