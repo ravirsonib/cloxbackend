@@ -535,6 +535,7 @@ export class ExceptionsService {
         carrierLegalName: trip.assignment.carrierCompany.legalName,
         vehicleRegistration: trip.assignment.vehicle?.registration ?? null,
         jobTitle: trip.job.title,
+        jobRefCode: (trip.job as { refCode?: string | null }).refCode ?? null,
         carrierEmails,
         senderEmail,
       });
@@ -2064,6 +2065,7 @@ export class ExceptionsService {
     carrierLegalName: string;
     vehicleRegistration: string | null;
     jobTitle: string | null;
+    jobRefCode?: string | null;
     carrierEmails: string[];
     senderEmail: string | null;
   }): Promise<Parameters<ExceptionsService['mapException']>[0]> {
@@ -2073,10 +2075,11 @@ export class ExceptionsService {
     }
     const tripId = exception.tripId ?? 'unlinked';
     const exShort = exception.id.slice(0, 8);
+    const jobCode = params.jobRefCode ?? exception.jobId.slice(0, 8);
     const pdf = await buildBrandedPdf({
       documentTitle: 'Exception report',
-      subtitle: `${exception.kind} | ${exShort}`,
-      headerRef: `CLOX-exception-${exShort} | ${exception.kind}`,
+      subtitle: `${exception.kind} | Job ${jobCode} | ${exShort}`,
+      headerRef: `CLOX-exception-${exShort} | Job ${jobCode}`,
       logo: loadCloxLogoBuffer(),
       footerNote: 'CLOX | Confidential | System-generated exception report',
       sections: [
@@ -2084,7 +2087,8 @@ export class ExceptionsService {
           title: 'Exception details',
           rows: [
             { label: 'Exception id', value: exception.id },
-            { label: 'Job', value: params.jobTitle || exception.jobId },
+            { label: 'Job ID', value: jobCode },
+            { label: 'Job', value: params.jobTitle || jobCode },
             { label: 'Kind', value: exception.kind },
             { label: 'Phase', value: exception.phase },
             { label: 'Opened', value: formatPdfAuDateTime(exception.openedAt) },

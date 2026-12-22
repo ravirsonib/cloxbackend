@@ -22,6 +22,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { pickPrimaryFarePaymentEvent } from '../jobs/assignment-status.util';
+import { effectivePlatformGstPercent, splitIncGst } from '../trips/geofence.util';
 import { RevenueSplitService } from './revenue-split.service';
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import { buildCsv } from '../../shared/csv';
@@ -64,16 +65,19 @@ type FinanceLedgerRow = {
 };
 
 /** AU GST inclusive → ex + GST (cents). Settlement lines store inclusive cents. */
-function splitIncGstCents(amountIncGstCents: number): {
+function splitIncGstCents(
+  amountIncGstCents: number,
+  gstPercent: number = 10,
+): {
   amountExGstCents: number;
   gstCents: number;
   amountIncGstCents: number;
 } {
-  const amountExGstCents = Math.round(amountIncGstCents / 1.1);
+  const split = splitIncGst(amountIncGstCents, gstPercent);
   return {
-    amountExGstCents,
-    gstCents: amountIncGstCents - amountExGstCents,
-    amountIncGstCents,
+    amountExGstCents: split.amountExGstCents,
+    gstCents: split.amountGstCents,
+    amountIncGstCents: split.amountIncGstCents,
   };
 }
 
@@ -181,6 +185,21 @@ export class FinanceService {
       }
     }
     return this.config?.get<number>('STRIPE_CARRIER_CLEARING_DAYS') ?? 7;
+  }
+
+  private async getEffectiveGstPercent(): Promise<number> {
+    if (this.prisma?.isConnected?.()) {
+      try {
+        const settings = await this.prisma.platformSettings?.findUnique?.({
+          where: { id: 'default' },
+          select: { gstPercent: true, cloxGstRegistered: true },
+        });
+        return effectivePlatformGstPercent(settings);
+      } catch {
+        // Fallback to default AU GST
+      }
+    }
+    return 10;
   }
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -761,6 +780,7 @@ export class FinanceService {
             tradingName: true,
             stripeConnectAccountId: true,
             stripeConnectPayoutsEnabled: true,
+            gstRegistered: true,
           },
         },
       },
@@ -870,7 +890,10 @@ export class FinanceService {
     );
     const activeTripsCount = activeAssignments.length;
 
-    const clearingDays = await this.getCarrierClearingDays();
+    const [clearingDays, effectiveGstPercent] = await Promise.all([
+      this.getCarrierClearingDays(),
+      this.getEffectiveGstPercent(),
+    ]);
     // Resolve this carrier's effective split (national + per-carrier uplift, e.g. 80/20).
     let carrierPercent = 70;
     if (this.revenueSplit) {
@@ -985,6 +1008,8 @@ export class FinanceService {
       payoutsEnabled: Boolean(user?.company?.stripeConnectPayoutsEnabled),
       carrierPercent,
       clearingDays,
+      gstPercent: effectiveGstPercent,
+      gstRegistered: user?.company?.gstRegistered !== false,
       summary: {
         totalEarnedCents,
         clearingCents,
@@ -1154,8 +1179,10 @@ export class FinanceService {
     // Include paid surcharges (e.g. mass / waiting) in total gross spend.
     totalSpendIncGstCents += surchargesSpendCents;
 
-    const totalSpendExGstCents = Math.round(totalSpendIncGstCents / 1.1);
-    const totalGstCents = totalSpendIncGstCents - totalSpendExGstCents;
+    const effectiveGstPercent = await this.getEffectiveGstPercent();
+    const spendSplit = splitIncGst(totalSpendIncGstCents, effectiveGstPercent);
+    const totalSpendExGstCents = spendSplit.amountExGstCents;
+    const totalGstCents = spendSplit.amountGstCents;
 
     const jobSpendHistory = jobs.map((j) => {
       const fareCharge = pickPrimaryFarePaymentEvent(j.paymentEvents);
@@ -1196,6 +1223,7 @@ export class FinanceService {
     return {
       companyName: user?.company?.tradingName || user?.company?.legalName || 'Sender',
       gstRegistered: Boolean(user?.company?.gstRegistered),
+      gstPercent: effectiveGstPercent,
       summary: {
         totalSpendIncGstCents,
         totalSpendExGstCents,
@@ -1313,10 +1341,11 @@ export class FinanceService {
       companies.map((c) => [c.id, c.tradingName || c.legalName || c.id]),
     );
 
+    const effectiveGstPercent = await this.getEffectiveGstPercent();
     const rows: FinanceLedgerRow[] = [];
 
     for (const line of settlementLines) {
-      const amounts = splitIncGstCents(line.amountCents);
+      const amounts = splitIncGstCents(line.amountCents, effectiveGstPercent);
       const carrierId = line.job?.assignment?.carrierCompanyId;
       const senderId = line.job?.senderCompanyId;
       const companyName =
@@ -1470,8 +1499,9 @@ export class FinanceService {
 
     this.assertExportRowBudget(lines.length);
 
+    const effectiveGstPercent = await this.getEffectiveGstPercent();
     const rows: FinanceLedgerRow[] = lines.map((line) => {
-      const amounts = splitIncGstCents(line.amountCents);
+      const amounts = splitIncGstCents(line.amountCents, effectiveGstPercent);
       return {
         date: line.createdAt.toISOString(),
         jobId: line.jobId ?? line.job?.id ?? '',
@@ -1521,7 +1551,7 @@ export class FinanceService {
 
     const company = await this.prisma.company.findUnique({
       where: { id: companyId },
-      select: { legalName: true, tradingName: true },
+      select: { legalName: true, tradingName: true, gstRegistered: true },
     });
     const companyName = company?.tradingName || company?.legalName || companyId;
 
@@ -1551,9 +1581,11 @@ export class FinanceService {
 
     this.assertExportRowBudget(settlementLines.length + transfers.length);
 
+    const effectiveGstPercent = await this.getEffectiveGstPercent();
+    const carrierGstRate = company?.gstRegistered === false ? 0 : effectiveGstPercent;
     const rows: FinanceLedgerRow[] = [];
     for (const line of settlementLines) {
-      const amounts = splitIncGstCents(line.amountCents);
+      const amounts = splitIncGstCents(line.amountCents, carrierGstRate);
       rows.push({
         date: line.createdAt.toISOString(),
         jobId: line.jobId ?? line.job?.id ?? '',
@@ -1621,7 +1653,7 @@ export class FinanceService {
 
     const company = await this.prisma.company.findUnique({
       where: { id: companyId },
-      select: { legalName: true, tradingName: true },
+      select: { legalName: true, tradingName: true, gstRegistered: true },
     });
     const companyName = company?.tradingName || company?.legalName || companyId;
 

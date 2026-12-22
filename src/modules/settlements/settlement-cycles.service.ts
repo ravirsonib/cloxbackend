@@ -560,7 +560,7 @@ export class SettlementCyclesService {
               adminUserIds,
               type: 'COMPLIANCE_APPROVED', // System notification
               title: `Settlement Cycle Completed: ${cycle.cycleNumber}`,
-              body: `Disbursed $${(totalDisbursedCents / 100).toFixed(2)} AUD (${lineIdsToMarkPaid.length} lines). Carrier: $${(carrierPayoutCents / 100).toFixed(2)}, Admins: $${(adminPayoutCents / 100).toFixed(2)}, HQ Holding: $${(hqHoldingCents / 100).toFixed(2)}.`,
+              body: `Disbursed A$${(totalDisbursedCents / 100).toFixed(2)} AUD (${lineIdsToMarkPaid.length} lines). Carrier: A$${(carrierPayoutCents / 100).toFixed(2)}, Admins: A$${(adminPayoutCents / 100).toFixed(2)}, HQ Holding: A$${(hqHoldingCents / 100).toFixed(2)}.`,
               href: '/finance',
               entityType: 'SettlementCycle',
               entityId: cycle.id,
@@ -573,7 +573,7 @@ export class SettlementCyclesService {
     }
 
     this.logger.log(
-      `Settlement cycle ${cycle.cycleNumber} disbursed successfully: $${(totalDisbursedCents / 100).toFixed(2)} AUD across ${lineIdsToMarkPaid.length} lines`,
+      `Settlement cycle ${cycle.cycleNumber} disbursed successfully: A$${(totalDisbursedCents / 100).toFixed(2)} AUD across ${lineIdsToMarkPaid.length} lines`,
     );
 
     return {

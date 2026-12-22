@@ -27,6 +27,8 @@ import {
 import {
   assertUnitsComplete,
   defaultCombinationConfigForClass,
+  formatUnitRoles,
+  pickBestRwcDocForUnit,
   RWC_BID_READY_STATUSES,
   type CombinationConfigCode,
   type VehicleUnitRoleCode,
@@ -41,6 +43,7 @@ import { RateFloorService } from '../rate-floor/rate-floor.service';
 import { exGstToIncGstCents } from '../rate-floor/rate-floor.calc';
 import { inferJobBodyCode } from '../rate-floor/rate-floor.body';
 import { applyGstCents } from '../jobs/class-pricing.util';
+import { effectivePlatformGstPercent } from '../trips/geofence.util';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RevenueSplitService } from '../settlements/revenue-split.service';
@@ -107,9 +110,9 @@ export class MatchingService {
     try {
       const settings = await this.prisma.platformSettings.findUnique({
         where: { id: 'default' },
-        select: { gstPercent: true },
+        select: { gstPercent: true, cloxGstRegistered: true },
       });
-      return settings?.gstPercent ?? 10.0;
+      return effectivePlatformGstPercent(settings);
     } catch {
       return 10.0;
     }
@@ -809,6 +812,7 @@ export class MatchingService {
             });
         return {
           id: j.id,
+          refCode: j.refCode ?? null,
           title: j.title,
           status: j.status,
           matchStatus: matchByJobId.get(j.id)?.eligible ? ('READY' as const) : ('NEAR_MATCH' as const),
@@ -915,9 +919,12 @@ export class MatchingService {
     );
 
     return {
-      netPayoutHint: carrierGstRegistered
-        ? 'Amounts show your payout (inc GST).'
-        : 'Amounts show your payout (no GST — ABN not GST-registered).',
+      netPayoutHint: !carrierGstRegistered
+        ? 'Amounts show your payout (no GST — ABN not GST-registered).'
+        : gstPercent > 0
+          ? 'Amounts show your payout (inc GST).'
+          : 'Amounts show your payout (no GST — platform GST is 0%).',
+      gstPercent,
       carrierPercent: effectiveCarrierPercent,
       nationalCarrierPercent: carrierPercent,
       carrierGstRegistered,
@@ -1008,9 +1015,9 @@ export class MatchingService {
       });
     }
 
+    const rwcNow = new Date();
     const rwcDocs = await this.prisma.complianceDocument.findMany({
       where: {
-        companyId: company.id,
         vehicleId: vehicle.id,
         docType: ComplianceDocType.RWC,
       },
@@ -1035,14 +1042,16 @@ export class MatchingService {
             },
           ];
     const unitInputs = unitRows.map((u) => {
-      const doc =
-        (u.id ? rwcDocs.find((d) => d.vehicleUnitId === u.id) : undefined) ??
-        (u.role === 'POWERED'
-          ? rwcDocs.find((d) => !d.vehicleUnitId) ?? null
-          : null);
+      const role = u.role as VehicleUnitRoleCode;
+      const doc = pickBestRwcDocForUnit(rwcDocs, u.id, role, rwcNow);
+      const effectiveRego = u.registration?.trim()
+        ? u.registration
+        : role === 'POWERED'
+          ? vehicle.registration
+          : null;
       return {
-        role: u.role as VehicleUnitRoleCode,
-        registration: u.registration,
+        role,
+        registration: effectiveRego,
         rwc: doc
           ? { status: String(doc.status), expiresAt: doc.expiresAt }
           : null,
@@ -1052,15 +1061,41 @@ export class MatchingService {
       vehicleClass,
       combinationConfig,
       unitInputs,
-      new Date(),
+      rwcNow,
       RWC_BID_READY_STATUSES,
     );
     if (!unitsReady.ok) {
+      const onlyMissingRego =
+        unitsReady.missingRoles.length === 0 &&
+        unitsReady.missingRwc.length === 0 &&
+        unitsReady.expiredRwc.length === 0 &&
+        unitsReady.missingRegistration.length > 0;
+      if (onlyMissingRego) {
+        throw new BadRequestException({
+          message: `This vehicle cannot bid until a registration plate is entered for: ${formatUnitRoles(unitsReady.missingRegistration)}. Update the vehicle in Fleet Management.`,
+          code: 'VEHICLE_UNIT_REGISTRATION_MISSING',
+          missingRegistration: unitsReady.missingRegistration,
+        });
+      }
+      if (unitsReady.expiredRwc.length > 0 && unitsReady.missingRwc.length === 0 && unitsReady.missingRoles.length === 0) {
+        throw new BadRequestException({
+          message: `This vehicle cannot bid because Roadworthy / COI has expired for: ${formatUnitRoles(unitsReady.expiredRwc)}. Upload a renewed certificate in Fleet Management.`,
+          code: 'VEHICLE_RWC_UNITS_NOT_APPROVED',
+          expiredRwc: unitsReady.expiredRwc,
+          missingRegistration: unitsReady.missingRegistration,
+        });
+      }
+      const unapprovedRoles = [
+        ...unitsReady.missingRoles,
+        ...unitsReady.missingRwc,
+        ...unitsReady.expiredRwc,
+      ];
       throw new BadRequestException({
-        message:
-          'This vehicle cannot bid until CLOX Ops has approved Roadworthy / COI for every required unit (prime mover and trailers)',
+        message: `This vehicle cannot bid until CLOX Ops has approved Roadworthy / COI for: ${formatUnitRoles(unapprovedRoles)}.`,
         code: 'VEHICLE_RWC_UNITS_NOT_APPROVED',
+        missingRoles: unitsReady.missingRoles,
         missingRwc: unitsReady.missingRwc,
+        expiredRwc: unitsReady.expiredRwc,
         missingRegistration: unitsReady.missingRegistration,
       });
     }

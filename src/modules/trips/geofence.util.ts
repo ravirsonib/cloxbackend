@@ -108,6 +108,20 @@ export function waitOverageMinutes(freeWaitEndsAt: Date, now = new Date()): numb
   return Math.floor(ms / 60_000);
 }
 
+/**
+ * Effective platform GST rate (%) from PlatformSettings.
+ * Returns 0 when CLOX is not GST-registered (`cloxGstRegistered === false`);
+ * otherwise returns configured `gstPercent` (defaulting to 10%).
+ */
+export function effectivePlatformGstPercent(
+  row: { gstPercent?: number | null; cloxGstRegistered?: boolean | null } | null | undefined,
+): number {
+  if (row?.cloxGstRegistered === false) return 0;
+  return row?.gstPercent != null && Number.isFinite(row.gstPercent) && row.gstPercent >= 0
+    ? row.gstPercent
+    : 10;
+}
+
 /** Split inc-GST cents into ex/gst/inc (defaults to 10% GST). */
 export function splitIncGst(incGstCents: number, gstRatePercent: number = 10): {
   amountExGstCents: number;

@@ -81,11 +81,11 @@ export function formatAuDate(date: Date | string): string {
   return `${dd}/${mm}/${yyyy}`;
 }
 
-/** Format integer AUD cents as `$1,000.00` (handles negative adjustment amounts cleanly). */
+/** Format integer AUD cents as `A$1,000.00` (handles negative adjustment amounts cleanly). */
 export function formatAudAmount(cents: number): string {
   const sign = cents < 0 ? '-' : '';
   const abs = Math.abs(cents) / 100;
-  return `${sign}$${abs.toLocaleString('en-AU', {
+  return `${sign}A$${abs.toLocaleString('en-AU', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;

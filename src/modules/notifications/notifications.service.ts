@@ -1029,7 +1029,7 @@ export class NotificationsService {
     const jobLabel = params.jobTitle || jobRef;
     const amount =
       params.estimateIncGstCents != null
-        ? `$${(params.estimateIncGstCents / 100).toFixed(2)}`
+        ? `A$${(params.estimateIncGstCents / 100).toFixed(2)}`
         : null;
     const details: EmailDetailRow[] = [
       { label: 'Job', value: jobLabel },
@@ -1099,7 +1099,7 @@ export class NotificationsService {
     etaMinutes: number | null;
   }) {
     const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
-    const amount = `$${(params.amountIncGstCents / 100).toFixed(2)}`;
+    const amount = `A$${(params.amountIncGstCents / 100).toFixed(2)}`;
     const jobLabel = params.jobTitle || jobRef;
     const details: EmailDetailRow[] = [
       { label: 'Job', value: jobLabel },
@@ -1183,7 +1183,7 @@ export class NotificationsService {
     pickupAt?: Date | null;
   }) {
     const jobRef = await this.resolveJobRef(params.jobId, params.jobRefCode);
-    const amount = `$${(params.amountIncGstCents / 100).toFixed(2)}`;
+    const amount = `A$${(params.amountIncGstCents / 100).toFixed(2)}`;
     const jobLabel = params.jobTitle || jobRef;
     const pickupLabel = params.pickupAt
       ? params.pickupAt.toLocaleString('en-AU', {
@@ -2498,7 +2498,7 @@ export class NotificationsService {
           ? [
               {
                 label: 'Total (inc GST)',
-                value: `$${(params.totalIncGstCents / 100).toFixed(2)} AUD`,
+                value: `A$${(params.totalIncGstCents / 100).toFixed(2)} AUD`,
               } satisfies EmailDetailRow,
             ]
           : []),

@@ -14,6 +14,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { buildBrandedPdf, loadCloxLogoBuffer } from '../trips/branded-pdf.util';
+import { effectivePlatformGstPercent } from '../trips/geofence.util';
 import { buildCsv } from '../../shared/csv';
 import {
   DEFAULT_CLOX_ABN,
@@ -144,7 +145,7 @@ export class AtoReportingService {
     return {
       cloxLegalName: row?.cloxLegalName ?? DEFAULT_CLOX_ISSUER_NAME,
       cloxAbn: row?.cloxAbn ?? DEFAULT_CLOX_ABN,
-      gstPercent: row?.gstPercent ?? 10,
+      gstPercent: effectivePlatformGstPercent(row),
       serrExportEnabled: row?.serrExportEnabled ?? false,
     };
   }
@@ -352,7 +353,7 @@ export class AtoReportingService {
                       formatAudAmount(l.gstCents),
                       formatAudAmount(l.amountIncGstCents),
                     ])
-                  : [['-', 'No payouts in period', '$0.00', '$0.00', '$0.00']],
+                  : [['-', 'No payouts in period', 'A$0.00', 'A$0.00', 'A$0.00']],
             },
           },
         ],
@@ -730,7 +731,7 @@ export class AtoReportingService {
                       formatAudAmount(p.totalGrossPaidIncGstCents),
                       formatAudAmount(p.totalGstPaidCents),
                     ])
-                  : [['-', 'No carrier payments in period', '$0.00', '$0.00']],
+                  : [['-', 'No carrier payments in period', 'A$0.00', 'A$0.00']],
             },
           },
         ],

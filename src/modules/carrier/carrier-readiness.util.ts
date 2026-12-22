@@ -8,6 +8,7 @@ import {
 import {
   assertUnitsComplete,
   defaultCombinationConfigForClass,
+  pickBestRwcDocForUnit,
   type CombinationConfigCode,
   type VehicleUnitRoleCode,
 } from './vehicle-units.util';
@@ -93,25 +94,27 @@ export function activeVehiclesHaveRwc(company: {
               id: undefined as string | undefined,
             },
           ];
+    const vehicleRwcs = rwcDocs.filter((d) => d.vehicleId === v.id);
     const completenessInput = unitRows.map((u) => {
-      const unitId = u.id;
-      const rwc =
-        rwcDocs.find(
-          (d) =>
-            d.vehicleId === v.id &&
-            (unitId
-              ? d.vehicleUnitId === unitId
-              : !d.vehicleUnitId || u.role === 'POWERED'),
-        ) ??
-        (u.role === 'POWERED'
-          ? rwcDocs.find((d) => d.vehicleId === v.id && !d.vehicleUnitId)
-          : undefined);
+      const role = u.role as VehicleUnitRoleCode;
+      const rwc = pickBestRwcDocForUnit(
+        vehicleRwcs.map((d) => ({
+          status: String(d.status ?? 'UPLOADED'),
+          expiresAt: d.expiresAt ?? null,
+          vehicleUnitId: d.vehicleUnitId ?? null,
+        })),
+        u.id,
+        role,
+      );
+      const effectiveRego = u.registration?.trim()
+        ? u.registration
+        : role === 'POWERED'
+          ? v.registration
+          : null;
       return {
-        role: u.role as VehicleUnitRoleCode,
-        registration: u.registration,
-        rwc: rwc
-          ? { status: String(rwc.status ?? 'UPLOADED'), expiresAt: rwc.expiresAt ?? null }
-          : null,
+        role,
+        registration: effectiveRego,
+        rwc: rwc ? { status: rwc.status, expiresAt: rwc.expiresAt ?? null } : null,
       };
     });
     return assertUnitsComplete(v.vehicleClass, config, completenessInput).ok;

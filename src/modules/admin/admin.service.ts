@@ -36,6 +36,7 @@ import {
   type LegacyPlatformRateFallback,
 } from '../jobs/class-pricing.util';
 import { PLATFORM_TIMEZONE } from '../../shared/timezone';
+import { effectivePlatformGstPercent, splitIncGst } from '../trips/geofence.util';
 import {
   AdminUserStatus,
   AssignmentStatus,
@@ -2041,6 +2042,8 @@ export class AdminService {
         });
         return {
           id: j.id,
+          refCode: j.refCode ?? null,
+          poReference: j.poReference ?? null,
           status: j.status,
           title: j.title,
           pricingModel: j.pricingModel,
@@ -2117,7 +2120,13 @@ export class AdminService {
             etaMinutes: true,
             createdAt: true,
             carrierCompany: {
-              select: { id: true, legalName: true, tradingName: true, email: true },
+              select: {
+                id: true,
+                legalName: true,
+                tradingName: true,
+                email: true,
+                gstRegistered: true,
+              },
             },
             vehicle: {
               select: { id: true, registration: true, label: true, vehicleClass: true },
@@ -2275,6 +2284,17 @@ export class AdminService {
         })
       : null;
 
+    let effectiveGstPercent = 10;
+    try {
+      const gstRow = await this.prisma.platformSettings?.findUnique?.({
+        where: { id: 'default' },
+        select: { gstPercent: true, cloxGstRegistered: true },
+      });
+      effectiveGstPercent = effectivePlatformGstPercent(gstRow);
+    } catch {
+      effectiveGstPercent = 10;
+    }
+
     const proposalBreakdowns = await Promise.all(
       job.proposals.map(async (p) => {
         const split = this.revenueSplit
@@ -2295,7 +2315,12 @@ export class AdminService {
             })
           : null;
         const carrierNetIncGstCents = Math.round((p.amountIncGstCents * carrierPercent) / 100);
-        const carrierNetExGstCents = Math.round(carrierNetIncGstCents / 1.1);
+        const carrierGstRate =
+          p.carrierCompany.gstRegistered === false ? 0 : effectiveGstPercent;
+        const carrierNetExGstCents = splitIncGst(
+          carrierNetIncGstCents,
+          carrierGstRate,
+        ).amountExGstCents;
         const platformCommissionIncGstCents = Math.max(
           0,
           p.amountIncGstCents - carrierNetIncGstCents,
@@ -2422,7 +2447,7 @@ export class AdminService {
           perKmMinBaseCents: settings.perKmMinBaseCents,
           hourlyMinBaseCents: settings.hourlyMinBaseCents,
           hourlyMinFloorHours: settings.hourlyMinFloorHours,
-          gstPercent: settings.gstPercent,
+          gstPercent: effectivePlatformGstPercent(settings),
         };
       }
     } catch {

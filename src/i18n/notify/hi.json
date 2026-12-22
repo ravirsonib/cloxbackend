@@ -44,7 +44,7 @@
   "exception.released.title": "अपवाद मार्केटप्लेस पर रिलीज़",
   "exception.released.body": "\"{{jobTitle}}\" मार्केटप्लेस पर रिलीज़ ({{note}})।",
   "bid.received.title": "{{jobTitle}} पर नई बोली",
-  "bid.received.body": "एक कैरियर ने ${{amount}} (GST सहित) बोली लगाई।",
+  "bid.received.body": "एक कैरियर ने A${{amount}} (GST सहित) बोली लगाई।",
   "trip.assigned.title": "नई ट्रिप असाइन: {{jobTitle}}",
   "trip.assigned.body": "आपको वाहन {{vehicle}} के साथ असाइन किया गया है। ट्रिप विवरण देखने के लिए ऐप खोलें।",
   "trip.reassigned.title": "ट्रिप पुनः असाइन: {{jobTitle}}",
@@ -62,7 +62,7 @@
   "surcharge.detention.title": "प्रतीक्षा शुल्क शुरू: {{jobTitle}}",
   "surcharge.detention.body": "\"{{jobTitle}}\" पर निःशुल्क प्रतीक्षा समय समाप्त हो गया है। अब प्रतीक्षा शुल्क लागू है।",
   "surcharge.actionRequired.title": "भुगतान पुष्टि आवश्यक: {{jobTitle}}",
-  "surcharge.actionRequired.body": "\"{{jobTitle}}\" पूरा करने के लिए ${{amount}} सरचार्ज की भुगतान पुष्टि आवश्यक है।",
+  "surcharge.actionRequired.body": "\"{{jobTitle}}\" पूरा करने के लिए A${{amount}} सरचार्ज की भुगतान पुष्टि आवश्यक है।",
   "document.expiring.title": "दस्तावेज़ जल्द समाप्त हो रहा है",
   "document.expiring.body": "आपका {{docLabel}} {{days}} दिन(दिनों) में समाप्त हो रहा है। निलंबन से बचने के लिए CLOX में नया दस्तावेज़ अपलोड करें।"
 }

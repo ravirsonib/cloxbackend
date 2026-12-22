@@ -49,7 +49,7 @@ import {
   DEFAULT_CLOX_POOL,
 } from '../settlements/revenue-split.types';
 import { TripsService } from '../trips/trips.service';
-import { splitIncGst } from '../trips/geofence.util';
+import { effectivePlatformGstPercent, splitIncGst } from '../trips/geofence.util';
 import {
   isAssignmentPaidAndConfirmed,
   pickPrimaryFarePaymentEvent,
@@ -297,7 +297,8 @@ export class PaymentsService {
       proposal,
       job.senderCompanyId,
     );
-    const charged = splitIncGst(feeApplied.chargeIncGstCents);
+    const effectiveGstPercent = await this.getEffectiveGstPercent();
+    const charged = splitIncGst(feeApplied.chargeIncGstCents, effectiveGstPercent);
     const amountInc = charged.amountIncGstCents;
     const amountEx = charged.amountExGstCents;
     const amountGst = charged.amountGstCents;
@@ -594,7 +595,8 @@ export class PaymentsService {
         !piCreated &&
         params.amountIncGstCents > existing.amountIncGstCents
       ) {
-        const amounts = splitIncGst(params.amountIncGstCents);
+        const effectiveGstPercent = await this.getEffectiveGstPercent();
+        const amounts = splitIncGst(params.amountIncGstCents, effectiveGstPercent);
         const nextMeta = {
           ...((existing.metadata as Record<string, unknown>) ?? {}),
           ...(params.metadata ?? {}),
@@ -659,7 +661,8 @@ export class PaymentsService {
 
     // Product: CLOX platform fee applies to freight only. Surcharges charge at
     // face value and settle 100% to the carrier (no sender fee top-up).
-    const amounts = splitIncGst(params.amountIncGstCents);
+    const effectiveGstPercent = await this.getEffectiveGstPercent();
+    const amounts = splitIncGst(params.amountIncGstCents, effectiveGstPercent);
     const chargeNow = params.chargeNow !== false;
     const feeMeta = {
       baseIncGstCents: params.amountIncGstCents,
@@ -1467,10 +1470,11 @@ export class PaymentsService {
     const proposal = job.proposals[0];
     if (!proposal) throw new NotFoundException('Proposal not found');
 
-    const fee = await this.resolveProposalSenderFee(
-      proposal,
-      job.senderCompanyId,
-    );
+    const [fee, effectiveGstPercent] = await Promise.all([
+      this.resolveProposalSenderFee(proposal, job.senderCompanyId),
+      this.getEffectiveGstPercent(),
+    ]);
+    const gstSplit = splitIncGst(fee.chargeIncGstCents, effectiveGstPercent);
     const priorCharge = await this.findUnrefundedPriorCharge(job.id);
     const reusesPriorCharge = Boolean(
       priorCharge?.stripePaymentIntentId &&
@@ -1480,9 +1484,24 @@ export class PaymentsService {
       proposalId: proposal.id,
       jobId: job.id,
       ...fee,
+      gstPercent: effectiveGstPercent,
+      chargeExGstCents: gstSplit.amountExGstCents,
+      chargeGstCents: gstSplit.amountGstCents,
       reusesPriorCharge,
       priorChargeIncGstCents: priorCharge?.amountIncGstCents ?? null,
     };
+  }
+
+  private async getEffectiveGstPercent(): Promise<number> {
+    try {
+      const settings = await this.prisma.platformSettings?.findUnique?.({
+        where: { id: 'default' },
+        select: { gstPercent: true, cloxGstRegistered: true },
+      });
+      return effectivePlatformGstPercent(settings);
+    } catch {
+      return 10;
+    }
   }
 
   /**
@@ -3741,9 +3760,11 @@ export class PaymentsService {
       };
     }
 
-    const transferGstSplit = carrierCo.gstRegistered
-      ? splitIncGst(amountCents)
-      : { amountExGstCents: amountCents, amountGstCents: 0, amountIncGstCents: amountCents };
+    const effectiveGstPercent = await this.getEffectiveGstPercent();
+    const transferGstSplit =
+      carrierCo.gstRegistered && effectiveGstPercent > 0
+        ? splitIncGst(amountCents, effectiveGstPercent)
+        : { amountExGstCents: amountCents, amountGstCents: 0, amountIncGstCents: amountCents };
 
     await this.prisma.$transaction(async (tx) => {
       await tx.paymentEvent.create({

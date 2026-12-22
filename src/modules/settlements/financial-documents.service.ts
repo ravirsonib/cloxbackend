@@ -529,7 +529,7 @@ export class FinancialDocumentsService {
           rows: [
             { label: 'Invoice number', value: senderDoc.docNumber },
             { label: 'Issue date', value: formatAuDate(issueDate) },
-            { label: 'Job reference', value: jobRef },
+            { label: 'Job ID', value: jobRef },
             { label: 'Service description', value: `Freight service (${routeLabel})` },
             { label: 'Carrier', value: MASKED_CARRIER_LABEL },
           ],
@@ -583,7 +583,8 @@ export class FinancialDocumentsService {
                 { label: 'RCTI number', value: carrierDoc.docNumber },
                 { label: 'Issue date', value: formatAuDate(issueDate) },
                 { label: 'Job completion date', value: formatAuDate(jobCompletedAt) },
-                { label: 'Job reference & route', value: `${jobRef} · ${routeLabel}` },
+                { label: 'Job ID', value: jobRef },
+                { label: 'Route', value: routeLabel },
                 { label: 'Description', value: 'Freight service performed for Clox' },
                 {
                   label: 'Agreement reference',
@@ -636,7 +637,8 @@ export class FinancialDocumentsService {
               rows: [
                 { label: 'Statement number', value: carrierDoc.docNumber },
                 { label: 'Date', value: formatAuDate(issueDate) },
-                { label: 'Job reference & route', value: `${jobRef} · ${routeLabel}` },
+                { label: 'Job ID', value: jobRef },
+                { label: 'Route', value: routeLabel },
                 { label: 'Description', value: 'Freight service performed for Clox' },
               ],
             },

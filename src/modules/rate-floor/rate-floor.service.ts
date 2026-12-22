@@ -15,6 +15,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { utcDateFromLocalDateIso } from '../../shared/timezone';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
+import { effectivePlatformGstPercent } from '../trips/geofence.util';
 import { resolveAdditiveBodyLoadings } from './rate-floor.body';
 import { calculateRateFloor, exGstToIncGstCents } from './rate-floor.calc';
 import {
@@ -242,13 +243,14 @@ export class RateFloorService {
       where: { id: 'default' },
       select: {
         gstPercent: true,
+        cloxGstRegistered: true,
         fuelStaleDays: true,
         fuelMoveConfirmPercent: true,
         fuelWeeklyChangeCapPercent: true,
       },
     });
     return {
-      gstPercent: settings?.gstPercent ?? 10,
+      gstPercent: effectivePlatformGstPercent(settings),
       fuelStaleDays: settings?.fuelStaleDays ?? DEFAULT_FUEL_KNOBS.fuelStaleDays,
       fuelMoveConfirmPercent:
         settings?.fuelMoveConfirmPercent ?? DEFAULT_FUEL_KNOBS.fuelMoveConfirmPercent,

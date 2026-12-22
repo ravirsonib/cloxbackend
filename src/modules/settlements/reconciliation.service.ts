@@ -234,7 +234,7 @@ export class ReconciliationService {
             id: `disc-ledger-${jobId}`,
             kind: 'LEDGER_MISMATCH',
             severity: 'CRITICAL',
-            message: `Job ${jobRef} ledger variance: lines total $${(sumLines / 100).toFixed(2)} does not match ${expectedLabel} $${(expectedGross / 100).toFixed(2)}`,
+            message: `Job ${jobRef} ledger variance: lines total A$${(sumLines / 100).toFixed(2)} does not match ${expectedLabel} A$${(expectedGross / 100).toFixed(2)}`,
             expectedCents: expectedGross,
             actualCents: sumLines,
             entityId: jobId,

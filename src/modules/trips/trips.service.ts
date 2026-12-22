@@ -81,6 +81,7 @@ import { FinancialDocumentsService } from '../settlements/financial-documents.se
 import {
   applyVehicleClassWaitingOverrides,
   DEFAULT_GEOFENCE_POLICY,
+  effectivePlatformGstPercent,
   freeWaitMs,
   haversineMeters,
   isInsideRadius,
@@ -2322,6 +2323,7 @@ export class TripsService {
       onBreak: boolean;
       breakStartedAt: Date | null;
       job: {
+        refCode?: string | null;
         title: string | null;
         pricingModel?: JobPricingModel | null;
         billableHours: number | null;
@@ -2559,11 +2561,12 @@ export class TripsService {
     }
 
     const jobShort = trip.jobId.slice(0, 8);
+    const jobCode = trip.job.refCode ?? jobShort;
     const isHourly = trip.job.pricingModel === JobPricingModel.HOURLY;
     return buildBrandedPdf({
       documentTitle: isHourly ? 'Hourly Run Sheet' : 'Official Run Sheet',
-      subtitle: `Job ${jobShort} | ${completedDate}`,
-      headerRef: `CLOX-runsheet-${jobShort} | Job ${jobShort}`,
+      subtitle: `Job ${jobCode} | ${completedDate}`,
+      headerRef: `CLOX-runsheet-${jobShort} | Job ${jobCode}`,
       logo: loadCloxLogoBuffer(),
       footerNote: isHourly
         ? 'CLOX | Confidential | System-generated hourly run sheet'
@@ -2582,7 +2585,7 @@ export class TripsService {
               label: 'Vehicle rego',
               value: trip.assignment?.vehicle?.registration || '-',
             },
-            { label: 'Job ID', value: trip.jobId },
+            { label: 'Job ID', value: jobCode },
             {
               label: isHourly ? 'Pattern' : 'Pricing model',
               value: isHourly
@@ -2718,7 +2721,9 @@ export class TripsService {
       odometerEndKm?: number | null;
       odometerGpsDistanceKm?: number | null;
       job: {
+        refCode?: string | null;
         title: string | null;
+        pricingModel?: JobPricingModel | null;
         routeDistanceKm: number | null;
         stops: Array<{
           sequence?: number;
@@ -2814,12 +2819,13 @@ export class TripsService {
 
     const carrierName = carrier?.legalName || carrier?.tradingName || 'Carrier';
     const rego = trip.assignment?.vehicle?.registration || '-';
+    const jobCode = trip.job.refCode ?? trip.jobId.slice(0, 8);
     const ref = `EWD-${trip.jobId.slice(0, 8).toUpperCase()}`;
 
     return buildBrandedPdf({
       documentTitle: 'Trip Work & Rest Log',
       subtitle: `${ref} | ${completedDate} | Standard Hours Solo`,
-      headerRef: `${ref} | Trip ${trip.id.slice(0, 8)}`,
+      headerRef: `${ref} | Job ${jobCode}`,
       logo: loadCloxLogoBuffer(),
       footerNote:
         'CLOX | Work & Rest Log | Internal fatigue & work/rest record - not an accredited EWD',
@@ -2827,7 +2833,8 @@ export class TripsService {
         {
           title: 'Trip & Route Classification',
           rows: [
-            { label: 'Job', value: trip.job.title || trip.jobId },
+            { label: 'Job ID', value: jobCode },
+            { label: 'Job', value: trip.job.title || jobCode },
             { label: 'Driver', value: driverName },
             { label: 'Carrier', value: carrierName },
             { label: 'Vehicle Rego', value: rego },
@@ -2948,14 +2955,25 @@ export class TripsService {
         trip.job.estimateIncGstCents ??
         0,
     );
+    let effectiveGstPercent = 10;
+    try {
+      const gstRow = await this.prisma.platformSettings?.findUnique?.({
+        where: { id: 'default' },
+        select: { gstPercent: true, cloxGstRegistered: true },
+      });
+      effectiveGstPercent = effectivePlatformGstPercent(gstRow);
+    } catch {
+      effectiveGstPercent = 10;
+    }
+
     const freightBaseInc =
       fareSnap.baseIncGstCents > 0
         ? fareSnap.baseIncGstCents
         : (proposal?.amountIncGstCents ?? trip.job.estimateIncGstCents ?? 0);
-    const freightBase = splitIncGst(freightBaseInc);
+    const freightBase = splitIncGst(freightBaseInc, effectiveGstPercent);
     const freightFeeInc =
       fareSnap.mode === 'EXCLUSIVE' ? fareSnap.feeIncGstCents : 0;
-    const freightFee = splitIncGst(freightFeeInc);
+    const freightFee = splitIncGst(freightFeeInc, effectiveGstPercent);
 
     /** Surcharges are carrier-bound on the invoice (no CLOX fee line). */
     const surchargeEx = paidSurcharges.reduce(
@@ -2975,7 +2993,7 @@ export class TripsService {
       (chargeEvent?.amountIncGstCents ??
         freightBase.amountIncGstCents + freightFee.amountIncGstCents) +
       surchargeInc;
-    const total = splitIncGst(totalInc);
+    const total = splitIncGst(totalInc, effectiveGstPercent);
 
     const feePercent = fareSnap.feePercent;
     const feeMode = fareSnap.mode;
@@ -3046,11 +3064,12 @@ export class TripsService {
     const maskedDriverFirstName = extractDriverFirstName(
       trip.assignment?.driver?.user?.name,
     );
+    const invoiceJobCode = trip.job.refCode ?? trip.jobId.slice(0, 8);
 
     const invoicePdf = await buildBrandedPdf({
       documentTitle: 'Tax Invoice',
       subtitle: `${invoiceRef} | ${completedDate} | AUD | What the sender paid`,
-      headerRef: `${invoiceRef} | Job ${trip.jobId.slice(0, 8)}`,
+      headerRef: `${invoiceRef} | Job ${invoiceJobCode}`,
       logo: loadCloxLogoBuffer(),
       footerNote: 'CLOX | Confidential | System-generated tax invoice',
       sections: [
@@ -3058,7 +3077,8 @@ export class TripsService {
           title: 'Invoice summary',
           rows: [
             { label: 'Invoice ref', value: invoiceRef },
-            { label: 'Job', value: trip.job.title || trip.jobId },
+            { label: 'Job ID', value: invoiceJobCode },
+            { label: 'Job', value: trip.job.title || invoiceJobCode },
             { label: 'Date', value: completedDate },
             { label: 'Pricing model', value: formatPdfPricingModel(trip.job.pricingModel) },
             ...(trip.job.routeDistanceKm != null
@@ -4766,9 +4786,10 @@ export class TripsService {
     const finalizedAtLabel = `${formatPodDateTime(finalizedAt)} AEST`;
     const jobRef = parties.jobTitle || parties.jobId;
     const jobShort = parties.jobId.slice(0, 8);
+    const jobCode = trip.job.refCode ?? jobShort;
     const jobDisplay = parties.jobTitle
-      ? `${parties.jobTitle} (${jobShort}...)`
-      : parties.jobId;
+      ? `${parties.jobTitle} (${jobCode})`
+      : jobCode;
     const sigImageName = `CLOX-signature-image-${jobShort}`;
     const logo = loadCloxLogoBuffer();
 
@@ -4883,14 +4904,15 @@ export class TripsService {
 
     const signaturePdf = await buildBrandedPdf({
       documentTitle: 'Signature receipt',
-      subtitle: `Job ${jobRef} | Delivery sign-on-glass`,
-      headerRef: `CLOX-signature-${jobShort} | Job ${jobShort}`,
+      subtitle: `Job ${jobCode} | Delivery sign-on-glass`,
+      headerRef: `CLOX-signature-${jobShort} | Job ${jobCode}`,
       logo,
       footerNote: 'CLOX | Confidential | System-generated signature receipt',
       sections: [
         {
           title: 'Delivery sign-on-glass',
           rows: [
+            { label: 'Job ID', value: jobCode },
             { label: 'Job', value: jobDisplay },
             { label: 'Drop suburb', value: parties.dropSuburb || '-' },
             { label: 'Drop address', value: parties.dropAddress || '-' },
@@ -4955,14 +4977,15 @@ export class TripsService {
 
     const podPdf = await buildBrandedPdf({
       documentTitle: 'Proof of Delivery',
-      subtitle: `Job ${jobRef} | ${parties.dropSuburb || 'drop'} | Finalized ${finalizedAtLabel}`,
-      headerRef: `CLOX-POD-${jobShort} | Job ${jobShort}`,
+      subtitle: `Job ${jobCode} | ${parties.dropSuburb || 'drop'} | Finalized ${finalizedAtLabel}`,
+      headerRef: `CLOX-POD-${jobShort} | Job ${jobCode}`,
       logo,
       footerNote: 'CLOX | Confidential | System-generated proof of delivery',
       sections: [
         {
           title: 'Delivery details',
           rows: [
+            { label: 'Job ID', value: jobCode },
             { label: 'Job', value: jobDisplay },
             ...(pickupAddress ? [{ label: 'Pickup address', value: pickupAddress }] : []),
             {

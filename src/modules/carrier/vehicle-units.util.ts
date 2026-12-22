@@ -182,4 +182,63 @@ export function aggregateUnitPills(pills: UnitRwcPill[]): UnitRwcPill {
   return pills.reduce((worst, p) => (PILL_RANK[p] > PILL_RANK[worst] ? p : worst), 'OK' as UnitRwcPill);
 }
 
+export type RwcDocCandidate = {
+  status: string;
+  expiresAt?: Date | string | null;
+  vehicleUnitId?: string | null;
+};
+
+/**
+ * Single choke-point for picking the authoritative RWC/COI document for a vehicle unit.
+ * Assumes `docs` is ordered newest-first (`updatedAt desc`).
+ *
+ * Priority (never lets an abandoned `UPLOAD_PENDING`, rejected doc, or early renewal
+ * shadow an already-valid `APPROVED` certificate):
+ *   1. Non-expired `APPROVED`
+ *   2. Non-expired `UNDER_REVIEW` or `UPLOADED`
+ *   3. Any other non-`UPLOAD_PENDING` / non-`REJECTED` doc (e.g. `EXPIRED`, so UI explains why)
+ *   4. `null`
+ */
+export function pickBestRwcDocForUnit<T extends RwcDocCandidate>(
+  docs: readonly T[],
+  unitId: string | null | undefined,
+  role: VehicleUnitRoleCode,
+  now: Date = new Date(),
+): T | null {
+  const direct = unitId ? docs.filter((d) => d.vehicleUnitId === unitId) : [];
+  const legacyPowered =
+    role === 'POWERED' ? docs.filter((d) => !d.vehicleUnitId) : [];
+  const candidates = direct.length > 0 ? [...direct, ...legacyPowered] : legacyPowered;
+  if (candidates.length === 0) return null;
+
+  const isNotExpired = (d: T) => {
+    if (d.expiresAt == null) return true;
+    const exp = d.expiresAt instanceof Date ? d.expiresAt : new Date(d.expiresAt);
+    return Number.isNaN(exp.getTime()) || exp.getTime() > now.getTime();
+  };
+
+  const validApproved = candidates.find(
+    (d) => String(d.status) === 'APPROVED' && isNotExpired(d),
+  );
+  if (validApproved) return validApproved;
+
+  const validPending = candidates.find(
+    (d) =>
+      (String(d.status) === 'UNDER_REVIEW' || String(d.status) === 'UPLOADED') &&
+      isNotExpired(d),
+  );
+  if (validPending) return validPending;
+
+  const fallback = candidates.find(
+    (d) => String(d.status) !== 'UPLOAD_PENDING' && String(d.status) !== 'REJECTED',
+  );
+  return fallback ?? null;
+}
+
+export function formatUnitRoles(roles: readonly VehicleUnitRoleCode[]): string {
+  return [...new Set(roles)]
+    .map((r) => VEHICLE_UNIT_ROLE_LABELS[r] ?? r)
+    .join(', ');
+}
+
 export { isRwcValid };

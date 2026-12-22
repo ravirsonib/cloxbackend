@@ -36,7 +36,7 @@ export async function writeTripArtifact(params: {
 }
 
 export function formatAudCents(cents: number): string {
-  return `$${(cents / 100).toFixed(2)} AUD`;
+  return `A$${(cents / 100).toFixed(2)} AUD`;
 }
 
 export {

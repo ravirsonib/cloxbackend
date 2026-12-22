@@ -41,6 +41,7 @@ import { AuditService } from '../audit/audit.service';
 import {
   assertUnitsComplete,
   defaultCombinationConfigForClass,
+  pickBestRwcDocForUnit,
   RWC_BID_READY_STATUSES,
   type CombinationConfigCode,
   type VehicleUnitRoleCode,
@@ -791,12 +792,16 @@ export class ComplianceService {
               },
             ];
       const unitInputs = unitRows.map((u) => {
-        const doc =
-          (u.id ? vRwcs.find((d) => d.vehicleUnitId === u.id) : undefined) ??
-          (u.role === 'POWERED' ? vRwcs.find((d) => !d.vehicleUnitId) ?? null : null);
+        const role = u.role as VehicleUnitRoleCode;
+        const doc = pickBestRwcDocForUnit(vRwcs, u.id, role, now);
+        const effectiveRego = u.registration?.trim()
+          ? u.registration
+          : role === 'POWERED'
+            ? vehicle.registration
+            : null;
         return {
-          role: u.role as VehicleUnitRoleCode,
-          registration: u.registration,
+          role,
+          registration: effectiveRego,
           rwc: doc ? { status: String(doc.status), expiresAt: doc.expiresAt } : null,
         };
       });

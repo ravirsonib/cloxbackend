@@ -82,6 +82,7 @@ import {
   aggregateUnitPills,
   assertUnitsComplete,
   defaultCombinationConfigForClass,
+  pickBestRwcDocForUnit,
   requiredUnitsForVehicle,
   VEHICLE_UNIT_ROLE_LABELS,
   type CombinationConfigCode,
@@ -623,22 +624,20 @@ export class CarrierService {
             label: VEHICLE_UNIT_ROLE_LABELS[role],
           }));
     const byRole = new Map(unitRows.map((u) => [u.role as VehicleUnitRoleCode, u]));
+    const now = new Date();
     const units = required.map((role) => {
       const row = byRole.get(role);
-      const doc =
-        (row?.id
-          ? rwcDocs.find((d) => d.vehicleUnitId === row.id)
-          : undefined) ??
-        (role === 'POWERED'
-          ? rwcDocs.find((d) => !d.vehicleUnitId || d.vehicleUnitId === row?.id)
-          : undefined) ??
-        null;
+      const doc = pickBestRwcDocForUnit(rwcDocs, row?.id, role, now);
       const summarized = this.summarizeRwcDoc(doc);
       return {
         id: row?.id || null,
         role,
         label: row?.label ?? VEHICLE_UNIT_ROLE_LABELS[role],
-        registration: row?.registration ?? (role === 'POWERED' ? vehicle.registration : null),
+        registration: row?.registration?.trim()
+          ? row.registration
+          : role === 'POWERED'
+            ? vehicle.registration ?? null
+            : null,
         rwc: summarized,
       };
     });

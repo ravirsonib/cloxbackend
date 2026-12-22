@@ -66,7 +66,7 @@ export class SettlementCycleWatchdog implements OnModuleInit, OnModuleDestroy {
           notes: `Automated scheduled cycle disbursement run on ${now.toISOString()}`,
         });
         this.logger.log(
-          `Settlement watchdog: successfully disbursed cycle ${result.cycleNumber} ($${(result.totalDisbursedCents / 100).toFixed(2)} AUD)`,
+          `Settlement watchdog: successfully disbursed cycle ${result.cycleNumber} (A$${(result.totalDisbursedCents / 100).toFixed(2)} AUD)`,
         );
       }
     } catch (error) {

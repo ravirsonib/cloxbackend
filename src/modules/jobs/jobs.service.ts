@@ -38,7 +38,11 @@ import {
   computeInductionStatus,
 } from '../trips/induction-status.util';
 import { PrismaService } from '../../prisma/prisma.service';
-import { DEFAULT_GEOFENCE_POLICY, parseGeofencePolicy } from '../trips/geofence.util';
+import {
+  DEFAULT_GEOFENCE_POLICY,
+  effectivePlatformGstPercent,
+  parseGeofencePolicy,
+} from '../trips/geofence.util';
 import { AuditService } from '../audit/audit.service';
 import { evaluateCarrierBidGoNoGo } from '../carrier/carrier-readiness.util';
 import { carrierMatchesJob } from '../matching/matching.eligibility';
@@ -47,6 +51,10 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentsService } from '../payments/payments.service';
 import { SenderService } from '../sender/sender.service';
 import { RevenueSplitService } from '../settlements/revenue-split.service';
+import {
+  applySenderPlatformFee,
+  type SenderPlatformFeeMode,
+} from '../settlements/revenue-split.types';
 import { resolveJobEditMode } from './job-edit-mode';
 import {
   isAssignmentPaidAndConfirmed,
@@ -451,6 +459,7 @@ export class JobsService {
           hourlyMinFloorHours: true,
           hourlyMinBaseCents: true,
           gstPercent: true,
+          cloxGstRegistered: true,
         },
       });
       return {
@@ -459,7 +468,7 @@ export class JobsService {
         hourlyRateCents: s?.hourlyRateCents ?? 8_000,
         hourlyMinFloorHours: s?.hourlyMinFloorHours ?? 4.0,
         hourlyMinBaseCents: s?.hourlyMinBaseCents ?? DEFAULT_MIN_BASE_CENTS.HOURLY,
-        gstPercent: s?.gstPercent ?? 10.0,
+        gstPercent: effectivePlatformGstPercent(s),
       };
     } catch {
       return {
@@ -574,9 +583,9 @@ export class JobsService {
     try {
       const settings = await this.prisma.platformSettings.findUnique({
         where: { id: 'default' },
-        select: { gstPercent: true },
+        select: { gstPercent: true, cloxGstRegistered: true },
       });
-      return settings?.gstPercent ?? 10.0;
+      return effectivePlatformGstPercent(settings);
     } catch {
       return 10.0;
     }
@@ -1336,14 +1345,68 @@ export class JobsService {
                 : null,
           }
         : null,
+      senderFee: await this.resolveSenderFeePreview(
+        job.estimateIncGstCents ?? 0,
+        job.senderCompanyId,
+      ),
     };
+  }
+
+  /**
+   * Resolve the live sender platform fee from PlatformSettings (+ any per-sender override)
+   * so job creation and job detail always disclose the active fee % and mode dynamically.
+   */
+  private async resolveSenderFeePreview(
+    baseIncGstCents: number,
+    senderCompanyId: string | null,
+  ): Promise<{
+    feePercent: number;
+    mode: SenderPlatformFeeMode;
+    feeIncGstCents: number;
+    chargeIncGstCents: number;
+  } | null> {
+    const safeBase = Number.isFinite(baseIncGstCents) && baseIncGstCents > 0 ? Math.round(baseIncGstCents) : 0;
+    try {
+      if (this.revenueSplit && typeof this.revenueSplit.resolveSenderFee === 'function') {
+        const fee = await this.revenueSplit.resolveSenderFee({
+          baseIncGstCents: safeBase,
+          senderCompanyId,
+        });
+        return {
+          feePercent: fee.feePercent,
+          mode: fee.mode,
+          feeIncGstCents: fee.feeIncGstCents,
+          chargeIncGstCents: fee.chargeIncGstCents,
+        };
+      }
+      if (this.prisma?.isConnected?.() && this.prisma.platformSettings?.findUnique) {
+        const row = await this.prisma.platformSettings.findUnique({
+          where: { id: 'default' },
+          select: { senderPlatformFeePercent: true, senderPlatformFeeMode: true },
+        });
+        const applied = applySenderPlatformFee({
+          baseIncGstCents: safeBase,
+          feePercent: row?.senderPlatformFeePercent ?? 0,
+          mode: ((row?.senderPlatformFeeMode as SenderPlatformFeeMode) ?? 'EXCLUSIVE'),
+        });
+        return {
+          feePercent: applied.feePercent,
+          mode: applied.mode,
+          feeIncGstCents: applied.feeIncGstCents,
+          chargeIncGstCents: applied.chargeIncGstCents,
+        };
+      }
+    } catch {
+      // Non-fatal: preview still succeeds if fee lookup fails.
+    }
+    return null;
   }
 
   /**
    * Suggest distance/duration from pickup + drop (mock Valhalla until real client is wired).
    * Does not persist; sender may edit the suggested km on create/update.
    */
-  async previewRoute(input: JobRouteEstimateInput) {
+  async previewRoute(input: JobRouteEstimateInput, principal?: AuthenticatedPrincipal) {
     const config = await this.getPricingConfig();
     const legacy = this.toLegacyFallback(config);
     const classes = await this.getActiveVehicleClasses();
@@ -1456,6 +1519,16 @@ export class JobsService {
       stopCount: orderedStops.length,
     });
 
+    let senderCompanyId: string | null = null;
+    if (principal?.kind === 'user' && this.prisma?.isConnected?.() && this.prisma.user?.findUnique) {
+      const senderUser = await this.prisma.user.findUnique({
+        where: { id: principal.id },
+        select: { companyId: true },
+      });
+      senderCompanyId = senderUser?.companyId ?? null;
+    }
+    const senderFee = await this.resolveSenderFeePreview(estimateIncGstCents, senderCompanyId);
+
     return {
       distanceKm: route.distanceKm,
       durationMinutes: route.totalDurationMinutes,
@@ -1489,6 +1562,7 @@ export class JobsService {
       rateFloorExGstCents: floored.rateFloorExGstCents,
       rateFloorIncGstCents: floored.rateFloorIncGstCents,
       rateFloorVersionId: floored.rateFloorVersionId,
+      senderFee,
       recommendedPricingModel: pricingRec.recommendedPricingModel,
       recommendationReason: pricingRec.recommendationReason,
       hasToll: route.hasToll ?? null,

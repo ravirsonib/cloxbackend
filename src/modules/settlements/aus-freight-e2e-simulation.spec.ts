@@ -26,6 +26,8 @@ import { MatchingService } from '../matching/matching.service';
 import { JobsService } from '../jobs/jobs.service';
 import { FleetProfitService } from '../carrier/fleet-profit.service';
 import { ExceptionsService } from '../exceptions/exceptions.service';
+import { PaymentsService } from '../payments/payments.service';
+import { effectivePlatformGstPercent, splitIncGst } from '../trips/geofence.util';
 import { RevenueSplitService } from './revenue-split.service';
 import {
   allocateAdminPoolOnExGstMargin,
@@ -704,5 +706,201 @@ describe('Real-World Australian Freight Scenarios — End-to-End Simulation', ()
     expect(matchingParams).toContain(RevenueSplitService);
     expect(jobsParams).toContain(RevenueSplitService);
     expect(fleetProfitParams).toContain(RevenueSplitService);
+  });
+
+  // ---------------------------------------------------------------------------
+  // SCENARIO 13 — Dynamic sender platform fee disclosure on route-estimate
+  // Verifies previewRoute reads live PlatformSettings / per-sender override
+  // (EXCLUSIVE, INCLUSIVE, 0%) via RevenueSplitService — never hardcoded.
+  // ---------------------------------------------------------------------------
+  it('Scenario 13: JobsService.previewRoute discloses dynamic senderFee from PlatformSettings and sender override', async () => {
+    const resolveSenderFee = jest
+      .fn()
+      .mockResolvedValueOnce({
+        baseIncGstCents: 200_000,
+        feeIncGstCents: 4_000,
+        chargeIncGstCents: 204_000,
+        feePercent: 2,
+        mode: 'EXCLUSIVE',
+        senderFeeOverrideId: null,
+      })
+      .mockResolvedValueOnce({
+        baseIncGstCents: 200_000,
+        feeIncGstCents: 5_825,
+        chargeIncGstCents: 200_000,
+        feePercent: 3,
+        mode: 'INCLUSIVE',
+        senderFeeOverrideId: 'ov-sender-1',
+      });
+
+    const prisma = {
+      isConnected: () => true,
+      platformSettings: {
+        findUnique: jest.fn().mockResolvedValue({
+          gstPercent: 10,
+          perKmRateCents: 250,
+          perKmMinBaseCents: 5000,
+          hourlyRateCents: 8000,
+          hourlyMinFloorHours: 4,
+          hourlyMinBaseCents: 20000,
+        }),
+      },
+      vehicleClassConfig: { findMany: jest.fn().mockResolvedValue([]) },
+      user: { findUnique: jest.fn().mockResolvedValue({ companyId: 'co-sender-1' }) },
+    };
+
+    const jobsService = new JobsService(
+      prisma as never,
+      { recordPlatform: jest.fn() } as never,
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      { resolveSenderFee } as never,
+    );
+
+    const routeInput = {
+      pricingModel: 'PER_KM' as const,
+      vehicleClass: 'UTE',
+      stops: [
+        { sequence: 1, stopType: 'PICKUP' as const, addressLine: '1 Collins St', lat: -37.8136, lng: 144.9631, suburb: 'Melbourne', state: 'VIC', postcode: '3000' },
+        { sequence: 2, stopType: 'DROPOFF' as const, addressLine: '100 Pall Mall', lat: -36.757, lng: 144.2794, suburb: 'Bendigo', state: 'VIC', postcode: '3550' },
+      ],
+    };
+
+    // Guest preview (no principal) -> senderCompanyId = null -> national 2% EXCLUSIVE
+    const guestPreview = await jobsService.previewRoute(routeInput);
+    expect(guestPreview.senderFee).toEqual({
+      feePercent: 2,
+      mode: 'EXCLUSIVE',
+      feeIncGstCents: 4_000,
+      chargeIncGstCents: 204_000,
+    });
+    expect(resolveSenderFee).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ senderCompanyId: null }),
+    );
+
+    // Authenticated sender -> senderCompanyId = 'co-sender-1' -> 3% INCLUSIVE override
+    const senderPreview = await jobsService.previewRoute(routeInput, {
+      id: 'u-sender-1',
+      email: 'sender@example.com.au',
+      role: 'SENDER',
+      kind: 'user',
+      regionCodes: [],
+      territoryCodes: [],
+    });
+    expect(senderPreview.senderFee).toEqual({
+      feePercent: 3,
+      mode: 'INCLUSIVE',
+      feeIncGstCents: 5_825,
+      chargeIncGstCents: 200_000,
+    });
+    expect(resolveSenderFee).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ senderCompanyId: 'co-sender-1' }),
+    );
+  });
+
+  it('Scenario 14: Platform GST setting & cloxGstRegistered toggle propagate dynamically across splits and checkout preview', async () => {
+    // 1. effectivePlatformGstPercent single choke-point
+    expect(effectivePlatformGstPercent({ gstPercent: 10, cloxGstRegistered: true })).toBe(10);
+    expect(effectivePlatformGstPercent({ gstPercent: 15, cloxGstRegistered: true })).toBe(15);
+    expect(effectivePlatformGstPercent({ gstPercent: 0, cloxGstRegistered: true })).toBe(0);
+    expect(effectivePlatformGstPercent({ gstPercent: 10, cloxGstRegistered: false })).toBe(0);
+    expect(effectivePlatformGstPercent({ gstPercent: 15, cloxGstRegistered: false })).toBe(0);
+    expect(effectivePlatformGstPercent(null)).toBe(10);
+    expect(effectivePlatformGstPercent(undefined)).toBe(10);
+
+    // 2. splitIncGst honours 10%, 15%, and 0%
+    expect(splitIncGst(110_000, 10)).toEqual({
+      amountExGstCents: 100_000,
+      amountGstCents: 10_000,
+      amountIncGstCents: 110_000,
+    });
+    expect(splitIncGst(115_000, 15)).toEqual({
+      amountExGstCents: 100_000,
+      amountGstCents: 15_000,
+      amountIncGstCents: 115_000,
+    });
+    expect(splitIncGst(110_000, 0)).toEqual({
+      amountExGstCents: 110_000,
+      amountGstCents: 0,
+      amountIncGstCents: 110_000,
+    });
+
+    // 3. PaymentsService.previewProposalCharge returns dynamic gstPercent, chargeExGstCents, chargeGstCents
+    const platformSettingsFindUnique = jest
+      .fn()
+      .mockResolvedValueOnce({ gstPercent: 15, cloxGstRegistered: true })
+      .mockResolvedValueOnce({ gstPercent: 10, cloxGstRegistered: false });
+
+    const prisma = {
+      isConnected: () => true,
+      platformSettings: { findUnique: platformSettingsFindUnique },
+      user: { findUnique: jest.fn().mockResolvedValue({ companyId: 'co-sender-1' }) },
+      job: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'job-gst-1',
+          senderCompanyId: 'co-sender-1',
+          proposals: [
+            {
+              id: 'prop-gst-1',
+              amountIncGstCents: 115_000,
+              createdAt: new Date('2026-12-20T00:00:00Z'),
+            },
+          ],
+        }),
+      },
+      paymentEvent: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+
+    const resolveSenderFee = jest.fn().mockResolvedValue({
+      baseIncGstCents: 115_000,
+      feeIncGstCents: 0,
+      chargeIncGstCents: 115_000,
+      feePercent: 0,
+      mode: 'EXCLUSIVE',
+      senderFeeOverrideId: null,
+    });
+
+    const paymentsService = new PaymentsService(
+      prisma as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      { resolveSenderFee } as never,
+    );
+
+    const senderPrincipal = {
+      id: 'u-sender-1',
+      email: 'sender@example.com.au',
+      role: 'SENDER' as const,
+      kind: 'user' as const,
+      regionCodes: [],
+      territoryCodes: [],
+    };
+
+    // When platform GST is 15% and CLOX is GST-registered
+    const preview15 = await paymentsService.previewProposalCharge(
+      senderPrincipal,
+      'job-gst-1',
+      'prop-gst-1',
+    );
+    expect(preview15.gstPercent).toBe(15);
+    expect(preview15.chargeExGstCents).toBe(100_000);
+    expect(preview15.chargeGstCents).toBe(15_000);
+
+    // When CLOX is NOT GST-registered (overrides gstPercent=10 -> 0%)
+    const previewUnreg = await paymentsService.previewProposalCharge(
+      senderPrincipal,
+      'job-gst-1',
+      'prop-gst-1',
+    );
+    expect(previewUnreg.gstPercent).toBe(0);
+    expect(previewUnreg.chargeExGstCents).toBe(115_000);
+    expect(previewUnreg.chargeGstCents).toBe(0);
   });
 });

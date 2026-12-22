@@ -44,7 +44,7 @@
   "exception.released.title": "ਅਪਵਾਦ ਮਾਰਕੀਟਪਲੇਸ ਤੇ ਰਿਲੀਜ਼",
   "exception.released.body": "\"{{jobTitle}}\" ਮਾਰਕੀਟਪਲੇਸ ਤੇ ਰਿਲੀਜ਼ ({{note}})।",
   "bid.received.title": "{{jobTitle}} ਤੇ ਨਵੀਂ ਬੋਲੀ",
-  "bid.received.body": "ਇੱਕ ਕੈਰੀਅਰ ਨੇ ${{amount}} (GST ਸਮੇਤ) ਬੋਲੀ ਲਗਾਈ।",
+  "bid.received.body": "ਇੱਕ ਕੈਰੀਅਰ ਨੇ A${{amount}} (GST ਸਮੇਤ) ਬੋਲੀ ਲਗਾਈ।",
   "trip.assigned.title": "ਨਵੀਂ ਟ੍ਰਿਪ ਅਸਾਈਨ: {{jobTitle}}",
   "trip.assigned.body": "ਤੁਹਾਨੂੰ ਵਾਹਨ {{vehicle}} ਨਾਲ ਅਸਾਈਨ ਕੀਤਾ ਗਿਆ ਹੈ। ਟ੍ਰਿਪ ਵੇਰਵੇ ਵੇਖਣ ਲਈ ਐਪ ਖੋਲ੍ਹੋ।",
   "trip.reassigned.title": "ਟ੍ਰਿਪ ਮੁੜ ਅਸਾਈਨ: {{jobTitle}}",
@@ -62,7 +62,7 @@
   "surcharge.detention.title": "ਉਡੀਕ ਸਮਾਂ ਸ਼ੁਲਕ ਸ਼ੁਰੂ: {{jobTitle}}",
   "surcharge.detention.body": "\"{{jobTitle}}\" ਤੇ ਮੁਫ਼ਤ ਉਡੀਕ ਸਮਾਂ ਖਤਮ ਹੋ ਗਿਆ ਹੈ। ਹੁਣ ਡਿਟੈਂਸ਼ਨ ਚਾਰਜ ਲਾਗੂ ਹਨ।",
   "surcharge.actionRequired.title": "ਭੁਗਤਾਨ ਪੁਸ਼ਟੀ ਲੋੜੀਂਦੀ: {{jobTitle}}",
-  "surcharge.actionRequired.body": "\"{{jobTitle}}\" ਪੂਰਾ ਕਰਨ ਲਈ ${{amount}} ਸਰਚਾਰਜ ਦੀ ਭੁਗਤਾਨ ਪੁਸ਼ਟੀ ਲੋੜੀਂਦੀ ਹੈ।",
+  "surcharge.actionRequired.body": "\"{{jobTitle}}\" ਪੂਰਾ ਕਰਨ ਲਈ A${{amount}} ਸਰਚਾਰਜ ਦੀ ਭੁਗਤਾਨ ਪੁਸ਼ਟੀ ਲੋੜੀਂਦੀ ਹੈ।",
   "document.expiring.title": "ਦਸਤਾਵੇਜ਼ ਜਲਦੀ ਖਤਮ ਹੋ ਰਿਹਾ ਹੈ",
   "document.expiring.body": "ਤੁਹਾਡਾ {{docLabel}} {{days}} ਦਿਨਾਂ ਵਿੱਚ ਖਤਮ ਹੋ ਰਿਹਾ ਹੈ। ਮੁਅੱਤਲੀ ਤੋਂ ਬਚਣ ਲਈ CLOX ਵਿੱਚ ਨਵਾਂ ਦਸਤਾਵੇਜ਼ ਅਪਲੋਡ ਕਰੋ।"
 }

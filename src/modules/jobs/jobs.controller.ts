@@ -113,9 +113,10 @@ export class JobsController {
     summary: 'Suggest distance/duration from pickup + drop (editable by sender on save)',
   })
   routeEstimate(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
     @Body(new ZodValidationPipe(jobRouteEstimateSchema)) body: JobRouteEstimateInput,
   ) {
-    return this.jobsService.previewRoute(body);
+    return this.jobsService.previewRoute(body, principal);
   }
 
   /** Guest compose (no account yet): same read-only preview, IP rate-limited. */
@@ -178,7 +179,7 @@ export class JobsController {
       versionLabel: result.versionLabel,
       currency: 'AUD',
       breakdown: result.breakdown,
-      message: `Minimum price for this job is $${(result.floorExGstCents / 100).toFixed(2)} ex GST ($${(result.floorIncGstCents / 100).toFixed(2)} inc GST).`,
+      message: `Minimum price for this job is A$${(result.floorExGstCents / 100).toFixed(2)} ex GST (A$${(result.floorIncGstCents / 100).toFixed(2)} inc GST).`,
     };
   }
 
