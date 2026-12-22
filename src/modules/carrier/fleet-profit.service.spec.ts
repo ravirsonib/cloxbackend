@@ -154,4 +154,76 @@ describe('FleetProfitService.getAnalytics', () => {
     expect(res.summary.lossVehicleCount).toBe(1);
     expect(res.summary.flaggedCount).toBe(1);
   });
+
+  it('uses settled carrier lines, locked proposal net, and dynamic 80/20 carrier uplift instead of hardcoded 70%', async () => {
+    const prisma = {
+      vehicle: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'v-80',
+            registration: 'UPL-80',
+            label: '80/20 Semi',
+            status: 'ACTIVE',
+            maintenanceRatePerKm: 0,
+            purchasePriceAud: null,
+            residualValueAud: null,
+            lifecycleMonths: null,
+            maintenanceCause: null,
+          },
+        ]),
+      },
+      assignment: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            jobId: 'job-settled',
+            proposal: { amountIncGstCents: 100000, carrierNetIncGstCents: 80000, lockedCarrierPercent: 80 },
+            trip: { status: 'COMPLETED', startedAt: null, completedAt: null, odometerStartKm: null, odometerEndKm: null },
+          },
+          {
+            jobId: 'job-locked-net',
+            proposal: { amountIncGstCents: 200000, carrierNetIncGstCents: 170000, lockedCarrierPercent: 85 },
+            trip: { status: 'IN_TRANSIT', startedAt: null, completedAt: null, odometerStartKm: null, odometerEndKm: null },
+          },
+          {
+            jobId: 'job-legacy-uplift',
+            proposal: { amountIncGstCents: 100000, carrierNetIncGstCents: null, lockedCarrierPercent: null },
+            trip: { status: 'COMPLETED', startedAt: null, completedAt: null, odometerStartKm: null, odometerEndKm: null },
+          },
+        ]),
+      },
+      settlementLine: {
+        findMany: jest.fn().mockResolvedValue([
+          { jobId: 'job-settled', amountCents: 82500 }, // actual settled $825 (e.g. includes rescue bonus / surcharge)
+        ]),
+      },
+      vehicleCostEntry: { groupBy: jest.fn().mockResolvedValue([]) },
+      vehicleFuelLog: { aggregate: jest.fn().mockResolvedValue({ _sum: { amountAud: 0, liters: 0 } }) },
+    };
+    const fleetPlus = {
+      getFleetPlus: jest.fn().mockResolvedValue({
+        companyId: 'co-80',
+        entitled: true,
+        tier: 'GROWTH',
+      }),
+      assertFleetPlus: jest.fn().mockResolvedValue(undefined),
+    };
+    const revenueSplit = {
+      resolvePercents: jest.fn().mockResolvedValue({
+        percents: { carrierPercent: 80, superPercent: 10, statePercent: 6, localPercent: 4 },
+      }),
+    };
+
+    const service = new FleetProfitService(prisma as never, fleetPlus as never, revenueSplit as never);
+    const res = await service.getAnalytics({} as never, {
+      from: '2026-11-01T00:00:00Z',
+      to: '2026-12-01T00:00:00Z',
+    });
+
+    // $825 (settled) + $1,700 (locked proposal net at 85%) + $800 (dynamic 80% uplift on $1,000) = $3,325
+    expect(revenueSplit.resolvePercents).toHaveBeenCalledWith(
+      expect.objectContaining({ carrierCompanyId: 'co-80' }),
+    );
+    expect(res.vehicles[0].revenueNetAud).toBe(3325);
+    expect(res.summary.totalRevenueNetAud).toBe(3325);
+  });
 });

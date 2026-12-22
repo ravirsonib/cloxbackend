@@ -293,35 +293,17 @@ export class PaymentsService {
         job.assignment?.status === AssignmentStatus.CANCELLED ? job.assignment.id : null,
     });
 
-    const feeApplied = this.revenueSplit
-      ? await this.revenueSplit.resolveSenderFee({
-          baseIncGstCents: proposal.amountIncGstCents,
-          senderCompanyId: job.senderCompanyId,
-        })
-      : {
-          ...applySenderPlatformFee({
-            baseIncGstCents: proposal.amountIncGstCents,
-            feePercent: 0,
-            mode: 'EXCLUSIVE',
-          }),
-          senderFeeOverrideId: null as string | null,
-        };
+    const feeApplied = await this.resolveProposalSenderFee(
+      proposal,
+      job.senderCompanyId,
+    );
     const charged = splitIncGst(feeApplied.chargeIncGstCents);
     const amountInc = charged.amountIncGstCents;
     const amountEx = charged.amountExGstCents;
     const amountGst = charged.amountGstCents;
 
-    // Marketplace rescue re-list: fare already captured — do not charge sender again.
-    const priorCharge = this.prisma.paymentEvent.findFirst
-      ? await this.prisma.paymentEvent.findFirst({
-          where: {
-            jobId: job.id,
-            type: PaymentEventType.CHARGE,
-            status: PaymentEventStatus.SUCCEEDED,
-          },
-          orderBy: { createdAt: 'desc' },
-        })
-      : null;
+    // Marketplace rescue re-list: fare already captured (and unrefunded) — do not charge sender again.
+    const priorCharge = await this.findUnrefundedPriorCharge(job.id);
     if (priorCharge?.stripePaymentIntentId) {
       return this.acceptWithPriorCharge({
         userId: user.id,
@@ -397,7 +379,12 @@ export class PaymentsService {
 
       await tx.job.update({
         where: { id: job.id },
-        data: { status: JobStatus.ASSIGNED },
+        data: {
+          status: JobStatus.ASSIGNED,
+          marketplacePriority: false,
+          rescueDiscountPercent: null,
+          rescueCarrierBonusPercent: null,
+        },
       });
 
       const paymentEvent = await tx.paymentEvent.create({
@@ -1480,15 +1467,76 @@ export class PaymentsService {
     const proposal = job.proposals[0];
     if (!proposal) throw new NotFoundException('Proposal not found');
 
-    const fee = await this.resolveSenderFeeOrZero(
-      proposal.amountIncGstCents,
+    const fee = await this.resolveProposalSenderFee(
+      proposal,
       job.senderCompanyId,
+    );
+    const priorCharge = await this.findUnrefundedPriorCharge(job.id);
+    const reusesPriorCharge = Boolean(
+      priorCharge?.stripePaymentIntentId &&
+        priorCharge.amountIncGstCents === fee.chargeIncGstCents,
     );
     return {
       proposalId: proposal.id,
       jobId: job.id,
       ...fee,
+      reusesPriorCharge,
+      priorChargeIncGstCents: priorCharge?.amountIncGstCents ?? null,
     };
+  }
+
+  /**
+   * Latest succeeded fare CHARGE on a job that has NOT been refunded.
+   * Prevents reusing a refunded charge on rescue re-accept.
+   */
+  private async findUnrefundedPriorCharge(jobId: string) {
+    if (!this.prisma.paymentEvent?.findFirst) return null;
+    const charge = await this.prisma.paymentEvent.findFirst({
+      where: {
+        jobId,
+        type: PaymentEventType.CHARGE,
+        status: PaymentEventStatus.SUCCEEDED,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!charge) return null;
+    const refund = await this.prisma.paymentEvent.findFirst({
+      where: {
+        jobId,
+        type: PaymentEventType.REFUND,
+        status: PaymentEventStatus.SUCCEEDED,
+        ...(charge.createdAt ? { createdAt: { gte: charge.createdAt } } : {}),
+      },
+      select: { id: true },
+    });
+    if (refund) return null;
+    return charge;
+  }
+
+  /**
+   * Honor fee terms locked on the Proposal at bid submission time so later
+   * PlatformSettings changes never drift open proposals; fall back to live fee
+   * for legacy proposals without a snapshot.
+   */
+  private async resolveProposalSenderFee(
+    proposal: {
+      amountIncGstCents: number;
+      lockedFeePercent?: number | null;
+      lockedFeeMode?: 'EXCLUSIVE' | 'INCLUSIVE' | null;
+    },
+    senderCompanyId: string | null,
+  ) {
+    if (proposal.lockedFeePercent != null && proposal.lockedFeeMode != null) {
+      return {
+        ...applySenderPlatformFee({
+          baseIncGstCents: proposal.amountIncGstCents,
+          feePercent: proposal.lockedFeePercent,
+          mode: proposal.lockedFeeMode,
+        }),
+        senderFeeOverrideId: null as string | null,
+      };
+    }
+    return this.resolveSenderFeeOrZero(proposal.amountIncGstCents, senderCompanyId);
   }
 
   private async resolveSenderFeeOrZero(baseIncGstCents: number, senderCompanyId: string | null) {
@@ -1553,6 +1601,14 @@ export class PaymentsService {
               status: true,
               carrierCompanyId: true,
               carrierCompany: { select: { gstRegistered: true } },
+              proposal: {
+                select: {
+                  id: true,
+                  lockedCarrierPercent: true,
+                  lockedPolicyVersionId: true,
+                  lockedCarrierUpliftId: true,
+                },
+              },
             },
           },
         },
@@ -1610,6 +1666,15 @@ export class PaymentsService {
         const carrierGstRegistered = Boolean(
           currentJob?.assignment?.carrierCompany?.gstRegistered,
         );
+        const acceptedProposal = (
+          currentJob?.assignment as {
+            proposal?: {
+              lockedCarrierPercent?: number | null;
+              lockedPolicyVersionId?: string | null;
+              lockedCarrierUpliftId?: string | null;
+            } | null;
+          } | null
+        )?.proposal;
         const resolved = this.revenueSplit
           ? await this.revenueSplit.resolveForJob({
               grossIncGstCents: pe.amountIncGstCents,
@@ -1621,6 +1686,9 @@ export class PaymentsService {
               originTerritoryId: currentJob?.originTerritoryId ?? null,
               senderCompanyId: currentJob?.senderCompanyId ?? null,
               carrierCompanyId: currentJob?.assignment?.carrierCompanyId ?? null,
+              lockedCarrierPercent: acceptedProposal?.lockedCarrierPercent ?? null,
+              lockedPolicyVersionId: acceptedProposal?.lockedPolicyVersionId ?? null,
+              lockedCarrierUpliftId: acceptedProposal?.lockedCarrierUpliftId ?? null,
             })
           : null;
 
@@ -1642,7 +1710,11 @@ export class PaymentsService {
           });
         } else {
           // Specs / fallback when RevenueSplitService not injected
-          const staged = allocateTwoStage(pe.amountIncGstCents, 70, DEFAULT_CLOX_POOL);
+          const staged = allocateTwoStage(
+            pe.amountIncGstCents,
+            acceptedProposal?.lockedCarrierPercent ?? 70,
+            DEFAULT_CLOX_POOL,
+          );
           await tx.settlementLine.createMany({
             data: [
               {
@@ -2758,29 +2830,40 @@ export class PaymentsService {
     }
 
     const created = await this.prisma.$transaction(async (tx) => {
+      // Row-level lock on Job prevents concurrent double-accept race on rescue re-accept (QA-OPS-03).
+      if (typeof (tx as { $executeRaw?: unknown }).$executeRaw === 'function') {
+        await tx.$executeRaw`SELECT id FROM "Job" WHERE id = ${jobId} FOR UPDATE`;
+      }
       const existingAssignment = await tx.assignment.findUnique({ where: { jobId } });
-      const assignment = existingAssignment
-        ? await tx.assignment.update({
-            where: { id: existingAssignment.id },
-            data: {
-              proposalId: proposal.id,
-              carrierCompanyId: proposal.carrierCompanyId,
-              vehicleId: proposal.vehicleId,
-              driverId: proposal.driverId,
-              status: AssignmentStatus.PENDING,
-              lockedAt: null,
-            },
-          })
-        : await tx.assignment.create({
-            data: {
-              jobId,
-              proposalId: proposal.id,
-              carrierCompanyId: proposal.carrierCompanyId,
-              vehicleId: proposal.vehicleId,
-              driverId: proposal.driverId,
-              status: AssignmentStatus.PENDING,
-            },
-          });
+      let assignment;
+      if (existingAssignment) {
+        const claimed = await tx.assignment.updateMany({
+          where: { id: existingAssignment.id, status: AssignmentStatus.CANCELLED },
+          data: {
+            proposalId: proposal.id,
+            carrierCompanyId: proposal.carrierCompanyId,
+            vehicleId: proposal.vehicleId,
+            driverId: proposal.driverId,
+            status: AssignmentStatus.PENDING,
+            lockedAt: null,
+          },
+        });
+        if (claimed.count !== 1) {
+          throw new ConflictException('Another proposal was already accepted for this job');
+        }
+        assignment = await tx.assignment.findUniqueOrThrow({ where: { id: existingAssignment.id } });
+      } else {
+        assignment = await tx.assignment.create({
+          data: {
+            jobId,
+            proposalId: proposal.id,
+            carrierCompanyId: proposal.carrierCompanyId,
+            vehicleId: proposal.vehicleId,
+            driverId: proposal.driverId,
+            status: AssignmentStatus.PENDING,
+          },
+        });
+      }
 
       await tx.proposal.update({
         where: { id: proposal.id },
@@ -2814,6 +2897,7 @@ export class PaymentsService {
           status: JobStatus.ASSIGNED,
           marketplacePriority: false,
           rescueDiscountPercent: null,
+          rescueCarrierBonusPercent: null,
         },
       });
 

@@ -338,7 +338,7 @@ describe('ExceptionsService rescue candidates + release', () => {
     expect(result.items.some((c) => c.driverId === 'drv-sick')).toBe(false);
   });
 
-  it('release re-lists job to marketplace with priority and discount', async () => {
+  it('release re-lists pre-trip job to marketplace with priority and rescue carrier bonus', async () => {
     const openRow = {
       id: 'ex-1',
       jobId: 'job-1',
@@ -347,8 +347,8 @@ describe('ExceptionsService rescue candidates + release', () => {
       companyId: 'co-c',
       reportedByUserId: 'user-drv',
       kind: TripExceptionKind.VEHICLE_BREAKDOWN,
-      phase: TripExceptionPhase.MID_TRIP,
-      status: TripExceptionStatus.ESCALATED,
+      phase: TripExceptionPhase.PRE_TRIP,
+      status: TripExceptionStatus.AWAITING_CARRIER,
       reasonCode: null,
       note: 'Engine',
       gpsLat: null,
@@ -385,6 +385,8 @@ describe('ExceptionsService rescue candidates + release', () => {
         upsert: jest.fn().mockResolvedValue({
           id: 'default',
           rescueDiscountPercent: 10,
+          rescueCarrierBonusPercent: 5,
+          rescueMinPlatformPercent: 5,
           marketplaceRelistSlaMs: 300_000,
           driverUnavailableScoreDelta: 5,
           carrierMarketplaceReleaseScoreDelta: 10,
@@ -438,6 +440,7 @@ describe('ExceptionsService rescue candidates + release', () => {
     expect(result.exception.status).toBe(TripExceptionStatus.RESOLVED_RELISTED);
     expect(result.marketplaceRelease.reListJob).toBe(true);
     expect(result.marketplaceRelease.discountPercent).toBe(10);
+    expect(result.marketplaceRelease.rescueCarrierBonusPercent).toBe(5);
     expect(result.stripeAdjustment?.status).toBe('HELD');
     expect(payments.adjustForMarketplaceRelease).toHaveBeenCalledWith('job-1');
     expect(jobUpdate).toHaveBeenCalledWith(
@@ -447,6 +450,7 @@ describe('ExceptionsService rescue candidates + release', () => {
           status: 'BIDDING',
           marketplacePriority: true,
           rescueDiscountPercent: 10,
+          rescueCarrierBonusPercent: 5,
           rescuedFromExceptionId: 'ex-1',
         }),
       }),
@@ -465,6 +469,47 @@ describe('ExceptionsService rescue candidates + release', () => {
     );
   });
 
+  it('blocks carrier-initiated marketplace release on MID_TRIP breakdowns (requires Ops)', async () => {
+    const midTripRow = {
+      id: 'ex-mid',
+      jobId: 'job-1',
+      assignmentId: 'asg-1',
+      tripId: 'trip-1',
+      companyId: 'co-c',
+      reportedByUserId: 'user-drv',
+      kind: TripExceptionKind.VEHICLE_BREAKDOWN,
+      phase: TripExceptionPhase.MID_TRIP,
+      status: TripExceptionStatus.AWAITING_CARRIER,
+      reasonCode: null,
+      note: 'Engine failure on Hume Hwy',
+      gpsLat: null,
+      gpsLng: null,
+      photoDocumentId: null,
+      openedAt: new Date(),
+      escalatedAt: null,
+      resolvedAt: null,
+      resolutionNote: null,
+      job: { id: 'job-1', title: 'Load', rescueDiscountPercent: null, marketplacePriority: false },
+      assignment: { vehicle: null, driver: null },
+    };
+    const prisma = {
+      isConnected: () => true,
+      user: { findUnique: jest.fn().mockResolvedValue({ id: 'user-carrier', companyId: 'co-c' }) },
+      tripException: { findUnique: jest.fn().mockResolvedValue(midTripRow) },
+    };
+
+    try {
+      await makeService(prisma).releaseToMarketplace(carrierPrincipal, 'ex-mid', {
+        note: 'Try release mid-trip',
+      });
+      fail('expected MID_TRIP_REQUIRES_OPS');
+    } catch (err) {
+      expect((err as { getResponse?: () => unknown }).getResponse?.()).toMatchObject({
+        code: 'MID_TRIP_REQUIRES_OPS',
+      });
+    }
+  });
+
   it('watchdog auto-relists pre-trip AWAITING_CARRIER past SLA', async () => {
     const releaseSpy = jest.spyOn(ExceptionsService.prototype, 'releaseToMarketplace');
     releaseSpy.mockResolvedValue({
@@ -474,6 +519,7 @@ describe('ExceptionsService rescue candidates + release', () => {
         reListJob: true,
         marketplacePriority: true,
         discountPercent: 10,
+        rescueCarrierBonusPercent: 5,
         message: 'ok',
       },
       stripeAdjustment: { status: 'HELD', amountCents: 10000 },

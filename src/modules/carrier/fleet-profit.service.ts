@@ -1,19 +1,22 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import {
   AssignmentStatus,
   FleetPlusTier,
+  SettlementLineStatus,
+  SettlementRecipientType,
   TripStatus,
   VehicleCostKind,
   VehicleStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
+import { RevenueSplitService } from '../settlements/revenue-split.service';
 import { FleetPlusService } from './fleet-plus.service';
 
 const MARGIN_FLAG_PCT = 15;
 const IDLE_FLAG_PCT = 40;
-/** Default national carrier share; prefer snapshot/policy when available. */
-const CARRIER_NET_SHARE = 0.7;
+/** Legacy fallback carrier share when neither settlement lines, proposal snapshot, nor policy is available. */
+const DEFAULT_CARRIER_NET_SHARE = 0.7;
 
 function dec(n: { toNumber?: () => number } | number | null | undefined): number {
   if (n == null) return 0;
@@ -54,14 +57,19 @@ export class FleetProfitService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly fleetPlus: FleetPlusService,
+    @Optional() private readonly revenueSplit?: RevenueSplitService,
   ) {}
 
   /**
-   * ProfitTrip = Net(70%) − [Fuel + Wages + Tolls + (MaintRate × Distance)]
+   * ProfitTrip = CarrierNet − [Fuel + Wages + Tolls + (MaintRate × Distance)]
    * Enterprise: − dailyDepreciation allocated over window.
    */
   calculateTripProfit(input: {
     grossFareAud: number;
+    /** Exact carrier net revenue AUD when known from settlement lines or locked proposal snapshot. */
+    netAud?: number;
+    /** Dynamic carrier share ratio (e.g. 0.80 for 80/20); defaults to 0.70 when omitted. */
+    carrierNetShare?: number;
     fuelAud: number;
     wagesAud: number;
     tollsAud: number;
@@ -69,7 +77,14 @@ export class FleetProfitService {
     distanceKm: number;
     depreciationAud?: number;
   }): { netAud: number; costsAud: number; profitAud: number; marginPct: number | null } {
-    const netAud = input.grossFareAud * CARRIER_NET_SHARE;
+    const share =
+      input.carrierNetShare != null && Number.isFinite(input.carrierNetShare)
+        ? input.carrierNetShare
+        : DEFAULT_CARRIER_NET_SHARE;
+    const netAud =
+      input.netAud != null && Number.isFinite(input.netAud)
+        ? input.netAud
+        : input.grossFareAud * share;
     const maint = input.maintenanceRatePerKm * input.distanceKm;
     const costsAud =
       input.fuelAud + input.wagesAud + input.tollsAud + maint + (input.depreciationAud ?? 0);
@@ -116,6 +131,23 @@ export class FleetProfitService {
     });
 
     const isEnterprise = fp.tier === FleetPlusTier.ENTERPRISE;
+    // Resolve this carrier's effective split dynamically (national + CompanyRevenueUplift).
+    let dynamicCarrierShare = DEFAULT_CARRIER_NET_SHARE;
+    if (this.revenueSplit && typeof this.revenueSplit.resolvePercents === 'function') {
+      try {
+        const resolved = await this.revenueSplit.resolvePercents({
+          referredByAdminUserId: null,
+          carrierCompanyId: companyId,
+          at: new Date(),
+        });
+        if (Number.isFinite(resolved?.percents?.carrierPercent) && resolved.percents.carrierPercent > 0) {
+          dynamicCarrierShare = resolved.percents.carrierPercent / 100;
+        }
+      } catch {
+        // Fall back to default share when policy cannot be read.
+      }
+    }
+
     const rows: VehicleProfitRow[] = [];
 
     for (const v of vehicles) {
@@ -135,16 +167,59 @@ export class FleetProfitService {
               odometerEndKm: true,
             },
           },
-          proposal: { select: { amountIncGstCents: true } },
+          proposal: {
+            select: {
+              amountIncGstCents: true,
+              carrierNetIncGstCents: true,
+              lockedCarrierPercent: true,
+            },
+          },
         },
       });
 
+      const jobIds = assignments
+        .map((a) => (a as { jobId?: string | null }).jobId)
+        .filter((id): id is string => Boolean(id));
+      const settledNetByJobId = new Map<string, number>();
+      if (jobIds.length > 0 && typeof this.prisma.settlementLine?.findMany === 'function') {
+        const lines = await this.prisma.settlementLine.findMany({
+          where: {
+            jobId: { in: jobIds },
+            recipientType: SettlementRecipientType.CARRIER,
+            status: { not: SettlementLineStatus.VOID },
+          },
+          select: { jobId: true, amountCents: true },
+        });
+        for (const l of lines) {
+          if (!l.jobId) continue;
+          settledNetByJobId.set(l.jobId, (settledNetByJobId.get(l.jobId) ?? 0) + l.amountCents);
+        }
+      }
+
       let revenueGross = 0;
+      let revenueNetAud = 0;
       let distanceKm = 0;
       let busyMs = 0;
       for (const a of assignments) {
-        const fare = (a.proposal?.amountIncGstCents ?? 0) / 100;
-        revenueGross += fare;
+        const fareCents = a.proposal?.amountIncGstCents ?? 0;
+        revenueGross += fareCents / 100;
+        const jobId = (a as { jobId?: string | null }).jobId ?? null;
+        const settledCents = jobId ? (settledNetByJobId.get(jobId) ?? 0) : 0;
+        const proposalNetCents =
+          (a.proposal as { carrierNetIncGstCents?: number | null } | null)?.carrierNetIncGstCents ??
+          null;
+        const lockedPct =
+          (a.proposal as { lockedCarrierPercent?: number | null } | null)?.lockedCarrierPercent ??
+          null;
+        if (settledCents > 0) {
+          revenueNetAud += settledCents / 100;
+        } else if (proposalNetCents != null && proposalNetCents > 0) {
+          revenueNetAud += proposalNetCents / 100;
+        } else {
+          const share =
+            lockedPct != null && lockedPct > 0 ? lockedPct / 100 : dynamicCarrierShare;
+          revenueNetAud += (fareCents / 100) * share;
+        }
         const start = a.trip?.odometerStartKm;
         const end = a.trip?.odometerEndKm;
         if (start != null && end != null && end >= start) {
@@ -196,6 +271,8 @@ export class FleetProfitService {
 
       const calc = this.calculateTripProfit({
         grossFareAud: revenueGross,
+        netAud: revenueNetAud,
+        carrierNetShare: dynamicCarrierShare,
         fuelAud,
         wagesAud,
         tollsAud,

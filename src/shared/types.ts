@@ -2370,6 +2370,8 @@ export type TripPodFinalizeInput = z.infer<typeof tripPodFinalizeSchema>;
 export const platformSettingsPatchSchema = z.object({
   enableStateMasterTier: z.boolean().optional(),
   rescueDiscountPercent: z.number().int().min(0).max(50).optional(),
+  rescueCarrierBonusPercent: z.number().int().min(0).max(30).optional(),
+  rescueMinPlatformPercent: z.number().int().min(0).max(20).optional(),
   marketplaceRelistSlaMs: z.number().int().min(60_000).max(3_600_000).optional(),
   driverUnavailableScoreDelta: z.number().int().min(0).max(50).optional(),
   carrierMarketplaceReleaseScoreDelta: z.number().int().min(0).max(50).optional(),

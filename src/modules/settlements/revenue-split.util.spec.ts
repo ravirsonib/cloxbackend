@@ -6,7 +6,9 @@ import {
   assertAdminPool,
   assertNationalPayload,
   CARRIER_PERCENT_FIXED,
+  DEFAULT_CLOX_POOL,
   effectiveCarrierPercent,
+  effectiveRescueCarrierPercent,
   expectedCarrierNetFromProposalBase,
   maxCarrierBonusPercent,
   minCarrierNetClearingProposalBase,
@@ -334,6 +336,57 @@ describe('revenue-split.types', () => {
       gstPercent: 10,
     });
     expect(atFloor.baseIncGstCents).toBeGreaterThanOrEqual(minBase);
+  });
+
+  it('effectiveRescueCarrierPercent shifts bonus from CLOX share with rescueMinPlatformPercent clamp', () => {
+    // 70/30 + 10% rescue bonus (minPlatform 5%) -> 80%
+    expect(
+      effectiveRescueCarrierPercent({
+        baseCarrierPercent: 70,
+        rescueBonusPercent: 10,
+        rescueMinPlatformPercent: 5,
+      }),
+    ).toEqual({ effectiveCarrierPercent: 80, appliedRescueBonusPercent: 10 });
+
+    // 85/15 + 10% rescue bonus (minPlatform 5%) -> 95%
+    expect(
+      effectiveRescueCarrierPercent({
+        baseCarrierPercent: 85,
+        rescueBonusPercent: 10,
+        rescueMinPlatformPercent: 5,
+      }),
+    ).toEqual({ effectiveCarrierPercent: 95, appliedRescueBonusPercent: 10 });
+
+    // 90/10 + 10% rescue bonus (minPlatform 5%) -> clamped to 95% (+5%)
+    expect(
+      effectiveRescueCarrierPercent({
+        baseCarrierPercent: 90,
+        rescueBonusPercent: 10,
+        rescueMinPlatformPercent: 5,
+      }),
+    ).toEqual({ effectiveCarrierPercent: 95, appliedRescueBonusPercent: 5 });
+
+    // Break-even rescue (minPlatform 0%) -> 100% carrier, $0 CLOX pool, never negative
+    const breakEven = effectiveRescueCarrierPercent({
+      baseCarrierPercent: 85,
+      rescueBonusPercent: 20,
+      rescueMinPlatformPercent: 0,
+    });
+    expect(breakEven).toEqual({ effectiveCarrierPercent: 100, appliedRescueBonusPercent: 15 });
+    const alloc = allocateTwoStage(10_000, breakEven.effectiveCarrierPercent, DEFAULT_CLOX_POOL);
+    expect(alloc.carrier).toBe(10_000);
+    expect(alloc.superShare).toBe(0);
+    expect(alloc.stateShare).toBe(0);
+    expect(alloc.localShare).toBe(0);
+
+    // Never reduces below carrier's own base %
+    expect(
+      effectiveRescueCarrierPercent({
+        baseCarrierPercent: 96,
+        rescueBonusPercent: 5,
+        rescueMinPlatformPercent: 5,
+      }),
+    ).toEqual({ effectiveCarrierPercent: 96, appliedRescueBonusPercent: 0 });
   });
 
   it('allocateTwoStage with carrier uplift 80/20 keeps pool mix', () => {

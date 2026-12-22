@@ -2741,6 +2741,8 @@ export class AdminService {
       id: row.id,
       enableStateMasterTier: (row as any).enableStateMasterTier ?? false,
       rescueDiscountPercent: row.rescueDiscountPercent,
+      rescueCarrierBonusPercent: (row as { rescueCarrierBonusPercent?: number }).rescueCarrierBonusPercent ?? 5,
+      rescueMinPlatformPercent: (row as { rescueMinPlatformPercent?: number }).rescueMinPlatformPercent ?? 5,
       marketplaceRelistSlaMs: row.marketplaceRelistSlaMs,
       driverUnavailableScoreDelta: row.driverUnavailableScoreDelta,
       carrierMarketplaceReleaseScoreDelta: row.carrierMarketplaceReleaseScoreDelta,
@@ -2782,6 +2784,12 @@ export class AdminService {
     }
     if (input.rescueDiscountPercent !== undefined) {
       data.rescueDiscountPercent = input.rescueDiscountPercent;
+    }
+    if (input.rescueCarrierBonusPercent !== undefined) {
+      data.rescueCarrierBonusPercent = input.rescueCarrierBonusPercent;
+    }
+    if (input.rescueMinPlatformPercent !== undefined) {
+      data.rescueMinPlatformPercent = input.rescueMinPlatformPercent;
     }
     if (input.marketplaceRelistSlaMs !== undefined) {
       data.marketplaceRelistSlaMs = input.marketplaceRelistSlaMs;
@@ -2910,6 +2918,8 @@ export class AdminService {
       id: updated.id,
       enableStateMasterTier: Boolean((updated as any).enableStateMasterTier),
       rescueDiscountPercent: updated.rescueDiscountPercent,
+      rescueCarrierBonusPercent: (updated as { rescueCarrierBonusPercent?: number }).rescueCarrierBonusPercent ?? 5,
+      rescueMinPlatformPercent: (updated as { rescueMinPlatformPercent?: number }).rescueMinPlatformPercent ?? 5,
       marketplaceRelistSlaMs: updated.marketplaceRelistSlaMs,
       driverUnavailableScoreDelta: updated.driverUnavailableScoreDelta,
       carrierMarketplaceReleaseScoreDelta: updated.carrierMarketplaceReleaseScoreDelta,

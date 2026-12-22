@@ -35,6 +35,8 @@ import {
   maxCarrierBonusPercent,
   MIN_PLATFORM_PERCENT_DEFAULT,
   normalizeAdminPoolShares,
+  RESCUE_CARRIER_BONUS_DEFAULT,
+  RESCUE_MIN_PLATFORM_PERCENT_DEFAULT,
   REVENUE_SPLIT_POLICY_KEY,
   toPolicyPayload,
   type CloxPoolPercents,
@@ -106,6 +108,10 @@ export class RevenueSplitService {
     /** Carrier company — optional performance uplift on national carrier %. */
     carrierCompanyId?: string | null;
     referredByAdminUserId?: string | null;
+    /** Locked carrier % snapshot from accepted Proposal (honors bid-time split / rescue bonus). */
+    lockedCarrierPercent?: number | null;
+    lockedPolicyVersionId?: string | null;
+    lockedCarrierUpliftId?: string | null;
     at?: Date;
   }): Promise<ResolvedRevenueSplit> {
     this.ensureDatabase();
@@ -126,9 +132,17 @@ export class RevenueSplitService {
       at,
     });
 
+    const effectiveCarrier =
+      params.lockedCarrierPercent != null &&
+      Number.isFinite(params.lockedCarrierPercent) &&
+      params.lockedCarrierPercent >= 1 &&
+      params.lockedCarrierPercent <= 100
+        ? Math.trunc(params.lockedCarrierPercent)
+        : resolved.percents.carrierPercent;
+
     const baseAmounts = allocateTwoStage(
       params.grossIncGstCents,
-      resolved.percents.carrierPercent,
+      effectiveCarrier,
       resolved.cloxPool,
     );
 
@@ -138,7 +152,7 @@ export class RevenueSplitService {
         freightExGstCents: params.grossExGstCents,
         surchargesExGstCents: 0,
         carrierGstRegistered: Boolean(params.carrierGstRegistered),
-        carrierPercent: resolved.percents.carrierPercent,
+        carrierPercent: effectiveCarrier,
         gstPercent: params.gstPercent ?? 10,
         cloxGstRegistered: params.cloxGstRegistered ?? true,
         includeSurchargesInSplit: false,
@@ -211,10 +225,10 @@ export class RevenueSplitService {
       percents,
       cloxPool: amounts.cloxPool,
       cloxPoolPercent: amounts.cloxPoolPercent,
-      policyVersionId: resolved.policyVersionId,
+      policyVersionId: params.lockedPolicyVersionId ?? resolved.policyVersionId,
       overrideId: null,
       adminPackageId: resolved.adminPackageId,
-      carrierUpliftId: resolved.carrierUpliftId,
+      carrierUpliftId: params.lockedCarrierUpliftId ?? resolved.carrierUpliftId,
       carrierBonusPercent: resolved.carrierBonusPercent,
       referredByAdminUserId,
       lines: [
@@ -344,6 +358,32 @@ export class RevenueSplitService {
       }),
       senderFeeOverrideId,
     };
+  }
+
+  async getRescueSettings(): Promise<{
+    rescueCarrierBonusPercent: number;
+    rescueMinPlatformPercent: number;
+  }> {
+    try {
+      const row = await this.prisma.platformSettings.findUnique({
+        where: { id: 'default' },
+        select: {
+          rescueCarrierBonusPercent: true,
+          rescueMinPlatformPercent: true,
+        },
+      });
+      return {
+        rescueCarrierBonusPercent:
+          row?.rescueCarrierBonusPercent ?? RESCUE_CARRIER_BONUS_DEFAULT,
+        rescueMinPlatformPercent:
+          row?.rescueMinPlatformPercent ?? RESCUE_MIN_PLATFORM_PERCENT_DEFAULT,
+      };
+    } catch {
+      return {
+        rescueCarrierBonusPercent: RESCUE_CARRIER_BONUS_DEFAULT,
+        rescueMinPlatformPercent: RESCUE_MIN_PLATFORM_PERCENT_DEFAULT,
+      };
+    }
   }
 
   private async getFeeSettings(): Promise<{

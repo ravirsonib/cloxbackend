@@ -175,6 +175,7 @@ export class ExceptionsService {
       id: string;
       title: string | null;
       rescueDiscountPercent?: number | null;
+      rescueCarrierBonusPercent?: number | null;
       marketplacePriority?: boolean;
     } | null;
     assignment?: {
@@ -226,6 +227,7 @@ export class ExceptionsService {
             id: row.job.id,
             title: row.job.title,
             rescueDiscountPercent: row.job.rescueDiscountPercent ?? null,
+            rescueCarrierBonusPercent: row.job.rescueCarrierBonusPercent ?? null,
             marketplacePriority: row.job.marketplacePriority ?? false,
           }
         : null,
@@ -262,6 +264,7 @@ export class ExceptionsService {
           id: true,
           title: true,
           rescueDiscountPercent: true,
+          rescueCarrierBonusPercent: true,
           marketplacePriority: true,
         },
       },
@@ -1666,6 +1669,7 @@ export class ExceptionsService {
             reListJob: true,
             marketplacePriority: true,
             discountPercent: row.job?.rescueDiscountPercent ?? null,
+            rescueCarrierBonusPercent: row.job?.rescueCarrierBonusPercent ?? null,
           },
         };
       }
@@ -1684,6 +1688,13 @@ export class ExceptionsService {
     } else if (isCarrier) {
       actorUserId = principal.id;
       row = await this.loadOpenExceptionForCarrier(principal.id, id);
+      if (row.phase === TripExceptionPhase.MID_TRIP) {
+        throw new BadRequestException({
+          code: 'MID_TRIP_REQUIRES_OPS',
+          message:
+            'Mid-trip breakdowns cannot be released directly to the marketplace. Assign an intra-fleet replacement or escalate to CLOX Ops.',
+        });
+      }
     } else {
       throw new ForbiddenException('Carrier or Super Admin required');
     }
@@ -1699,7 +1710,14 @@ export class ExceptionsService {
       create: { id: 'default' },
       update: {},
     });
-    const discountPercent = Math.min(50, Math.max(0, settings.rescueDiscountPercent));
+    const discountPercent = Math.min(50, Math.max(0, settings.rescueDiscountPercent ?? 10));
+    const configuredBonus = Math.min(
+      30,
+      Math.max(0, (settings as { rescueCarrierBonusPercent?: number }).rescueCarrierBonusPercent ?? 5),
+    );
+    // Automatic CLOX-share rescue bonus applies to pre-trip re-lists (0 km driven by Carrier 1).
+    const rescueCarrierBonusPercent =
+      row.phase === TripExceptionPhase.PRE_TRIP ? configuredBonus : 0;
 
     const resolved = await this.prisma.$transaction(async (tx) => {
       if (row.tripId) {
@@ -1726,6 +1744,7 @@ export class ExceptionsService {
           publishedAt: new Date(),
           marketplacePriority: true,
           rescueDiscountPercent: discountPercent,
+          rescueCarrierBonusPercent,
           rescuedFromExceptionId: id,
         },
       });
@@ -1751,6 +1770,7 @@ export class ExceptionsService {
         outcome: 'RESOLVED_RELISTED',
         marketplaceRelease: automatic ? 'AUTOMATIC_SLA' : 'EXPLICIT',
         discountPercent,
+        rescueCarrierBonusPercent,
         marketplacePriority: true,
       },
     });
@@ -1763,6 +1783,7 @@ export class ExceptionsService {
       metadata: {
         exceptionId: id,
         discountPercent,
+        rescueCarrierBonusPercent,
         automatic,
       },
     });
@@ -1818,7 +1839,7 @@ export class ExceptionsService {
       opsEmail: this.config.get('NOTIFY_EMAIL', { infer: true }) ?? null,
       jobTitle: notify.jobTitle,
       jobId: notify.jobId,
-      note: `${note} (priority marketplace · ${discountPercent}% carrier discount; customer price unchanged)`,
+      note: `${note} (priority marketplace · +${rescueCarrierBonusPercent}% carrier rescue bonus from CLOX share; customer price unchanged)`,
       exceptionId: id,
       phase: row.phase,
     });
@@ -1900,8 +1921,9 @@ export class ExceptionsService {
         reListJob: true,
         marketplacePriority: true,
         discountPercent,
+        rescueCarrierBonusPercent,
         message:
-          'Job re-listed on marketplace with priority. Sender estimate unchanged; carrier bid floor discounted.',
+          'Job re-listed on marketplace with priority. Sender price unchanged; rescue carrier receives bonus share from CLOX.',
       },
       stripeAdjustment,
     };

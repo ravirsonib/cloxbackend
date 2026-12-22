@@ -16,8 +16,11 @@ import {
   DriverStatus,
   JobStatus,
   NotificationType,
+  PaymentEventStatus,
+  PaymentEventType,
   PlatformRole,
   ProposalStatus,
+  TripExceptionStatus,
   TripStatus,
   VehicleStatus,
 } from '@prisma/client';
@@ -40,6 +43,7 @@ import { inferJobBodyCode } from '../rate-floor/rate-floor.body';
 import { applyGstCents } from '../jobs/class-pricing.util';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { RevenueSplitService } from '../settlements/revenue-split.service';
 import {
   assertAssignmentCompliance,
   evaluateDriverLicenceFields,
@@ -60,9 +64,12 @@ import {
   type VehicleClassSpec,
 } from '../jobs/job-pricing.util';
 import {
+  carrierShareOfSettlementGrossCents,
+  effectiveRescueCarrierPercent,
   expectedCarrierNetFromProposalBase,
   minCarrierNetClearingProposalBase,
   proposalBaseFromTargetCarrierNet,
+  RESCUE_MIN_PLATFORM_PERCENT_DEFAULT,
   type SenderPlatformFeeMode,
 } from '../settlements/revenue-split.types';
 import { evaluateCarrierJobMatch } from './matching.eligibility';
@@ -79,7 +86,7 @@ export class MatchingService {
     private readonly jobsService: JobsService,
     @Optional() private readonly notifications?: NotificationsService,
     @Optional() private readonly inbox?: InAppNotificationsService,
-    @Optional() private readonly revenueSplit?: import('../settlements/revenue-split.service').RevenueSplitService,
+    @Optional() private readonly revenueSplit?: RevenueSplitService,
     @Optional() private readonly rateFloor?: RateFloorService,
   ) {}
 
@@ -106,6 +113,84 @@ export class MatchingService {
     } catch {
       return 10.0;
     }
+  }
+
+  private async getRescueMinPlatformPercent(): Promise<number> {
+    if (this.revenueSplit && typeof this.revenueSplit.getRescueSettings === 'function') {
+      const s = await this.revenueSplit.getRescueSettings();
+      return s.rescueMinPlatformPercent;
+    }
+    try {
+      const row = await this.prisma.platformSettings?.findUnique?.({
+        where: { id: 'default' },
+        select: { rescueMinPlatformPercent: true },
+      });
+      return row?.rescueMinPlatformPercent ?? RESCUE_MIN_PLATFORM_PERCENT_DEFAULT;
+    } catch {
+      return RESCUE_MIN_PLATFORM_PERCENT_DEFAULT;
+    }
+  }
+
+  /** Latest captured, unrefunded fare charge for a marketplace rescue re-list (fixed-fare reuse). */
+  private async findPriorHeldCharge(jobId: string): Promise<{
+    id: string;
+    amountIncGstCents: number;
+  } | null> {
+    try {
+      const row = await this.prisma.paymentEvent?.findFirst?.({
+        where: {
+          jobId,
+          type: PaymentEventType.CHARGE,
+          status: PaymentEventStatus.SUCCEEDED,
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, amountIncGstCents: true, createdAt: true },
+      });
+      if (!row || row.amountIncGstCents <= 0) return null;
+      // Never reuse a charge that has already been refunded.
+      const refund = await this.prisma.paymentEvent?.findFirst?.({
+        where: {
+          jobId,
+          type: PaymentEventType.REFUND,
+          status: PaymentEventStatus.SUCCEEDED,
+          ...(row.createdAt ? { createdAt: { gte: row.createdAt } } : {}),
+        },
+        select: { id: true },
+      });
+      if (refund) return null;
+      return { id: row.id, amountIncGstCents: row.amountIncGstCents };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Carrier company IDs that previously released each job to marketplace (prevents self-rescue bonus farming). */
+  private async findReleasedCarrierIdsByJob(
+    jobIds: string[],
+  ): Promise<Map<string, Set<string>>> {
+    const out = new Map<string, Set<string>>();
+    if (jobIds.length === 0) return out;
+    try {
+      const rows = await this.prisma.tripException?.findMany?.({
+        where: {
+          jobId: { in: jobIds },
+          status: TripExceptionStatus.RESOLVED_RELISTED,
+        },
+        select: { jobId: true, companyId: true },
+      });
+      for (const r of rows ?? []) {
+        if (!r.jobId || !r.companyId) continue;
+        let set = out.get(r.jobId);
+        if (!set) {
+          set = new Set<string>();
+          out.set(r.jobId, set);
+        }
+        set.add(r.companyId);
+      }
+    } catch {
+      // Fallback when tripException table/mock is absent.
+    }
+    return out;
   }
 
   /**
@@ -265,7 +350,7 @@ export class MatchingService {
 
     const carrierGstRegistered =
       (company as { gstRegistered?: boolean | null }).gstRegistered !== false;
-    const carrierPercent = this.revenueSplit
+    const baseCarrierPercent = this.revenueSplit
       ? (
           await this.revenueSplit.resolvePercents({
             referredByAdminUserId: null,
@@ -274,6 +359,61 @@ export class MatchingService {
           })
         ).percents.carrierPercent
       : 70;
+    const jobRescueBonusRaw =
+      (job as { rescueCarrierBonusPercent?: number | null }).rescueCarrierBonusPercent ?? 0;
+    const isRescueJob = Boolean(
+      job.marketplacePriority ||
+        (job as { rescuedFromExceptionId?: string | null }).rescuedFromExceptionId ||
+        jobRescueBonusRaw > 0,
+    );
+    if (isRescueJob) {
+      const releasedBy = await this.findReleasedCarrierIdsByJob([job.id]);
+      if (releasedBy.get(job.id)?.has(company.id)) {
+        throw new ForbiddenException({
+          message:
+            'You cannot re-bid on a job your company released to the marketplace for rescue.',
+          code: 'RESCUE_SELF_REBID_BLOCKED',
+        });
+      }
+    }
+    const rescueMinPlatformPercent = isRescueJob
+      ? await this.getRescueMinPlatformPercent()
+      : RESCUE_MIN_PLATFORM_PERCENT_DEFAULT;
+    const rescueSplit = effectiveRescueCarrierPercent({
+      baseCarrierPercent,
+      rescueBonusPercent: isRescueJob ? jobRescueBonusRaw : 0,
+      rescueMinPlatformPercent,
+    });
+    const carrierPercent = rescueSplit.effectiveCarrierPercent;
+    const priorCharge = isRescueJob ? await this.findPriorHeldCharge(job.id) : null;
+
+    if (priorCharge) {
+      const fixedRescuePayoutCents = carrierShareOfSettlementGrossCents(
+        priorCharge.amountIncGstCents,
+        carrierPercent,
+        { carrierGstRegistered, gstPercent },
+      );
+      return {
+        jobId: job.id,
+        vehicleId: vehicle.id,
+        vehicleClass,
+        floorVehicleClass,
+        isFixedFareRescue: true,
+        rescueCarrierBonusPercent: rescueSplit.appliedRescueBonusPercent,
+        fixedRescuePayoutCents,
+        minBidIncGstCents: priorCharge.amountIncGstCents,
+        minBidNetToCarrierCents: fixedRescuePayoutCents,
+        rateFloorIncGstCents: floorResolved.hardFloorInc,
+        rateFloorVersionId: floorResolved.hardFloorVersionId,
+        selectedVehicleFloorIncGstCents: null,
+        selectedVehicleFloorNetToCarrierCents: null,
+        carrierPercent,
+        carrierGstRegistered,
+        feePercent: 0,
+        feeMode: 'INCLUSIVE' as const,
+      };
+    }
+
     let feePercent = 0;
     let feeMode: SenderPlatformFeeMode = 'EXCLUSIVE';
     if (this.revenueSplit) {
@@ -329,6 +469,9 @@ export class MatchingService {
       vehicleId: vehicle.id,
       vehicleClass,
       floorVehicleClass,
+      isFixedFareRescue: false,
+      rescueCarrierBonusPercent: rescueSplit.appliedRescueBonusPercent,
+      fixedRescuePayoutCents: null,
       minBidIncGstCents,
       minBidNetToCarrierCents,
       rateFloorIncGstCents: floorResolved.hardFloorInc,
@@ -401,7 +544,12 @@ export class MatchingService {
             carrierCompanyId: company.id,
             status: ProposalStatus.SUBMITTED,
           },
-          select: { id: true, amountIncGstCents: true, shortlistedAt: true },
+          select: {
+            id: true,
+            amountIncGstCents: true,
+            carrierNetIncGstCents: true,
+            shortlistedAt: true,
+          },
           take: 1,
         },
       },
@@ -414,7 +562,21 @@ export class MatchingService {
       .map((j) => ({ job: j, match: evaluateCarrierJobMatch(company, j, vehicleClasses) }))
       .filter((entry) => entry.match.eligible || entry.match.nearMatch)
       .sort((a, b) => Number(b.match.eligible) - Number(a.match.eligible));
-    const visible = evaluated.map((e) => e.job);
+    const candidateVisible = evaluated.map((e) => e.job);
+    const candidateRescueIds = candidateVisible
+      .filter((j) =>
+        Boolean(
+          j.marketplacePriority ||
+            (j as { rescuedFromExceptionId?: string | null }).rescuedFromExceptionId ||
+            ((j as { rescueCarrierBonusPercent?: number | null }).rescueCarrierBonusPercent ?? 0) > 0,
+        ),
+      )
+      .map((j) => j.id);
+    // Block self-rescue bonus farming: hide rescue jobs released by this same carrier company.
+    const releasedByJob = await this.findReleasedCarrierIdsByJob(candidateRescueIds);
+    const visible = candidateVisible.filter(
+      (j) => !releasedByJob.get(j.id)?.has(company.id),
+    );
     const matchByJobId = new Map(evaluated.map((e) => [e.job.id, e.match]));
     const reliabilityScore = company.reliabilityScore ?? 100;
     const reliabilityTier =
@@ -457,9 +619,23 @@ export class MatchingService {
       (company as { gstRegistered?: boolean | null }).gstRegistered !== false;
     const globalFloorByModel = new Map<'PER_KM' | 'HOURLY', number>();
 
-    // Batch-load active per-job floor overrides so board minimums match preview/submit.
+    // Batch-load active per-job floor overrides + held rescue charges (zero N+1).
     const activeOverrideByJobId = new Map<string, number>();
+    const priorChargeByJobId = new Map<string, number>();
     const visibleJobIds = visible.map((j) => j.id);
+    const rescueJobIds = visible
+      .filter((j) =>
+        Boolean(
+          j.marketplacePriority ||
+            (j as { rescuedFromExceptionId?: string | null }).rescuedFromExceptionId ||
+            ((j as { rescueCarrierBonusPercent?: number | null }).rescueCarrierBonusPercent ?? 0) > 0,
+        ),
+      )
+      .map((j) => j.id);
+    const rescueMinPlatformPercent =
+      rescueJobIds.length > 0
+        ? await this.getRescueMinPlatformPercent()
+        : RESCUE_MIN_PLATFORM_PERCENT_DEFAULT;
     if (visibleJobIds.length > 0) {
       try {
         const overrides = await this.prisma.rateFloorOverride?.findMany?.({
@@ -482,19 +658,82 @@ export class MatchingService {
         // Fallback to job snapshots when override table/mock is absent.
       }
     }
+    if (rescueJobIds.length > 0) {
+      try {
+        const charges = await this.prisma.paymentEvent?.findMany?.({
+          where: {
+            jobId: { in: rescueJobIds },
+            type: PaymentEventType.CHARGE,
+            status: PaymentEventStatus.SUCCEEDED,
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { jobId: true, amountIncGstCents: true, createdAt: true },
+        });
+        const refunds = await this.prisma.paymentEvent?.findMany?.({
+          where: {
+            jobId: { in: rescueJobIds },
+            type: PaymentEventType.REFUND,
+            status: PaymentEventStatus.SUCCEEDED,
+          },
+          select: { jobId: true, createdAt: true },
+        });
+        const latestRefundAtByJobId = new Map<string, number>();
+        for (const rf of refunds ?? []) {
+          if (!rf.jobId) continue;
+          const ts = rf.createdAt instanceof Date ? rf.createdAt.getTime() : Number.POSITIVE_INFINITY;
+          const prev = latestRefundAtByJobId.get(rf.jobId) ?? -1;
+          if (ts > prev) latestRefundAtByJobId.set(rf.jobId, ts);
+        }
+        for (const ch of charges ?? []) {
+          if (!ch.jobId || ch.amountIncGstCents <= 0 || priorChargeByJobId.has(ch.jobId)) {
+            continue;
+          }
+          const refundTs = latestRefundAtByJobId.get(ch.jobId);
+          const chargeTs = ch.createdAt instanceof Date ? ch.createdAt.getTime() : 0;
+          if (refundTs != null && refundTs >= chargeTs) {
+            continue; // Charge was refunded — never reuse as held rescue fare.
+          }
+          priorChargeByJobId.set(ch.jobId, ch.amountIncGstCents);
+        }
+      } catch {
+        // Fallback when paymentEvent mock is absent.
+      }
+    }
 
     const jobsOut = await Promise.all(
       visible.map(async (j) => {
-        const discount = j.rescueDiscountPercent ?? 0;
+        const jobRescueBonusRaw =
+          (j as { rescueCarrierBonusPercent?: number | null }).rescueCarrierBonusPercent ?? 0;
+        const isRescueJob = Boolean(
+          j.marketplacePriority ||
+            (j as { rescuedFromExceptionId?: string | null }).rescuedFromExceptionId ||
+            jobRescueBonusRaw > 0,
+        );
+        const rescueSplit = effectiveRescueCarrierPercent({
+          baseCarrierPercent: effectiveCarrierPercent,
+          rescueBonusPercent: isRescueJob ? jobRescueBonusRaw : 0,
+          rescueMinPlatformPercent,
+        });
+        const jobCarrierPercent = rescueSplit.effectiveCarrierPercent;
+        const heldChargeIncGstCents = isRescueJob ? (priorChargeByJobId.get(j.id) ?? null) : null;
+        const isFixedFareRescue = heldChargeIncGstCents != null && heldChargeIncGstCents > 0;
+
+        // Legacy rescueDiscountPercent only applies when a rescue job has neither a
+        // held priorCharge nor a rescueCarrierBonusPercent (backward compat).
+        const discount =
+          !isFixedFareRescue && jobRescueBonusRaw <= 0 ? (j.rescueDiscountPercent ?? 0) : 0;
         const discountedEstimate =
           j.estimateIncGstCents != null && discount > 0
             ? Math.round((j.estimateIncGstCents * (100 - discount)) / 100)
             : j.estimateIncGstCents;
-        const myBidIncGstCents = j.proposals[0]?.amountIncGstCents ?? null;
+        const myProposal = j.proposals[0] as
+          | { amountIncGstCents: number; carrierNetIncGstCents?: number | null }
+          | undefined;
+        const myBidIncGstCents = myProposal?.amountIncGstCents ?? null;
 
         let feePercent = boardFeePercent;
         let feeMode = boardFeeMode;
-        if (this.revenueSplit && j.senderCompanyId) {
+        if (!isFixedFareRescue && this.revenueSplit && j.senderCompanyId) {
           const fee = await this.revenueSplit.resolveSenderFee({
             baseIncGstCents: discountedEstimate ?? myBidIncGstCents ?? 10_000,
             senderCompanyId: j.senderCompanyId,
@@ -503,28 +742,40 @@ export class MatchingService {
           feeMode = fee.mode;
         }
 
-        const estimateNetToCarrierCents =
-          discountedEstimate != null
+        const fixedRescuePayoutCents = isFixedFareRescue
+          ? carrierShareOfSettlementGrossCents(heldChargeIncGstCents!, jobCarrierPercent, {
+              carrierGstRegistered,
+              gstPercent,
+            })
+          : null;
+
+        const estimateNetToCarrierCents = isFixedFareRescue
+          ? fixedRescuePayoutCents
+          : discountedEstimate != null
             ? expectedCarrierNetFromProposalBase({
                 baseIncGstCents: discountedEstimate,
-                carrierPercent: effectiveCarrierPercent,
+                carrierPercent: jobCarrierPercent,
                 feePercent,
                 feeMode,
                 carrierGstRegistered,
                 gstPercent,
               })
             : null;
+        // Honor locked bid-time carrierNetIncGstCents snapshot when alreadyBid so
+        // later commission % changes never alter a carrier's submitted payout display.
         const myNetToCarrierCents =
-          myBidIncGstCents != null
-            ? expectedCarrierNetFromProposalBase({
-                baseIncGstCents: myBidIncGstCents,
-                carrierPercent: effectiveCarrierPercent,
-                feePercent,
-                feeMode,
-                carrierGstRegistered,
-                gstPercent,
-              })
-            : null;
+          myProposal?.carrierNetIncGstCents != null && myProposal.carrierNetIncGstCents > 0
+            ? myProposal.carrierNetIncGstCents
+            : myBidIncGstCents != null
+              ? expectedCarrierNetFromProposalBase({
+                  baseIncGstCents: myBidIncGstCents,
+                  carrierPercent: jobCarrierPercent,
+                  feePercent,
+                  feeMode,
+                  carrierGstRegistered,
+                  gstPercent,
+                })
+              : null;
 
         const pricingModel = j.pricingModel === 'HOURLY' ? 'HOURLY' : 'PER_KM';
         if (!globalFloorByModel.has(pricingModel)) {
@@ -538,20 +789,24 @@ export class MatchingService {
             : j.rateFloorIncGstCents != null && j.rateFloorIncGstCents > 0
               ? j.rateFloorIncGstCents
               : null;
-        const minBidIncGstCents = resolveProposalMinBaseCents({
-          globalFloorCents: globalFloorByModel.get(pricingModel) ?? 0,
-          hardFloorIncGstCents: hardFloorInc,
-          estimateIncGstCents: j.estimateIncGstCents,
-          rescueDiscountPercent: j.rescueDiscountPercent,
-        });
-        const minBidNetToCarrierCents = minCarrierNetClearingProposalBase({
-          minBaseIncGstCents: minBidIncGstCents,
-          carrierPercent: effectiveCarrierPercent,
-          feePercent,
-          feeMode,
-          carrierGstRegistered,
-          gstPercent,
-        });
+        const minBidIncGstCents = isFixedFareRescue
+          ? heldChargeIncGstCents!
+          : resolveProposalMinBaseCents({
+              globalFloorCents: globalFloorByModel.get(pricingModel) ?? 0,
+              hardFloorIncGstCents: hardFloorInc,
+              estimateIncGstCents: j.estimateIncGstCents,
+              rescueDiscountPercent: discount > 0 ? discount : null,
+            });
+        const minBidNetToCarrierCents = isFixedFareRescue
+          ? fixedRescuePayoutCents!
+          : minCarrierNetClearingProposalBase({
+              minBaseIncGstCents: minBidIncGstCents,
+              carrierPercent: jobCarrierPercent,
+              feePercent,
+              feeMode,
+              carrierGstRegistered,
+              gstPercent,
+            });
         return {
           id: j.id,
           title: j.title,
@@ -587,7 +842,10 @@ export class MatchingService {
           displayNetToCarrierCents: myNetToCarrierCents ?? estimateNetToCarrierCents,
           marketplacePriority: j.marketplacePriority,
           rescueDiscountPercent: j.rescueDiscountPercent,
-          /** Effective min proposal base (class quote + hard floor). */
+          rescueCarrierBonusPercent: rescueSplit.appliedRescueBonusPercent,
+          isFixedFareRescue,
+          fixedRescuePayoutCents,
+          /** Effective min proposal base (hard floor, or held charge on fixed-fare rescue). */
           minBidIncGstCents,
           /** Carrier-facing minimum payout (net). */
           minBidNetToCarrierCents,
@@ -842,141 +1100,207 @@ export class MatchingService {
       windowEnd: executionWindow.windowEnd,
     });
 
-    // Carrier types take-home (net). Convert → proposal base so fee-then-split ledger matches.
+    // Carrier types take-home (net). Convert → proposal base so fee-then-split ledger matches,
+    // and lock the split/fee terms on Proposal so later PlatformSettings changes never alter this bid.
     const gstRatePercent = await this.getPlatformGstPercent();
     const carrierGstRegistered =
       (company as { gstRegistered?: boolean | null }).gstRegistered !== false;
-    const carrierPercent = this.revenueSplit
-      ? (
-          await this.revenueSplit.resolvePercents({
-            referredByAdminUserId: null,
-            carrierCompanyId: company.id,
-            at: new Date(),
-          })
-        ).percents.carrierPercent
-      : 70;
+    const resolvedSplit = this.revenueSplit
+      ? await this.revenueSplit.resolvePercents({
+          referredByAdminUserId: null,
+          carrierCompanyId: company.id,
+          at: new Date(),
+        })
+      : null;
+    const baseCarrierPercent = resolvedSplit?.percents.carrierPercent ?? 70;
+    const jobRescueBonusRaw =
+      (job as { rescueCarrierBonusPercent?: number | null }).rescueCarrierBonusPercent ?? 0;
+    const isRescueJob = Boolean(
+      job.marketplacePriority ||
+        (job as { rescuedFromExceptionId?: string | null }).rescuedFromExceptionId ||
+        jobRescueBonusRaw > 0,
+    );
+    if (isRescueJob) {
+      const releasedBy = await this.findReleasedCarrierIdsByJob([job.id]);
+      if (releasedBy.get(job.id)?.has(company.id)) {
+        throw new ForbiddenException({
+          message:
+            'You cannot re-bid on a job your company released to the marketplace for rescue.',
+          code: 'RESCUE_SELF_REBID_BLOCKED',
+        });
+      }
+    }
+    const rescueMinPlatformPercent = isRescueJob
+      ? await this.getRescueMinPlatformPercent()
+      : RESCUE_MIN_PLATFORM_PERCENT_DEFAULT;
+    const rescueSplit = effectiveRescueCarrierPercent({
+      baseCarrierPercent,
+      rescueBonusPercent: isRescueJob ? jobRescueBonusRaw : 0,
+      rescueMinPlatformPercent,
+    });
+    const carrierPercent = rescueSplit.effectiveCarrierPercent;
+    const appliedRescueBonusPercent = rescueSplit.appliedRescueBonusPercent;
+    const priorCharge = isRescueJob ? await this.findPriorHeldCharge(job.id) : null;
+
     const carrierNetIncGstCents = input.amountIncGstCents;
     let feePercent = 0;
     let feeMode: SenderPlatformFeeMode = 'EXCLUSIVE';
-    if (this.revenueSplit) {
-      const fee = await this.revenueSplit.resolveSenderFee({
-        baseIncGstCents: 10_000,
-        senderCompanyId: job.senderCompanyId,
-      });
-      feePercent = fee.feePercent;
-      feeMode = fee.mode;
-    }
-    const priced = proposalBaseFromTargetCarrierNet({
-      targetNetIncGstCents: carrierNetIncGstCents,
-      carrierPercent,
-      feePercent,
-      feeMode,
-      carrierGstRegistered,
-      gstPercent: gstRatePercent,
-    });
-    if (
-      !Number.isFinite(priced.baseIncGstCents) ||
-      priced.baseIncGstCents <= 0 ||
-      !Number.isFinite(priced.netIncGstCents) ||
-      priced.netIncGstCents <= 0
-    ) {
-      throw new BadRequestException({
-        message: carrierGstRegistered
-          ? 'Bid amount must be a positive payout (inc GST)'
-          : 'Bid amount must be a positive payout (no GST)',
-        code: 'BID_AMOUNT_INVALID',
-      });
-    }
-    const grossIncGstCents = priced.baseIncGstCents;
+    let grossIncGstCents: number;
+    let expectedNetIncGstCents: number;
+    let settlementGrossIncGstCents: number;
 
-    const pricingModel = job.pricingModel === 'HOURLY' ? 'HOURLY' : 'PER_KM';
-    // Enforce hard floor for the job's required class (same formula as previewBidMinimum).
-    const floorVehicleClass =
-      job.pricingVehicleClass?.trim() || job.minVehicleClass?.trim() || vehicleClass;
-    const floorResolved = await this.resolveHardFloorForBid({
-      job,
-      vehicleClass: floorVehicleClass,
-      pricingModel,
-    });
-    const globalFloorEx = await this.jobsService.getMinBaseCents(pricingModel);
-    const globalFloorInc = applyGstCents(globalFloorEx, gstRatePercent);
-    const hardFloorInc = floorResolved.hardFloorInc;
-    const hardFloorEx = floorResolved.hardFloorEx;
-    const hardFloorVersionId = floorResolved.hardFloorVersionId;
-    const hardFloorBreakdown = floorResolved.hardFloorBreakdown;
-    const minBase = resolveProposalMinBaseCents({
-      globalFloorCents: globalFloorInc,
-      hardFloorIncGstCents: hardFloorInc,
-      estimateIncGstCents: job.estimateIncGstCents,
-      rescueDiscountPercent: job.rescueDiscountPercent,
-    });
-
-    if (grossIncGstCents < minBase) {
-      const minNet = minCarrierNetClearingProposalBase({
-        minBaseIncGstCents: minBase,
+    if (priorCharge) {
+      // Fixed-fare rescue offer: locked to held priorCharge + CLOX rescue bonus so
+      // acceptWithPriorCharge reuses the captured charge cleanly with zero mismatch.
+      const fixedRescuePayoutCents = carrierShareOfSettlementGrossCents(
+        priorCharge.amountIncGstCents,
+        carrierPercent,
+        { carrierGstRegistered, gstPercent: gstRatePercent },
+      );
+      if (
+        !Number.isFinite(carrierNetIncGstCents) ||
+        Math.abs(carrierNetIncGstCents - fixedRescuePayoutCents) > 1
+      ) {
+        const expectedAud = (fixedRescuePayoutCents / 100).toFixed(2);
+        const taxSuffix = carrierGstRegistered ? 'inc GST' : 'no GST';
+        throw new BadRequestException({
+          message: `Rescue load payout is fixed at A$${expectedAud} ${taxSuffix} (held fare + CLOX rescue bonus).`,
+          code: 'RESCUE_FIXED_FARE_MISMATCH',
+          fixedRescuePayoutCents,
+          heldChargeIncGstCents: priorCharge.amountIncGstCents,
+          rescueCarrierBonusPercent: appliedRescueBonusPercent,
+        });
+      }
+      grossIncGstCents = priorCharge.amountIncGstCents;
+      settlementGrossIncGstCents = priorCharge.amountIncGstCents;
+      expectedNetIncGstCents = fixedRescuePayoutCents;
+      // No additional sender fee on reused priorCharge — total stays exact priorCharge.
+      feePercent = 0;
+      feeMode = 'INCLUSIVE';
+    } else {
+      if (this.revenueSplit) {
+        const fee = await this.revenueSplit.resolveSenderFee({
+          baseIncGstCents: 10_000,
+          senderCompanyId: job.senderCompanyId,
+        });
+        feePercent = fee.feePercent;
+        feeMode = fee.mode;
+      }
+      const priced = proposalBaseFromTargetCarrierNet({
+        targetNetIncGstCents: carrierNetIncGstCents,
         carrierPercent,
         feePercent,
         feeMode,
         carrierGstRegistered,
         gstPercent: gstRatePercent,
       });
-      const minAud = (minNet / 100).toFixed(2);
-      const taxSuffix = carrierGstRegistered ? 'inc GST' : 'no GST';
-      const belowHardFloor =
-        hardFloorInc != null && grossIncGstCents < hardFloorInc;
-      if (belowHardFloor && this.rateFloor && hardFloorVersionId && hardFloorEx != null) {
-        const fuelIndexId =
-          typeof hardFloorBreakdown?.fuelIndexId === 'string'
-            ? hardFloorBreakdown.fuelIndexId
-            : null;
-        await this.rateFloor.recordCheck({
-          jobId: job.id,
-          actorUserId: user.id,
-          versionId: hardFloorVersionId,
-          fuelIndexId,
-          inputs: {
-            vehicleClassCode: floorVehicleClass,
-            selectedVehicleClass: vehicleClass,
-            pricingModel,
-            distanceKm: job.routeDistanceKm ?? 0,
-            billableHours: job.billableHours,
-            offeredIncGstCents: grossIncGstCents,
-            offeredNetIncGstCents: carrierNetIncGstCents,
-            carrierPercent,
-            carrierGstRegistered,
-            feePercent,
-            feeMode,
-          },
-          breakdown: hardFloorBreakdown ?? {},
-          floorExGstCents: hardFloorEx,
-          floorIncGstCents: hardFloorInc!,
-          offeredIncGstCents: grossIncGstCents,
-          result: 'REJECT',
+      if (
+        !Number.isFinite(priced.baseIncGstCents) ||
+        priced.baseIncGstCents <= 0 ||
+        !Number.isFinite(priced.netIncGstCents) ||
+        priced.netIncGstCents <= 0
+      ) {
+        throw new BadRequestException({
+          message: carrierGstRegistered
+            ? 'Bid amount must be a positive payout (inc GST)'
+            : 'Bid amount must be a positive payout (no GST)',
+          code: 'BID_AMOUNT_INVALID',
         });
       }
-      throw new BadRequestException({
-        message: belowHardFloor
-          ? `Bid below hard floor (your payout min A$${minAud} ${taxSuffix})`
-          : `Bid below minimum (your payout min A$${minAud} ${taxSuffix})`,
-        code: belowHardFloor ? 'PRICE_BELOW_FLOOR' : 'BID_BELOW_MIN_BASE',
-        floorVehicleClass,
-        minBaseCents: minBase,
-        minNetIncGstCents: minNet,
-        floorExGstCents: hardFloorEx,
-        floorIncGstCents: hardFloorInc,
-        floorNetIncGstCents:
-          hardFloorInc != null
-            ? minCarrierNetClearingProposalBase({
-                minBaseIncGstCents: hardFloorInc,
-                carrierPercent,
-                feePercent,
-                feeMode,
-                carrierGstRegistered,
-                gstPercent: gstRatePercent,
-              })
-            : null,
-        versionId: hardFloorVersionId,
+      grossIncGstCents = priced.baseIncGstCents;
+      settlementGrossIncGstCents = priced.settlementGrossIncGstCents;
+      expectedNetIncGstCents = priced.netIncGstCents;
+
+      const pricingModel = job.pricingModel === 'HOURLY' ? 'HOURLY' : 'PER_KM';
+      // Enforce hard floor for the job's required class (same formula as previewBidMinimum).
+      const floorVehicleClass =
+        job.pricingVehicleClass?.trim() || job.minVehicleClass?.trim() || vehicleClass;
+      const floorResolved = await this.resolveHardFloorForBid({
+        job,
+        vehicleClass: floorVehicleClass,
+        pricingModel,
       });
+      const globalFloorEx = await this.jobsService.getMinBaseCents(pricingModel);
+      const globalFloorInc = applyGstCents(globalFloorEx, gstRatePercent);
+      const hardFloorInc = floorResolved.hardFloorInc;
+      const hardFloorEx = floorResolved.hardFloorEx;
+      const hardFloorVersionId = floorResolved.hardFloorVersionId;
+      const hardFloorBreakdown = floorResolved.hardFloorBreakdown;
+      const minBase = resolveProposalMinBaseCents({
+        globalFloorCents: globalFloorInc,
+        hardFloorIncGstCents: hardFloorInc,
+        estimateIncGstCents: job.estimateIncGstCents,
+        rescueDiscountPercent:
+          jobRescueBonusRaw <= 0 ? job.rescueDiscountPercent : null,
+      });
+
+      if (grossIncGstCents < minBase) {
+        const minNet = minCarrierNetClearingProposalBase({
+          minBaseIncGstCents: minBase,
+          carrierPercent,
+          feePercent,
+          feeMode,
+          carrierGstRegistered,
+          gstPercent: gstRatePercent,
+        });
+        const minAud = (minNet / 100).toFixed(2);
+        const taxSuffix = carrierGstRegistered ? 'inc GST' : 'no GST';
+        const belowHardFloor =
+          hardFloorInc != null && grossIncGstCents < hardFloorInc;
+        if (belowHardFloor && this.rateFloor && hardFloorVersionId && hardFloorEx != null) {
+          const fuelIndexId =
+            typeof hardFloorBreakdown?.fuelIndexId === 'string'
+              ? hardFloorBreakdown.fuelIndexId
+              : null;
+          await this.rateFloor.recordCheck({
+            jobId: job.id,
+            actorUserId: user.id,
+            versionId: hardFloorVersionId,
+            fuelIndexId,
+            inputs: {
+              vehicleClassCode: floorVehicleClass,
+              selectedVehicleClass: vehicleClass,
+              pricingModel,
+              distanceKm: job.routeDistanceKm ?? 0,
+              billableHours: job.billableHours,
+              offeredIncGstCents: grossIncGstCents,
+              offeredNetIncGstCents: carrierNetIncGstCents,
+              carrierPercent,
+              carrierGstRegistered,
+              feePercent,
+              feeMode,
+            },
+            breakdown: hardFloorBreakdown ?? {},
+            floorExGstCents: hardFloorEx,
+            floorIncGstCents: hardFloorInc!,
+            offeredIncGstCents: grossIncGstCents,
+            result: 'REJECT',
+          });
+        }
+        throw new BadRequestException({
+          message: belowHardFloor
+            ? `Bid below hard floor (your payout min A$${minAud} ${taxSuffix})`
+            : `Bid below minimum (your payout min A$${minAud} ${taxSuffix})`,
+          code: belowHardFloor ? 'PRICE_BELOW_FLOOR' : 'BID_BELOW_MIN_BASE',
+          floorVehicleClass,
+          minBaseCents: minBase,
+          minNetIncGstCents: minNet,
+          floorExGstCents: hardFloorEx,
+          floorIncGstCents: hardFloorInc,
+          floorNetIncGstCents:
+            hardFloorInc != null
+              ? minCarrierNetClearingProposalBase({
+                  minBaseIncGstCents: hardFloorInc,
+                  carrierPercent,
+                  feePercent,
+                  feeMode,
+                  carrierGstRegistered,
+                  gstPercent: gstRatePercent,
+                })
+              : null,
+          versionId: hardFloorVersionId,
+        });
+      }
     }
 
     let resolvedDgDocumentId: string | null = null;
@@ -1072,6 +1396,13 @@ export class MatchingService {
               : null,
           etaMinutes: input.etaMinutes,
           status: ProposalStatus.SUBMITTED,
+          carrierNetIncGstCents: expectedNetIncGstCents,
+          lockedCarrierPercent: carrierPercent,
+          lockedRescueBonusPercent: appliedRescueBonusPercent,
+          lockedFeePercent: feePercent,
+          lockedFeeMode: feeMode,
+          lockedPolicyVersionId: resolvedSplit?.policyVersionId ?? null,
+          lockedCarrierUpliftId: resolvedSplit?.carrierUpliftId ?? null,
           ...amounts,
         },
       });
@@ -1093,9 +1424,11 @@ export class MatchingService {
         jobId: job.id,
         amountIncGstCents: grossIncGstCents,
         carrierNetIncGstCents,
-        expectedNetIncGstCents: priced.netIncGstCents,
-        settlementGrossIncGstCents: priced.settlementGrossIncGstCents,
+        expectedNetIncGstCents,
+        settlementGrossIncGstCents,
         carrierPercent,
+        rescueCarrierBonusPercent: appliedRescueBonusPercent,
+        isFixedFareRescue: Boolean(priorCharge),
         feePercent,
         feeMode,
       },
@@ -1169,9 +1502,11 @@ export class MatchingService {
       /** Proposal freight base (sender sees this before exclusive fee top-up). */
       amountIncGstCents: proposal.amountIncGstCents,
       /** Carrier take-home after fee-then-split — matches typed payout. */
-      netToCarrierCents: priced.netIncGstCents,
-      settlementGrossIncGstCents: priced.settlementGrossIncGstCents,
+      netToCarrierCents: expectedNetIncGstCents,
+      settlementGrossIncGstCents,
       carrierPercent,
+      rescueCarrierBonusPercent: appliedRescueBonusPercent,
+      isFixedFareRescue: Boolean(priorCharge),
       carrierGstRegistered,
       feePercent,
       feeMode,

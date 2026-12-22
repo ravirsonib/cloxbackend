@@ -1514,10 +1514,12 @@ model Job {
   /// Sender asked to go live while still waiting Ops / invoice (stays DRAFT until publishJob)
   publishRequestedAt   DateTime?
   /// Exception rescue: sort / badge on market board
-  marketplacePriority    Boolean @default(false)
-  /// Carrier-facing bid discount % (sender estimate unchanged)
-  rescueDiscountPercent  Int?
-  rescuedFromExceptionId String?
+  marketplacePriority      Boolean @default(false)
+  /// Legacy carrier-facing rescue discount % (kept for backward compatibility)
+  rescueDiscountPercent    Int?
+  /// Bonus % points transferred from CLOX pool to rescue carrier on pre-trip re-list
+  rescueCarrierBonusPercent Int?
+  rescuedFromExceptionId   String?
   createdAt            DateTime        @default(now())
   updatedAt            DateTime        @updatedAt
 
@@ -1594,10 +1596,18 @@ model Proposal {
   shortlistedAt      DateTime?
   etaMinutes         Int?
   /// Bid / quoted total in cents AUD (inc-GST gross when accepted)
-  amountExGstCents   Int
-  amountGstCents     Int
-  amountIncGstCents  Int
-  createdAt          DateTime       @default(now())
+  amountExGstCents         Int
+  amountGstCents           Int
+  amountIncGstCents        Int
+  /// Immutable carrier payout & split terms locked when proposal is submitted
+  carrierNetIncGstCents    Int?
+  lockedCarrierPercent     Int?
+  lockedRescueBonusPercent Int?
+  lockedFeePercent         Int?
+  lockedFeeMode            SenderPlatformFeeMode?
+  lockedPolicyVersionId    String?
+  lockedCarrierUpliftId    String?
+  createdAt                DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
 
   assignment Assignment?
@@ -1725,8 +1735,12 @@ model PlatformSettings {
   id                                  String   @id @default("default")
   /// Whether State Master Admin regional seats are active. When false, state commissions route to HQ_HOLDING.
   enableStateMasterTier               Boolean  @default(false)
-  /// Carrier-facing discount % on marketplace rescue re-list (0–50)
+  /// Legacy carrier-facing discount % on marketplace rescue re-list (0–50)
   rescueDiscountPercent               Int      @default(10)
+  /// Bonus % points shifted from CLOX share to rescue carrier on pre-trip re-list (0–30)
+  rescueCarrierBonusPercent           Int      @default(5)
+  /// Minimum CLOX share % retained on rescue jobs (0–20; independent of normal minPlatformPercent)
+  rescueMinPlatformPercent            Int      @default(5)
   /// Auto re-list after this many ms in AWAITING_CARRIER (pre-trip)
   marketplaceRelistSlaMs              Int      @default(300000)
   driverUnavailableScoreDelta         Int      @default(5)

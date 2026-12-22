@@ -46,6 +46,7 @@ import { InAppNotificationsService } from '../notifications/in-app-notifications
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentsService } from '../payments/payments.service';
 import { SenderService } from '../sender/sender.service';
+import { RevenueSplitService } from '../settlements/revenue-split.service';
 import { resolveJobEditMode } from './job-edit-mode';
 import {
   isAssignmentPaidAndConfirmed,
@@ -131,7 +132,7 @@ export class JobsService {
     private readonly payments: PaymentsService,
     @Optional() private readonly notifications?: NotificationsService,
     @Optional() private readonly inbox?: InAppNotificationsService,
-    @Optional() private readonly revenueSplit?: import('../settlements/revenue-split.service').RevenueSplitService,
+    @Optional() private readonly revenueSplit?: RevenueSplitService,
     @Optional() private readonly rateFloor?: RateFloorService,
     @Optional() private readonly valhalla?: ValhallaClientService,
     @Optional() private readonly localities?: AuLocalityService,

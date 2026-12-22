@@ -8,6 +8,7 @@ import { DriverModule } from '../driver/driver.module';
 import { MatchingModule } from '../matching/matching.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PaymentsModule } from '../payments/payments.module';
+import { SettlementsModule } from '../settlements/settlements.module';
 import { CarrierController } from './carrier.controller';
 import { CarrierService } from './carrier.service';
 import { FleetMaintenanceService } from './fleet-maintenance.service';
@@ -23,6 +24,7 @@ import { FleetProfitService } from './fleet-profit.service';
     CompanyProfileModule,
     forwardRef(() => DriverModule),
     forwardRef(() => MatchingModule),
+    forwardRef(() => SettlementsModule),
   ],
   controllers: [CarrierController],
   providers: [

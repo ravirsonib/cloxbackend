@@ -793,6 +793,8 @@ export class FinanceService {
           proposal: {
             select: {
               amountIncGstCents: true,
+              carrierNetIncGstCents: true,
+              lockedCarrierPercent: true,
             },
           },
           trip: {
@@ -869,13 +871,35 @@ export class FinanceService {
     const activeTripsCount = activeAssignments.length;
 
     const clearingDays = await this.getCarrierClearingDays();
-    const revenueSettings = this.revenueSplit ? await this.revenueSplit.getSettings() : null;
-    const carrierPercent = revenueSettings?.effective.percents.carrierPercent ?? 70;
+    // Resolve this carrier's effective split (national + per-carrier uplift, e.g. 80/20).
+    let carrierPercent = 70;
+    if (this.revenueSplit) {
+      if (typeof this.revenueSplit.resolvePercents === 'function') {
+        const resolved = await this.revenueSplit.resolvePercents({
+          referredByAdminUserId: null,
+          carrierCompanyId: companyId,
+          at: new Date(),
+        });
+        carrierPercent = resolved?.percents?.carrierPercent ?? 70;
+      } else {
+        const revenueSettings = await this.revenueSplit.getSettings();
+        carrierPercent = revenueSettings?.effective.percents.carrierPercent ?? 70;
+      }
+    }
+
+    const lockedCarrierPctByJobId = new Map<string, number>();
+    for (const a of assignments) {
+      const pct = (a.proposal as { lockedCarrierPercent?: number | null } | null)?.lockedCarrierPercent;
+      if (a.job?.id && pct != null && pct > 0) {
+        lockedCarrierPctByJobId.set(a.job.id, pct);
+      }
+    }
 
     const paidSurchargesByJobId = new Map<string, number>();
     let surchargesEarnedCents = 0;
     for (const s of paidSurcharges ?? []) {
-      const carrierShare = Math.round((s.amountIncGstCents * carrierPercent) / 100);
+      const pctForJob = (s.jobId ? lockedCarrierPctByJobId.get(s.jobId) : null) ?? carrierPercent;
+      const carrierShare = Math.round((s.amountIncGstCents * pctForJob) / 100);
       surchargesEarnedCents += carrierShare;
       if (s.jobId) {
         paidSurchargesByJobId.set(
@@ -901,8 +925,13 @@ export class FinanceService {
       const lines = carrierLinesByJobId.get(a.job.id) ?? [];
       const fromLines = lines.reduce((acc, l) => acc + l.amountCents, 0);
       if (fromLines > 0) return sum + fromLines;
+      const lockedNet = (a.proposal as { carrierNetIncGstCents?: number | null } | null)?.carrierNetIncGstCents;
+      if (lockedNet != null && lockedNet > 0) return sum + lockedNet;
+      const pct =
+        (a.proposal as { lockedCarrierPercent?: number | null } | null)?.lockedCarrierPercent ??
+        carrierPercent;
       const agreedGross = a.proposal?.amountIncGstCents ?? a.job.estimateIncGstCents ?? 0;
-      return sum + Math.round((agreedGross * carrierPercent) / 100);
+      return sum + Math.round((agreedGross * pct) / 100);
     }, 0);
 
     const tripLedger = assignments
@@ -914,18 +943,26 @@ export class FinanceService {
       .map((a) => {
         const lines = carrierLinesByJobId.get(a.job.id) ?? [];
         const netFromSettlement = lines.reduce((sum, l) => sum + l.amountCents, 0);
+        const lockedNet =
+          (a.proposal as { carrierNetIncGstCents?: number | null } | null)?.carrierNetIncGstCents ??
+          null;
+        const pct =
+          (a.proposal as { lockedCarrierPercent?: number | null } | null)?.lockedCarrierPercent ??
+          carrierPercent;
         const agreedGross =
           a.proposal?.amountIncGstCents ?? a.job.estimateIncGstCents ?? 0;
         const gross =
           agreedGross > 0
             ? agreedGross
-            : carrierPercent > 0 && netFromSettlement > 0
-              ? Math.round((netFromSettlement * 100) / carrierPercent)
+            : pct > 0 && netFromSettlement > 0
+              ? Math.round((netFromSettlement * 100) / pct)
               : 0;
         const net =
           netFromSettlement > 0
             ? netFromSettlement
-            : Math.round((gross * carrierPercent) / 100);
+            : lockedNet != null && lockedNet > 0
+              ? lockedNet
+              : Math.round((gross * pct) / 100);
         const allPaid =
           lines.length > 0 &&
           lines.every((l) => l.status === SettlementLineStatus.PAID);

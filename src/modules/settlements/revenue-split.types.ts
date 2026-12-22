@@ -5,6 +5,8 @@ export const CARRIER_PERCENT_DEFAULT = 70;
 export const CARRIER_PERCENT_FIXED = 70;
 export const PLATFORM_PERCENT_FIXED = 30;
 export const MIN_PLATFORM_PERCENT_DEFAULT = 10;
+export const RESCUE_CARRIER_BONUS_DEFAULT = 5;
+export const RESCUE_MIN_PLATFORM_PERCENT_DEFAULT = 5;
 /** Default CLOX internal mix (of platform pool). At carrier 70 → gross ≈ 15 / 9 / 6. */
 export const DEFAULT_CLOX_POOL: CloxPoolPercents = {
   cloxSuperPercent: 50,
@@ -263,6 +265,40 @@ export function effectiveCarrierPercent(input: {
   return Math.min(maxCarrier, input.nationalCarrierPercent + bonus);
 }
 
+/**
+ * Effective carrier % on a marketplace rescue job:
+ * transfers `rescueBonusPercent` points from CLOX's pool to the rescue carrier,
+ * clamped so CLOX retains at least `rescueMinPlatformPercent` (default 5%) and never > 100%.
+ * Never reduces below `baseCarrierPercent`.
+ */
+export function effectiveRescueCarrierPercent(input: {
+  baseCarrierPercent: number;
+  rescueBonusPercent?: number | null;
+  rescueMinPlatformPercent?: number | null;
+}): { effectiveCarrierPercent: number; appliedRescueBonusPercent: number } {
+  const base = Math.max(1, Math.min(100, finiteInt(input.baseCarrierPercent, 70)));
+  const bonus = Math.max(0, Math.min(50, finiteInt(input.rescueBonusPercent ?? 0, 0)));
+  if (bonus <= 0) {
+    return { effectiveCarrierPercent: base, appliedRescueBonusPercent: 0 };
+  }
+  const minPlat = Math.max(
+    0,
+    Math.min(
+      50,
+      finiteInt(
+        input.rescueMinPlatformPercent ?? RESCUE_MIN_PLATFORM_PERCENT_DEFAULT,
+        RESCUE_MIN_PLATFORM_PERCENT_DEFAULT,
+      ),
+    ),
+  );
+  const cap = Math.max(base, 100 - minPlat);
+  const effective = Math.min(100, Math.min(cap, base + bonus));
+  return {
+    effectiveCarrierPercent: effective,
+    appliedRescueBonusPercent: Math.max(0, effective - base),
+  };
+}
+
 export function applySenderPlatformFee(input: {
   baseIncGstCents: number;
   feePercent: number;
@@ -324,7 +360,7 @@ export function carrierShareOfSettlementGrossCents(
   options?: CarrierGstPayoutOptions,
 ): number {
   const gross = Math.max(0, finiteInt(settlementGrossIncGstCents, 0));
-  const pct = Math.max(1, Math.min(99, finiteInt(carrierPercent, 70)));
+  const pct = Math.max(1, Math.min(100, finiteInt(carrierPercent, 70)));
   if (options?.carrierGstRegistered === false) {
     const gstPct =
       options.gstPercent != null && Number.isFinite(options.gstPercent) && options.gstPercent > 0
@@ -369,7 +405,7 @@ function settlementGrossForTargetNet(
   carrierPercent: number,
   options?: CarrierGstPayoutOptions,
 ): number {
-  const pct = Math.max(1, Math.min(99, finiteInt(carrierPercent, 70)));
+  const pct = Math.max(1, Math.min(100, finiteInt(carrierPercent, 70)));
   const net = Math.max(1, finiteInt(targetNet, 1));
   let gross: number;
   if (options?.carrierGstRegistered === false) {
@@ -458,7 +494,7 @@ export function proposalBaseFromTargetCarrierNet(input: {
   const feePercent = Math.max(0, Math.min(30, finiteInt(input.feePercent, 0)));
   const feeMode: SenderPlatformFeeMode =
     input.feeMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
-  const carrierPercent = Math.max(1, Math.min(99, finiteInt(input.carrierPercent, 70)));
+  const carrierPercent = Math.max(1, Math.min(100, finiteInt(input.carrierPercent, 70)));
   const gstOpts: CarrierGstPayoutOptions = {
     carrierGstRegistered: input.carrierGstRegistered,
     gstPercent: input.gstPercent ?? 10,
@@ -568,7 +604,7 @@ export function allocateTwoStage(
   pool: CloxPoolPercents,
 ): TwoStageAllocateResult {
   assertCloxPool(pool);
-  const carrierPercent = Math.max(1, Math.min(99, Math.trunc(effectiveCarrier)));
+  const carrierPercent = Math.max(1, Math.min(100, Math.trunc(effectiveCarrier)));
   const cloxPoolPercent = 100 - carrierPercent;
 
   const carrier = Math.round((grossIncGstCents * carrierPercent) / 100);

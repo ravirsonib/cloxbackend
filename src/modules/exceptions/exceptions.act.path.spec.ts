@@ -233,6 +233,7 @@ describe('ExceptionsService continue / escalate / watchdog', () => {
         reListJob: true,
         marketplacePriority: true,
         discountPercent: 10,
+        rescueCarrierBonusPercent: 5,
         message: 'ok',
       },
       stripeAdjustment: { status: 'HELD', amountCents: 10000 },
