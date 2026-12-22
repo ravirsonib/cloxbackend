@@ -13,6 +13,7 @@ import {
   normalizeAdminPoolShares,
   proposalBaseFromTargetCarrierNet,
 } from './revenue-split.types';
+import { calculatePrincipalSettlement } from './principal-gst.util';
 
 describe('revenue-split.types', () => {
   it('assertAdminPool accepts legacy sum-30 and pool-relative sum-100', () => {
@@ -282,6 +283,57 @@ describe('revenue-split.types', () => {
         ).toBe(priced.netIncGstCents);
       }
     }
+  });
+
+  it('unregistered carrier (gstRegistered=false) matches Principal settlement payout to the cent', () => {
+    for (const carrierPercent of [70, 85]) {
+      for (const targetNet of [100_000, 140_000, 250_033]) {
+        for (const feePercent of [0, 2, 5]) {
+          const priced = proposalBaseFromTargetCarrierNet({
+            targetNetIncGstCents: targetNet,
+            carrierPercent,
+            feePercent,
+            feeMode: 'EXCLUSIVE',
+            carrierGstRegistered: false,
+            gstPercent: 10,
+          });
+          // Simulate Principal settlement at payment lock on settlementGrossIncGstCents.
+          const grossExGst = Math.round(priced.settlementGrossIncGstCents / 1.1);
+          const settlement = calculatePrincipalSettlement({
+            freightExGstCents: grossExGst,
+            carrierGstRegistered: false,
+            carrierPercent,
+            gstPercent: 10,
+            cloxGstRegistered: true,
+          });
+          expect(settlement.carrierDocumentType).toBe('PAYMENT_STATEMENT');
+          expect(settlement.carrierPayout.gstCents).toBe(0);
+          expect(settlement.carrierPayout.incGstCents).toBeGreaterThanOrEqual(targetNet);
+          expect(settlement.carrierPayout.incGstCents).toBe(priced.netIncGstCents);
+        }
+      }
+    }
+
+    // Min carrier net clearing a floor also round-trips cleanly for unregistered carriers.
+    const minBase = 70_224;
+    const minNetUnreg = minCarrierNetClearingProposalBase({
+      minBaseIncGstCents: minBase,
+      carrierPercent: 85,
+      feePercent: 0,
+      feeMode: 'EXCLUSIVE',
+      carrierGstRegistered: false,
+      gstPercent: 10,
+    });
+    expect(minNetUnreg).toBe(54_264); // 85% of $638.40 ex-GST
+    const atFloor = proposalBaseFromTargetCarrierNet({
+      targetNetIncGstCents: minNetUnreg,
+      carrierPercent: 85,
+      feePercent: 0,
+      feeMode: 'EXCLUSIVE',
+      carrierGstRegistered: false,
+      gstPercent: 10,
+    });
+    expect(atFloor.baseIncGstCents).toBeGreaterThanOrEqual(minBase);
   });
 
   it('allocateTwoStage with carrier uplift 80/20 keeps pool mix', () => {

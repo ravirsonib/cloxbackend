@@ -139,7 +139,7 @@ describe('MatchingService leftover paths', () => {
     });
   });
 
-  it('listBoard min bid uses max(class quote, hard floor) not floor alone', async () => {
+  it('listBoard min bid uses published hard floor, not inflated market estimate', async () => {
     const prisma = {
       isConnected: () => true,
       user: {
@@ -170,8 +170,85 @@ describe('MatchingService leftover paths', () => {
     );
 
     const result = await service.listBoard(carrierPrincipal);
-    expect(result.jobs[0]?.minBidIncGstCents).toBe(1_894_320);
-    expect(result.jobs[0]?.minBidNetToCarrierCents).toBe(Math.round((1_894_320 * 70) / 100));
+    expect(result.jobs[0]?.minBidIncGstCents).toBe(442_008);
+    expect(result.jobs[0]?.minBidNetToCarrierCents).toBe(Math.round((442_008 * 70) / 100));
+  });
+
+  it('previewBidMinimum anchors floor to job required class and returns non-blocking advisory for larger truck', async () => {
+    const prisma = {
+      isConnected: () => true,
+      user: {
+        findUnique: jest.fn().mockResolvedValue(
+          carrierUser({
+            capabilities: [],
+            serviceRegionCodes: ['VIC'],
+            homeRegionCode: 'VIC',
+          }),
+        ),
+      },
+      vehicle: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'veh-big',
+          vehicleClass: 'RIGID_12_14',
+        }),
+      },
+    };
+    const jobsService = {
+      ...stubJobsService(409_200),
+      assertJobOpenForBidding: jest.fn().mockResolvedValue({
+        id: 'job-480km',
+        pricingModel: 'PER_KM',
+        pricingVehicleClass: 'RIGID_3_4T',
+        minVehicleClass: 'RIGID_3_4T',
+        routeDistanceKm: 480,
+        billableHours: null,
+        pickupAt: new Date('2026-12-23T02:00:00.000Z'),
+        requiresReefer: false,
+        requiresDg: false,
+        requiresMezzanineFloor: false,
+        isBackhaul: false,
+        estimateIncGstCents: 203_280,
+        rescueDiscountPercent: null,
+        senderCompanyId: 'co-s',
+        stops: [{ stopType: 'PICKUP', state: 'VIC' }],
+      }),
+    };
+    const rateFloor = {
+      calculate: jest.fn().mockImplementation(async (args: { vehicleClassCode: string }) => {
+        if (args.vehicleClassCode === 'RIGID_3_4T') {
+          return {
+            floorExGstCents: 63_840,
+            floorIncGstCents: 70_224,
+            versionId: 'rf-v1',
+            breakdown: {},
+          };
+        }
+        return {
+          floorExGstCents: 84_000,
+          floorIncGstCents: 92_400,
+          versionId: 'rf-v1',
+          breakdown: {},
+        };
+      }),
+    };
+    const service = new MatchingService(
+      prisma as never,
+      { recordPlatform: jest.fn() } as never,
+      { getBidEligibility: jest.fn().mockResolvedValue({ canBid: true, goNoGo: {} }) } as never,
+      jobsService as never,
+      undefined,
+      undefined,
+      undefined,
+      rateFloor as never,
+    );
+
+    const preview = await service.previewBidMinimum(carrierPrincipal, 'job-480km', 'veh-big');
+    expect(preview.vehicleClass).toBe('RIGID_12_14');
+    expect(preview.floorVehicleClass).toBe('RIGID_3_4T');
+    expect(preview.minBidIncGstCents).toBe(70_224);
+    expect(preview.minBidNetToCarrierCents).toBe(Math.round((70_224 * 70) / 100));
+    expect(preview.selectedVehicleFloorIncGstCents).toBe(92_400);
+    expect(preview.selectedVehicleFloorNetToCarrierCents).toBe(Math.round((92_400 * 70) / 100));
   });
 
   it('listBoard prefers bid net over estimate net when alreadyBid', async () => {
@@ -385,7 +462,7 @@ describe('MatchingService leftover paths', () => {
       expect(err).toBeInstanceOf(BadRequestException);
       expect((err as BadRequestException).getResponse()).toMatchObject({
         code: 'BID_BELOW_MIN_BASE',
-        minBaseCents: 20_000,
+        minBaseCents: 22_000,
       });
     }
     expect(jobsService.getMinBaseCents).toHaveBeenCalledWith('HOURLY');
@@ -466,5 +543,340 @@ describe('MatchingService leftover paths', () => {
         code: 'VEHICLE_CLASS_UNDERSIZE',
       });
     }
+  });
+
+  it('submitProposal anchors hard floor to job required class when carrier bids with a larger truck', async () => {
+    const openJob = {
+      id: 'job-480km',
+      status: JobStatus.BIDDING,
+      pricingModel: 'PER_KM' as const,
+      pricingVehicleClass: 'RIGID_3_4T',
+      minVehicleClass: 'RIGID_3_4T',
+      chargeableWeightKg: 4000,
+      routeDistanceKm: 480,
+      billableHours: null,
+      pickupAt: new Date('2026-12-23T02:00:00.000Z'),
+      requiresDg: false,
+      requiresReefer: false,
+      requiresOversize: false,
+      requiresMezzanineFloor: false,
+      isBackhaul: false,
+      estimateIncGstCents: 203_280,
+      rescueDiscountPercent: null,
+      senderCompanyId: 'co-s',
+      originRegion: { code: 'VIC' },
+      stops: [{ stopType: 'PICKUP', state: 'VIC' }],
+    };
+    const proposal = {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockImplementation(async (args: { data: Record<string, unknown> }) => ({
+        id: 'prop-created',
+        ...args.data,
+      })),
+    };
+    const job = {
+      update: jest.fn(),
+      findUnique: jest.fn().mockResolvedValue(null),
+    };
+    const prisma = {
+      isConnected: () => true,
+      user: {
+        findUnique: jest.fn().mockResolvedValue(
+          carrierUser({
+            capabilities: [],
+            serviceRegionCodes: ['VIC'],
+            vehicles: [{ vehicleClass: 'RIGID_12_14', status: VehicleStatus.ACTIVE }],
+          }),
+        ),
+      },
+      vehicle: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'veh-big',
+          vehicleClass: 'RIGID_12_14',
+          status: VehicleStatus.ACTIVE,
+          combinationConfig: 'RIGID',
+          registration: 'BIG12T',
+          units: [{ id: 'u1', role: 'POWERED', registration: 'BIG12T' }],
+        }),
+      },
+      driver: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'drv-hr',
+          status: DriverStatus.ACTIVE,
+          licenceClass: 'HR',
+          licenceExpiry: new Date('2030-01-01T00:00:00.000Z'),
+          nhvrAcknowledgedAt: new Date('2026-01-01T00:00:00.000Z'),
+        }),
+      },
+      proposal,
+      assignment: { findFirst: jest.fn().mockResolvedValue(null) },
+      complianceDocument: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'doc-ok' }),
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'rwc-1', status: 'APPROVED', expiresAt: null, vehicleUnitId: 'u1' },
+        ]),
+      },
+      platformSettings: { findUnique: jest.fn().mockResolvedValue({ gstPercent: 10 }) },
+      job,
+      $transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+        fn({ proposal, job }),
+      ),
+    };
+    const rateFloor = {
+      calculate: jest.fn().mockResolvedValue({
+        floorExGstCents: 63_840,
+        floorIncGstCents: 70_224,
+        versionId: 'rf-v1',
+        breakdown: {},
+      }),
+      recordCheck: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new MatchingService(
+      prisma as never,
+      { recordPlatform: jest.fn() } as never,
+      { getBidEligibility: jest.fn().mockResolvedValue({ canBid: true, goNoGo: {} }) } as never,
+      {
+        assertJobOpenForBidding: jest.fn().mockResolvedValue(openJob),
+        getMinBaseCents: jest.fn().mockResolvedValue(5_000),
+      } as never,
+      undefined,
+      undefined,
+      undefined,
+      rateFloor as never,
+    );
+
+    // 1) Bid below RIGID_3_4T hard floor ($702.24 gross -> $491.57 net at 70%) is rejected with PRICE_BELOW_FLOOR
+    try {
+      await service.submitProposal(carrierPrincipal, {
+        jobId: 'job-480km',
+        vehicleId: 'veh-big',
+        driverId: 'drv-hr',
+        amountIncGstCents: 45_000, // $450 net -> ~$642.86 gross < $702.24 hard floor
+        etaMinutes: 360,
+      });
+      fail('expected PRICE_BELOW_FLOOR');
+    } catch (err) {
+      expect(err).toBeInstanceOf(BadRequestException);
+      expect((err as BadRequestException).getResponse()).toMatchObject({
+        code: 'PRICE_BELOW_FLOOR',
+        floorVehicleClass: 'RIGID_3_4T',
+        minBaseCents: 70_224,
+      });
+    }
+    expect(rateFloor.calculate).toHaveBeenCalledWith(
+      expect.objectContaining({ vehicleClassCode: 'RIGID_3_4T' }),
+    );
+
+    // 2) Competitive bid ($1,400 net -> $2,000 gross) above RIGID_3_4T hard floor succeeds even with RIGID_12_14
+    const created = await service.submitProposal(carrierPrincipal, {
+      jobId: 'job-480km',
+      vehicleId: 'veh-big',
+      driverId: 'drv-hr',
+      amountIncGstCents: 140_000,
+      etaMinutes: 360,
+    });
+    expect(created.id).toBe('prop-created');
+    expect(created.amountIncGstCents).toBe(200_000);
+    expect(created.netToCarrierCents).toBe(140_000);
+  });
+
+  it('listBoard applies active RateFloorOverride and previewBidMinimum keeps larger-truck advisory unmasked', async () => {
+    const prisma = {
+      isConnected: () => true,
+      user: {
+        findUnique: jest.fn().mockResolvedValue(
+          carrierUser({
+            capabilities: ['DG'],
+            serviceRegionCodes: ['VIC'],
+            homeRegionCode: 'VIC',
+          }),
+        ),
+      },
+      job: {
+        findMany: jest.fn().mockResolvedValue([
+          boardJob({
+            id: 'job-ov',
+            originRegionCode: 'VIC',
+            estimateIncGstCents: 200_000,
+            rateFloorIncGstCents: 90_000,
+          }),
+        ]),
+      },
+      rateFloorOverride: {
+        findMany: jest.fn().mockResolvedValue([
+          { jobId: 'job-ov', floorExGstCentsOverride: 50_000 }, // $500 ex GST -> $550 inc GST
+        ]),
+      },
+      vehicle: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'veh-big',
+          vehicleClass: 'RIGID_12_14',
+        }),
+      },
+    };
+    const rateFloor = {
+      calculate: jest.fn().mockImplementation(
+        async (args: { vehicleClassCode: string; jobId?: string | null }) => {
+          // Job-scoped calc sees active override ($550 inc GST); advisory (jobId=null) sees true larger-truck floor ($924).
+          if (args.jobId === 'job-ov') {
+            return { floorExGstCents: 50_000, floorIncGstCents: 55_000, versionId: 'rf-v1', breakdown: {} };
+          }
+          return { floorExGstCents: 84_000, floorIncGstCents: 92_400, versionId: 'rf-v1', breakdown: {} };
+        },
+      ),
+    };
+    const jobsService = {
+      ...stubJobsService(),
+      assertJobOpenForBidding: jest.fn().mockResolvedValue({
+        id: 'job-ov',
+        pricingModel: 'PER_KM',
+        pricingVehicleClass: 'RIGID_3_4T',
+        minVehicleClass: 'RIGID_3_4T',
+        routeDistanceKm: 480,
+        billableHours: null,
+        pickupAt: new Date('2026-12-23T02:00:00.000Z'),
+        requiresReefer: false,
+        requiresDg: false,
+        requiresMezzanineFloor: false,
+        isBackhaul: false,
+        estimateIncGstCents: 200_000,
+        rescueDiscountPercent: null,
+        senderCompanyId: 'co-s',
+        stops: [{ stopType: 'PICKUP', state: 'VIC' }],
+      }),
+    };
+    const service = new MatchingService(
+      prisma as never,
+      { recordPlatform: jest.fn() } as never,
+      { getBidEligibility: jest.fn().mockResolvedValue({ canBid: true, goNoGo: {} }) } as never,
+      jobsService as never,
+      undefined,
+      undefined,
+      undefined,
+      rateFloor as never,
+    );
+
+    const board = await service.listBoard(carrierPrincipal);
+    expect(board.jobs[0]?.minBidIncGstCents).toBe(55_000);
+
+    const preview = await service.previewBidMinimum(carrierPrincipal, 'job-ov', 'veh-big');
+    expect(preview.minBidIncGstCents).toBe(55_000);
+    expect(preview.selectedVehicleFloorIncGstCents).toBe(92_400);
+    expect(rateFloor.calculate).toHaveBeenCalledWith(
+      expect.objectContaining({ vehicleClassCode: 'RIGID_12_14', jobId: null }),
+    );
+  });
+
+  it('unregistered carrier (gstRegistered=false) receives exact typed net payout on listBoard and submitProposal', async () => {
+    const unregUser = carrierUser({
+      capabilities: [],
+      serviceRegionCodes: ['VIC'],
+      vehicles: [{ vehicleClass: 'SEMI', status: VehicleStatus.ACTIVE }],
+    });
+    (unregUser.company as Record<string, unknown>).gstRegistered = false;
+
+    const proposal = {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockImplementation(async (args: { data: Record<string, unknown> }) => ({
+        id: 'prop-unreg',
+        ...args.data,
+      })),
+    };
+    const job = { update: jest.fn(), findUnique: jest.fn().mockResolvedValue(null) };
+    const prisma = {
+      isConnected: () => true,
+      user: { findUnique: jest.fn().mockResolvedValue(unregUser) },
+      vehicle: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'veh-semi',
+          vehicleClass: 'SEMI',
+          status: VehicleStatus.ACTIVE,
+          combinationConfig: 'SEMI',
+          registration: 'SEMI99',
+          units: [
+            { id: 'u-pm', role: 'POWERED', registration: 'SEMI99' },
+            { id: 'u-t1', role: 'TRAILER_1', registration: 'TRL99' },
+          ],
+        }),
+      },
+      driver: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'drv-hc',
+          status: DriverStatus.ACTIVE,
+          licenceClass: 'HC',
+          licenceExpiry: new Date('2030-01-01T00:00:00.000Z'),
+          nhvrAcknowledgedAt: new Date('2026-01-01T00:00:00.000Z'),
+        }),
+      },
+      proposal,
+      assignment: { findFirst: jest.fn().mockResolvedValue(null) },
+      complianceDocument: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'doc-ok' }),
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'rwc-1', status: 'APPROVED', expiresAt: null, vehicleUnitId: 'u-pm' },
+          { id: 'rwc-2', status: 'APPROVED', expiresAt: null, vehicleUnitId: 'u-t1' },
+        ]),
+      },
+      platformSettings: { findUnique: jest.fn().mockResolvedValue({ gstPercent: 10 }) },
+      job,
+      $transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+        fn({ proposal, job }),
+      ),
+    };
+    const rateFloor = {
+      calculate: jest.fn().mockResolvedValue({
+        floorExGstCents: 100_000,
+        floorIncGstCents: 110_000,
+        versionId: 'rf-v1',
+        breakdown: {},
+      }),
+      recordCheck: jest.fn(),
+    };
+    const service = new MatchingService(
+      prisma as never,
+      { recordPlatform: jest.fn() } as never,
+      { getBidEligibility: jest.fn().mockResolvedValue({ canBid: true, goNoGo: {} }) } as never,
+      {
+        assertJobOpenForBidding: jest.fn().mockResolvedValue({
+          id: 'job-unreg',
+          status: JobStatus.BIDDING,
+          pricingModel: 'PER_KM',
+          pricingVehicleClass: 'SEMI',
+          minVehicleClass: 'SEMI',
+          routeDistanceKm: 400,
+          billableHours: null,
+          pickupAt: new Date('2026-12-23T02:00:00.000Z'),
+          requiresDg: false,
+          requiresReefer: false,
+          requiresOversize: false,
+          requiresMezzanineFloor: false,
+          isBackhaul: false,
+          estimateIncGstCents: 200_000,
+          rescueDiscountPercent: null,
+          senderCompanyId: 'co-s',
+          originRegion: { code: 'VIC' },
+          stops: [{ stopType: 'PICKUP', state: 'VIC' }],
+        }),
+        getMinBaseCents: jest.fn().mockResolvedValue(5_000),
+      } as never,
+      undefined,
+      undefined,
+      undefined,
+      rateFloor as never,
+    );
+
+    // Unregistered carrier bids $1,000 net at 70/30 -> needs $1,428.57 ex-GST -> $1,571.43 inc-GST sender base.
+    const res = await service.submitProposal(carrierPrincipal, {
+      jobId: 'job-unreg',
+      vehicleId: 'veh-semi',
+      driverId: 'drv-hc',
+      amountIncGstCents: 100_000,
+      etaMinutes: 300,
+    });
+    expect(res.carrierGstRegistered).toBe(false);
+    expect(res.netToCarrierCents).toBe(100_000);
+    // Verify settlement ex-GST * 70% equals $1,000.00 exact!
+    const storedEx = Math.round(res.amountIncGstCents / 1.1);
+    expect(Math.round((storedEx * 70) / 100)).toBe(100_000);
   });
 });

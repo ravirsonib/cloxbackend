@@ -319,4 +319,31 @@ describe('class-pricing.util', () => {
     expect(isEstimateBreakdown({})).toBe(false);
     expect(isEstimateBreakdown({ version: 2, pricingModel: 'PER_KM' })).toBe(false);
   });
+
+  it('general freight per-km defaults progress monotonically without Rigid > Semi inversion', () => {
+    const orderedCodes = [
+      'UTE',
+      'VAN_SWB',
+      'VAN_MWB',
+      'VAN',
+      'RIGID_1_2T',
+      'RIGID_3T',
+      'RIGID_3_4T',
+      'RIGID_4_6T',
+      'RIGID_8_10T',
+      'RIGID_12_14',
+      'FLATBED',
+      'SEMI',
+      'BDOUBLE',
+      'ROAD_TRAIN',
+    ];
+    const rates = orderedCodes.map((code) => {
+      const row = DEFAULT_VEHICLE_CLASSES.find((c) => c.code === code);
+      expect(row?.perKmRateCents).toBeDefined();
+      return row!.perKmRateCents!;
+    });
+    for (let i = 1; i < rates.length; i += 1) {
+      expect(rates[i]).toBeGreaterThanOrEqual(rates[i - 1]!);
+    }
+  });
 });

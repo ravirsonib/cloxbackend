@@ -327,6 +327,7 @@ export class PaymentsService {
         userId: user.id,
         jobId: job.id,
         proposal,
+        chargeIncGstCents: feeApplied.chargeIncGstCents,
         priorCharge,
         acceptKey: key,
       });
@@ -2728,6 +2729,8 @@ export class PaymentsService {
       amountExGstCents: number;
       amountGstCents: number;
     };
+    /** Settlement gross inc GST after applying sender platform fee (matches priorCharge.amountIncGstCents). */
+    chargeIncGstCents?: number;
     priorCharge: {
       id: string;
       stripePaymentIntentId: string | null;
@@ -2737,16 +2740,19 @@ export class PaymentsService {
     acceptKey: string;
   }) {
     const { userId, jobId, proposal, priorCharge, acceptKey } = params;
+    const expectedChargeIncGstCents = params.chargeIncGstCents ?? proposal.amountIncGstCents;
     if (!priorCharge.stripePaymentIntentId) {
       throw new BadRequestException('Prior charge missing PaymentIntent id');
     }
 
     // Never silently settle Carrier 2 on a mismatched prior charge amount (QA-OPS-04).
-    if (proposal.amountIncGstCents !== priorCharge.amountIncGstCents) {
+    // Compare settlement gross (base + exclusive fee when configured) against priorCharge.
+    if (expectedChargeIncGstCents !== priorCharge.amountIncGstCents) {
       throw new BadRequestException({
         code: 'RESCUE_PRICE_MISMATCH',
-        message: `Rescue bid (${proposal.amountIncGstCents}c) differs from prior held charge (${priorCharge.amountIncGstCents}c). Refund prior charge and create a fresh charge for the new bid.`,
+        message: `Rescue charge (${expectedChargeIncGstCents}c) differs from prior held charge (${priorCharge.amountIncGstCents}c). Refund prior charge and create a fresh charge for the new bid.`,
         proposalAmountIncGstCents: proposal.amountIncGstCents,
+        expectedChargeIncGstCents,
         priorChargeAmountIncGstCents: priorCharge.amountIncGstCents,
       });
     }

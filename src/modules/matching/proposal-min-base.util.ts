@@ -1,17 +1,24 @@
 /**
  * Effective proposal-base floor (gross inc GST) for board + bid submit.
- * Matches submitProposal order: class/global quote (or rescue discount), then hard floor.
+ *
+ * When a published RateFloorService hard floor exists, it is the sole reject
+ * authority so carriers can bid competitively below the market estimate down
+ * to the VIC/WA cost-recovery floor (never inflated by market midpoint quotes).
+ * Falls back to discounted rescue estimate / global floor only when no
+ * published hard floor is present.
  */
 export function resolveProposalMinBaseCents(params: {
   globalFloorCents: number;
-  classQuoteIncGstCents: number;
+  /** @deprecated Market midpoint is guidance only — ignored for floor enforcement. */
+  classQuoteIncGstCents?: number | null;
   hardFloorIncGstCents: number | null | undefined;
   estimateIncGstCents: number | null | undefined;
   rescueDiscountPercent: number | null | undefined;
 }): number {
-  const globalFloor = Math.max(0, Math.trunc(params.globalFloorCents) || 0);
-  const classQuote = Math.max(0, Math.trunc(params.classQuoteIncGstCents) || 0);
-  let minBase = Math.max(globalFloor, classQuote);
+  const hardFloor = params.hardFloorIncGstCents;
+  if (hardFloor != null && Number.isFinite(hardFloor) && hardFloor > 0) {
+    return Math.trunc(hardFloor);
+  }
 
   const discount = Math.max(0, Math.trunc(params.rescueDiscountPercent ?? 0) || 0);
   const estimate = params.estimateIncGstCents;
@@ -21,13 +28,8 @@ export function resolveProposalMinBaseCents(params: {
     Number.isFinite(estimate) &&
     estimate > 0
   ) {
-    minBase = Math.round((Math.trunc(estimate) * (100 - discount)) / 100);
+    return Math.round((Math.trunc(estimate) * (100 - discount)) / 100);
   }
 
-  const hardFloor = params.hardFloorIncGstCents;
-  if (hardFloor != null && Number.isFinite(hardFloor) && hardFloor > 0) {
-    minBase = Math.max(minBase, Math.trunc(hardFloor));
-  }
-
-  return minBase;
+  return Math.max(0, Math.trunc(params.globalFloorCents) || 0);
 }

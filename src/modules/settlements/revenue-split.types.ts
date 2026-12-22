@@ -309,13 +309,31 @@ function finiteInt(value: unknown, fallback: number): number {
   return Math.trunc(n);
 }
 
-/** Same carrier line as {@link allocateTwoStage} — single formula for bid UX ↔ ledger. */
+/** Optional GST context for Principal-model unregistered carrier payouts (Spec §3). */
+export type CarrierGstPayoutOptions = {
+  /** When false (unregistered carrier → Payment Statement), payout is carrier% of ex-GST with $0 GST. Defaults to true. */
+  carrierGstRegistered?: boolean;
+  /** Platform GST % (default 10). Only used when carrierGstRegistered === false. */
+  gstPercent?: number;
+};
+
+/** Same carrier line as {@link allocateTwoStage} / {@link calculatePrincipalSettlement} — single formula for bid UX ↔ ledger. */
 export function carrierShareOfSettlementGrossCents(
   settlementGrossIncGstCents: number,
   carrierPercent: number,
+  options?: CarrierGstPayoutOptions,
 ): number {
   const gross = Math.max(0, finiteInt(settlementGrossIncGstCents, 0));
   const pct = Math.max(1, Math.min(99, finiteInt(carrierPercent, 70)));
+  if (options?.carrierGstRegistered === false) {
+    const gstPct =
+      options.gstPercent != null && Number.isFinite(options.gstPercent) && options.gstPercent > 0
+        ? options.gstPercent
+        : 0;
+    const rateFactor = 1 + gstPct / 100;
+    const grossExGst = Math.round(gross / rateFactor);
+    return Math.round((grossExGst * pct) / 100);
+  }
   return Math.round((gross * pct) / 100);
 }
 
@@ -328,6 +346,8 @@ export function expectedCarrierNetFromProposalBase(input: {
   carrierPercent: number;
   feePercent: number;
   feeMode: SenderPlatformFeeMode;
+  carrierGstRegistered?: boolean;
+  gstPercent?: number;
 }): number {
   const fee = applySenderPlatformFee({
     baseIncGstCents: Math.max(0, finiteInt(input.baseIncGstCents, 0)),
@@ -337,23 +357,41 @@ export function expectedCarrierNetFromProposalBase(input: {
   return carrierShareOfSettlementGrossCents(
     fee.chargeIncGstCents,
     finiteInt(input.carrierPercent, 70),
+    {
+      carrierGstRegistered: input.carrierGstRegistered,
+      gstPercent: input.gstPercent ?? 10,
+    },
   );
 }
 
-function settlementGrossForTargetNet(targetNet: number, carrierPercent: number): number {
+function settlementGrossForTargetNet(
+  targetNet: number,
+  carrierPercent: number,
+  options?: CarrierGstPayoutOptions,
+): number {
   const pct = Math.max(1, Math.min(99, finiteInt(carrierPercent, 70)));
   const net = Math.max(1, finiteInt(targetNet, 1));
-  let gross = Math.round((net * 100) / pct);
+  let gross: number;
+  if (options?.carrierGstRegistered === false) {
+    const gstPct =
+      options.gstPercent != null && Number.isFinite(options.gstPercent) && options.gstPercent > 0
+        ? options.gstPercent
+        : 0;
+    const neededExGst = Math.round((net * 100) / pct);
+    gross = Math.round(neededExGst * (1 + gstPct / 100));
+  } else {
+    gross = Math.round((net * 100) / pct);
+  }
   if (!Number.isFinite(gross) || gross < 1) gross = 1;
   // Guarantee ledger net >= target (never under-pay the typed take-home).
   let guard = 0;
-  while (carrierShareOfSettlementGrossCents(gross, pct) < net && guard++ < 10_000) {
+  while (carrierShareOfSettlementGrossCents(gross, pct, options) < net && guard++ < 10_000) {
     gross += 1;
   }
   guard = 0;
   while (
     gross > 1 &&
-    carrierShareOfSettlementGrossCents(gross - 1, pct) >= net &&
+    carrierShareOfSettlementGrossCents(gross - 1, pct, options) >= net &&
     guard++ < 10_000
   ) {
     gross -= 1;
@@ -414,11 +452,17 @@ export function proposalBaseFromTargetCarrierNet(input: {
   carrierPercent: number;
   feePercent: number;
   feeMode: SenderPlatformFeeMode;
+  carrierGstRegistered?: boolean;
+  gstPercent?: number;
 }): ProposalBaseFromCarrierNetResult {
   const feePercent = Math.max(0, Math.min(30, finiteInt(input.feePercent, 0)));
   const feeMode: SenderPlatformFeeMode =
     input.feeMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
   const carrierPercent = Math.max(1, Math.min(99, finiteInt(input.carrierPercent, 70)));
+  const gstOpts: CarrierGstPayoutOptions = {
+    carrierGstRegistered: input.carrierGstRegistered,
+    gstPercent: input.gstPercent ?? 10,
+  };
   const rawTarget = finiteInt(input.targetNetIncGstCents, 0);
   if (rawTarget <= 0) {
     // NaN / 0 / negative — refuse to invent a phantom bid; caller must validate.
@@ -432,7 +476,7 @@ export function proposalBaseFromTargetCarrierNet(input: {
   }
   const targetNet = rawTarget;
 
-  const settlementGross = settlementGrossForTargetNet(targetNet, carrierPercent);
+  const settlementGross = settlementGrossForTargetNet(targetNet, carrierPercent, gstOpts);
   const baseIncGstCents =
     feeMode === 'EXCLUSIVE' && feePercent > 0
       ? proposalBaseForExclusiveCharge(settlementGross, feePercent)
@@ -447,6 +491,7 @@ export function proposalBaseFromTargetCarrierNet(input: {
       carrierPercent,
       feePercent,
       feeMode,
+      ...gstOpts,
     }) < targetNet &&
     guard++ < 10_000
   ) {
@@ -464,6 +509,7 @@ export function proposalBaseFromTargetCarrierNet(input: {
     netIncGstCents: carrierShareOfSettlementGrossCents(
       fee.chargeIncGstCents,
       carrierPercent,
+      gstOpts,
     ),
     feePercent,
     feeMode,
@@ -479,14 +525,21 @@ export function minCarrierNetClearingProposalBase(input: {
   carrierPercent: number;
   feePercent: number;
   feeMode: SenderPlatformFeeMode;
+  carrierGstRegistered?: boolean;
+  gstPercent?: number;
 }): number {
   const minBase = Math.max(0, finiteInt(input.minBaseIncGstCents, 0));
   if (minBase <= 0) return 1;
+  const gstOpts: CarrierGstPayoutOptions = {
+    carrierGstRegistered: input.carrierGstRegistered,
+    gstPercent: input.gstPercent ?? 10,
+  };
   let net = expectedCarrierNetFromProposalBase({
     baseIncGstCents: minBase,
     carrierPercent: finiteInt(input.carrierPercent, 70),
     feePercent: finiteInt(input.feePercent, 0),
     feeMode: input.feeMode,
+    ...gstOpts,
   });
   if (!Number.isFinite(net) || net < 1) net = 1;
   let guard = 0;
@@ -496,6 +549,7 @@ export function minCarrierNetClearingProposalBase(input: {
       carrierPercent: input.carrierPercent,
       feePercent: input.feePercent,
       feeMode: input.feeMode,
+      ...gstOpts,
     }).baseIncGstCents < minBase &&
     guard++ < 10_000
   ) {

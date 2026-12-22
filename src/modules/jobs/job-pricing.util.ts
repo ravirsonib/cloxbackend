@@ -166,7 +166,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 8000,
     suggestedTareKg: 3500,
     isActive: true,
-    ...classRates({ perKmMin: 3.5, perKmMax: 4.8, hourlyMin: 110, hourlyMax: 150 }),
+    ...classRates({ perKmMin: 3.0, perKmMax: 4.2, hourlyMin: 110, hourlyMax: 150 }),
   },
   {
     code: 'RIGID_3T',
@@ -180,7 +180,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 10000,
     suggestedTareKg: 4500,
     isActive: true,
-    ...classRates({ perKmMin: 4.0, perKmMax: 5.5, hourlyMin: 120, hourlyMax: 170 }),
+    ...classRates({ perKmMin: 3.2, perKmMax: 4.4, hourlyMin: 120, hourlyMax: 170 }),
   },
   {
     code: 'RIGID_3_4T',
@@ -194,7 +194,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 15000,
     suggestedTareKg: 7000,
     isActive: true,
-    ...classRates({ perKmMin: 4.0, perKmMax: 5.5, hourlyMin: 120, hourlyMax: 170 }),
+    ...classRates({ perKmMin: 3.2, perKmMax: 4.5, hourlyMin: 120, hourlyMax: 170 }),
   },
   {
     code: 'RIGID_4_6T',
@@ -208,7 +208,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 16000,
     suggestedTareKg: 7500,
     isActive: true,
-    ...classRates({ perKmMin: 4.5, perKmMax: 6.5, hourlyMin: 140, hourlyMax: 200 }),
+    ...classRates({ perKmMin: 3.4, perKmMax: 4.6, hourlyMin: 140, hourlyMax: 200 }),
   },
   {
     code: 'RIGID_8_10T',
@@ -222,7 +222,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 22000,
     suggestedTareKg: 10000,
     isActive: true,
-    ...classRates({ perKmMin: 5.5, perKmMax: 8.0, hourlyMin: 170, hourlyMax: 240 }),
+    ...classRates({ perKmMin: 3.6, perKmMax: 4.8, hourlyMin: 170, hourlyMax: 240 }),
   },
   {
     code: 'RIGID_12_14',
@@ -236,7 +236,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 26000,
     suggestedTareKg: 12000,
     isActive: true,
-    ...classRates({ perKmMin: 6.5, perKmMax: 9.0, hourlyMin: 180, hourlyMax: 260 }),
+    ...classRates({ perKmMin: 3.8, perKmMax: 5.0, hourlyMin: 180, hourlyMax: 260 }),
   },
   {
     code: 'FLATBED',
@@ -250,7 +250,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 26000,
     suggestedTareKg: 11000,
     isActive: true,
-    ...classRates({ perKmMin: 6.0, perKmMax: 9.0, hourlyMin: 160, hourlyMax: 240 }),
+    ...classRates({ perKmMin: 3.8, perKmMax: 5.0, hourlyMin: 160, hourlyMax: 240 }),
   },
   {
     code: 'REEFER',
@@ -264,7 +264,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 26000,
     suggestedTareKg: 13000,
     isActive: true,
-    ...classRates({ perKmMin: 7.0, perKmMax: 10.0, hourlyMin: 200, hourlyMax: 300 }),
+    ...classRates({ perKmMin: 4.5, perKmMax: 6.0, hourlyMin: 200, hourlyMax: 300 }),
   },
   {
     code: 'CRANE',
@@ -278,7 +278,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     suggestedGvmKg: 28000,
     suggestedTareKg: 14000,
     isActive: true,
-    ...classRates({ perKmMin: 7.5, perKmMax: 12.0, hourlyMin: 220, hourlyMax: 350 }),
+    ...classRates({ perKmMin: 5.2, perKmMax: 7.2, hourlyMin: 220, hourlyMax: 350 }),
   },
   {
     code: 'SEMI',

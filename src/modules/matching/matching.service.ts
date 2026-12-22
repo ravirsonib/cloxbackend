@@ -35,7 +35,9 @@ import { AuditService } from '../audit/audit.service';
 import { CarrierService } from '../carrier/carrier.service';
 import { JobsService } from '../jobs/jobs.service';
 import { RateFloorService } from '../rate-floor/rate-floor.service';
+import { exGstToIncGstCents } from '../rate-floor/rate-floor.calc';
 import { inferJobBodyCode } from '../rate-floor/rate-floor.body';
+import { applyGstCents } from '../jobs/class-pricing.util';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -133,6 +135,8 @@ export class MatchingService {
     };
     vehicleClass: string;
     pricingModel: 'PER_KM' | 'HOURLY';
+    /** Set true for advisory larger-truck cost checks so a job-level override does not mask it. */
+    ignoreJobOverride?: boolean;
   }): Promise<{
     hardFloorInc: number | null;
     hardFloorEx: number | null;
@@ -140,13 +144,20 @@ export class MatchingService {
     hardFloorBreakdown: Record<string, unknown> | null;
   }> {
     let hardFloorInc: number | null =
-      params.job.rateFloorIncGstCents != null && params.job.rateFloorIncGstCents > 0
+      !params.ignoreJobOverride &&
+      params.job.rateFloorIncGstCents != null &&
+      params.job.rateFloorIncGstCents > 0
         ? params.job.rateFloorIncGstCents
         : null;
-    let hardFloorEx: number | null = params.job.rateFloorExGstCents ?? null;
-    let hardFloorVersionId: string | null = params.job.rateFloorVersionId ?? null;
-    let hardFloorBreakdown: Record<string, unknown> | null =
-      (params.job.rateFloorBreakdown as Record<string, unknown> | null) ?? null;
+    let hardFloorEx: number | null = !params.ignoreJobOverride
+      ? (params.job.rateFloorExGstCents ?? null)
+      : null;
+    let hardFloorVersionId: string | null = !params.ignoreJobOverride
+      ? (params.job.rateFloorVersionId ?? null)
+      : null;
+    let hardFloorBreakdown: Record<string, unknown> | null = !params.ignoreJobOverride
+      ? ((params.job.rateFloorBreakdown as Record<string, unknown> | null) ?? null)
+      : null;
     if (this.rateFloor) {
       try {
         const pickupStop =
@@ -172,20 +183,23 @@ export class MatchingService {
           requiresDg: params.job.requiresDg,
           requiresMezzanineFloor: Boolean(params.job.requiresMezzanineFloor),
           backhaul: params.job.isBackhaul,
-          jobId: params.job.id,
+          jobId: params.ignoreJobOverride ? null : params.job.id,
         });
         hardFloorInc = floor.floorIncGstCents;
         hardFloorEx = floor.floorExGstCents;
         hardFloorVersionId = floor.versionId;
         hardFloorBreakdown = floor.breakdown;
       } catch (err) {
-        // Fail closed when vehicle class is missing from active RateFloorVersion (QA-FIN-13).
+        // Fail closed when vehicle class or published version is missing (QA-FIN-13).
         const resp = (err as { getResponse?: () => unknown })?.getResponse?.();
         const code =
           typeof resp === 'object' && resp !== null && 'code' in resp
             ? String((resp as { code?: unknown }).code)
             : '';
-        if (code === 'RATE_FLOOR_CLASS_MISSING') {
+        if (
+          code === 'RATE_FLOOR_CLASS_MISSING' ||
+          (code === 'RATE_FLOOR_VERSION_MISSING' && hardFloorInc == null)
+        ) {
           throw err;
         }
         // Keep job snapshot for transient non-policy calc errors.
@@ -230,26 +244,27 @@ export class MatchingService {
     }
     const vehicleClass = vehicle.vehicleClass;
     const pricingModel = job.pricingModel === 'HOURLY' ? 'HOURLY' : 'PER_KM';
+    // Anchor enforced floor to the job's required vehicle class so carriers using
+    // larger/repositioning trucks are not forced above the job's fair minimum.
+    const floorVehicleClass =
+      job.pricingVehicleClass?.trim() || job.minVehicleClass?.trim() || vehicleClass;
     const floorResolved = await this.resolveHardFloorForBid({
       job,
-      vehicleClass,
+      vehicleClass: floorVehicleClass,
       pricingModel,
     });
-    const globalFloor = await this.jobsService.getMinBaseCents(pricingModel);
-    const classQuote = await this.jobsService.quoteForVehicleClass({
-      pricingModel,
-      vehicleClass,
-      distanceKm: job.routeDistanceKm ?? 0,
-      billableHours: job.billableHours,
-    });
+    const gstPercent = await this.getPlatformGstPercent();
+    const globalFloorEx = await this.jobsService.getMinBaseCents(pricingModel);
+    const globalFloorInc = applyGstCents(globalFloorEx, gstPercent);
     const minBidIncGstCents = resolveProposalMinBaseCents({
-      globalFloorCents: globalFloor,
-      classQuoteIncGstCents: classQuote.estimateIncGstCents,
+      globalFloorCents: globalFloorInc,
       hardFloorIncGstCents: floorResolved.hardFloorInc,
       estimateIncGstCents: job.estimateIncGstCents,
       rescueDiscountPercent: job.rescueDiscountPercent,
     });
 
+    const carrierGstRegistered =
+      (company as { gstRegistered?: boolean | null }).gstRegistered !== false;
     const carrierPercent = this.revenueSplit
       ? (
           await this.revenueSplit.resolvePercents({
@@ -274,16 +289,54 @@ export class MatchingService {
       carrierPercent,
       feePercent,
       feeMode,
+      carrierGstRegistered,
+      gstPercent,
     });
+
+    // Optional non-blocking advisory when the carrier selects a larger truck class
+    // whose own cost-recovery floor exceeds the job's enforced floor.
+    let selectedVehicleFloorIncGstCents: number | null = null;
+    let selectedVehicleFloorNetToCarrierCents: number | null = null;
+    if (vehicleClass.toUpperCase() !== floorVehicleClass.toUpperCase()) {
+      try {
+        const selectedFloor = await this.resolveHardFloorForBid({
+          job,
+          vehicleClass,
+          pricingModel,
+          ignoreJobOverride: true,
+        });
+        if (
+          selectedFloor.hardFloorInc != null &&
+          selectedFloor.hardFloorInc > minBidIncGstCents
+        ) {
+          selectedVehicleFloorIncGstCents = selectedFloor.hardFloorInc;
+          selectedVehicleFloorNetToCarrierCents = minCarrierNetClearingProposalBase({
+            minBaseIncGstCents: selectedFloor.hardFloorInc,
+            carrierPercent,
+            feePercent,
+            feeMode,
+            carrierGstRegistered,
+            gstPercent,
+          });
+        }
+      } catch {
+        // Advisory only — never block preview if the larger class has no floor line.
+      }
+    }
+
     return {
       jobId: job.id,
       vehicleId: vehicle.id,
       vehicleClass,
+      floorVehicleClass,
       minBidIncGstCents,
       minBidNetToCarrierCents,
       rateFloorIncGstCents: floorResolved.hardFloorInc,
       rateFloorVersionId: floorResolved.hardFloorVersionId,
+      selectedVehicleFloorIncGstCents,
+      selectedVehicleFloorNetToCarrierCents,
       carrierPercent,
+      carrierGstRegistered,
       feePercent,
       feeMode,
     };
@@ -399,8 +452,36 @@ export class MatchingService {
       boardFeeMode = feeProbe.mode;
     }
 
-    const quoteCache = new Map<string, number>();
+    const gstPercent = await this.getPlatformGstPercent();
+    const carrierGstRegistered =
+      (company as { gstRegistered?: boolean | null }).gstRegistered !== false;
     const globalFloorByModel = new Map<'PER_KM' | 'HOURLY', number>();
+
+    // Batch-load active per-job floor overrides so board minimums match preview/submit.
+    const activeOverrideByJobId = new Map<string, number>();
+    const visibleJobIds = visible.map((j) => j.id);
+    if (visibleJobIds.length > 0) {
+      try {
+        const overrides = await this.prisma.rateFloorOverride?.findMany?.({
+          where: {
+            jobId: { in: visibleJobIds },
+            expiresAt: { gt: new Date() },
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { jobId: true, floorExGstCentsOverride: true },
+        });
+        for (const ov of overrides ?? []) {
+          if (!activeOverrideByJobId.has(ov.jobId)) {
+            activeOverrideByJobId.set(
+              ov.jobId,
+              exGstToIncGstCents(ov.floorExGstCentsOverride, gstPercent),
+            );
+          }
+        }
+      } catch {
+        // Fallback to job snapshots when override table/mock is absent.
+      }
+    }
 
     const jobsOut = await Promise.all(
       visible.map(async (j) => {
@@ -429,6 +510,8 @@ export class MatchingService {
                 carrierPercent: effectiveCarrierPercent,
                 feePercent,
                 feeMode,
+                carrierGstRegistered,
+                gstPercent,
               })
             : null;
         const myNetToCarrierCents =
@@ -438,36 +521,25 @@ export class MatchingService {
                 carrierPercent: effectiveCarrierPercent,
                 feePercent,
                 feeMode,
+                carrierGstRegistered,
+                gstPercent,
               })
             : null;
 
         const pricingModel = j.pricingModel === 'HOURLY' ? 'HOURLY' : 'PER_KM';
         if (!globalFloorByModel.has(pricingModel)) {
-          globalFloorByModel.set(
-            pricingModel,
-            await this.jobsService.getMinBaseCents(pricingModel),
-          );
+          const globalEx = await this.jobsService.getMinBaseCents(pricingModel);
+          globalFloorByModel.set(pricingModel, applyGstCents(globalEx, gstPercent));
         }
-        const vehicleClass = j.minVehicleClass?.trim() || 'UTE';
-        const quoteKey = `${pricingModel}|${vehicleClass}|${j.routeDistanceKm ?? 0}|${j.billableHours ?? ''}`;
-        let classQuoteInc = quoteCache.get(quoteKey);
-        if (classQuoteInc == null) {
-          const classQuote = await this.jobsService.quoteForVehicleClass({
-            pricingModel,
-            vehicleClass,
-            distanceKm: j.routeDistanceKm ?? 0,
-            billableHours: j.billableHours,
-          });
-          classQuoteInc = classQuote.estimateIncGstCents;
-          quoteCache.set(quoteKey, classQuoteInc);
-        }
+        const overrideFloorInc = activeOverrideByJobId.get(j.id) ?? null;
         const hardFloorInc =
-          j.rateFloorIncGstCents != null && j.rateFloorIncGstCents > 0
-            ? j.rateFloorIncGstCents
-            : null;
+          overrideFloorInc != null && overrideFloorInc > 0
+            ? overrideFloorInc
+            : j.rateFloorIncGstCents != null && j.rateFloorIncGstCents > 0
+              ? j.rateFloorIncGstCents
+              : null;
         const minBidIncGstCents = resolveProposalMinBaseCents({
           globalFloorCents: globalFloorByModel.get(pricingModel) ?? 0,
-          classQuoteIncGstCents: classQuoteInc,
           hardFloorIncGstCents: hardFloorInc,
           estimateIncGstCents: j.estimateIncGstCents,
           rescueDiscountPercent: j.rescueDiscountPercent,
@@ -477,6 +549,8 @@ export class MatchingService {
           carrierPercent: effectiveCarrierPercent,
           feePercent,
           feeMode,
+          carrierGstRegistered,
+          gstPercent,
         });
         return {
           id: j.id,
@@ -583,9 +657,12 @@ export class MatchingService {
     );
 
     return {
-      netPayoutHint: 'Amounts show your payout (inc GST).',
+      netPayoutHint: carrierGstRegistered
+        ? 'Amounts show your payout (inc GST).'
+        : 'Amounts show your payout (no GST — ABN not GST-registered).',
       carrierPercent: effectiveCarrierPercent,
       nationalCarrierPercent: carrierPercent,
+      carrierGstRegistered,
       carrierReliabilityScore: reliabilityScore,
       carrierReliabilityTier: reliabilityTier,
       jobs: jobsOut,
@@ -766,6 +843,9 @@ export class MatchingService {
     });
 
     // Carrier types take-home (net). Convert → proposal base so fee-then-split ledger matches.
+    const gstRatePercent = await this.getPlatformGstPercent();
+    const carrierGstRegistered =
+      (company as { gstRegistered?: boolean | null }).gstRegistered !== false;
     const carrierPercent = this.revenueSplit
       ? (
           await this.revenueSplit.resolvePercents({
@@ -791,6 +871,8 @@ export class MatchingService {
       carrierPercent,
       feePercent,
       feeMode,
+      carrierGstRegistered,
+      gstPercent: gstRatePercent,
     });
     if (
       !Number.isFinite(priced.baseIncGstCents) ||
@@ -799,32 +881,31 @@ export class MatchingService {
       priced.netIncGstCents <= 0
     ) {
       throw new BadRequestException({
-        message: 'Bid amount must be a positive payout (inc GST)',
+        message: carrierGstRegistered
+          ? 'Bid amount must be a positive payout (inc GST)'
+          : 'Bid amount must be a positive payout (no GST)',
         code: 'BID_AMOUNT_INVALID',
       });
     }
     const grossIncGstCents = priced.baseIncGstCents;
 
     const pricingModel = job.pricingModel === 'HOURLY' ? 'HOURLY' : 'PER_KM';
+    // Enforce hard floor for the job's required class (same formula as previewBidMinimum).
+    const floorVehicleClass =
+      job.pricingVehicleClass?.trim() || job.minVehicleClass?.trim() || vehicleClass;
     const floorResolved = await this.resolveHardFloorForBid({
       job,
-      vehicleClass,
+      vehicleClass: floorVehicleClass,
       pricingModel,
     });
-    const globalFloor = await this.jobsService.getMinBaseCents(pricingModel);
-    const classQuote = await this.jobsService.quoteForVehicleClass({
-      pricingModel,
-      vehicleClass,
-      distanceKm: job.routeDistanceKm ?? 0,
-      billableHours: job.billableHours,
-    });
+    const globalFloorEx = await this.jobsService.getMinBaseCents(pricingModel);
+    const globalFloorInc = applyGstCents(globalFloorEx, gstRatePercent);
     const hardFloorInc = floorResolved.hardFloorInc;
     const hardFloorEx = floorResolved.hardFloorEx;
     const hardFloorVersionId = floorResolved.hardFloorVersionId;
     const hardFloorBreakdown = floorResolved.hardFloorBreakdown;
     const minBase = resolveProposalMinBaseCents({
-      globalFloorCents: globalFloor,
-      classQuoteIncGstCents: classQuote.estimateIncGstCents,
+      globalFloorCents: globalFloorInc,
       hardFloorIncGstCents: hardFloorInc,
       estimateIncGstCents: job.estimateIncGstCents,
       rescueDiscountPercent: job.rescueDiscountPercent,
@@ -836,8 +917,11 @@ export class MatchingService {
         carrierPercent,
         feePercent,
         feeMode,
+        carrierGstRegistered,
+        gstPercent: gstRatePercent,
       });
       const minAud = (minNet / 100).toFixed(2);
+      const taxSuffix = carrierGstRegistered ? 'inc GST' : 'no GST';
       const belowHardFloor =
         hardFloorInc != null && grossIncGstCents < hardFloorInc;
       if (belowHardFloor && this.rateFloor && hardFloorVersionId && hardFloorEx != null) {
@@ -851,13 +935,15 @@ export class MatchingService {
           versionId: hardFloorVersionId,
           fuelIndexId,
           inputs: {
-            vehicleClassCode: vehicleClass,
+            vehicleClassCode: floorVehicleClass,
+            selectedVehicleClass: vehicleClass,
             pricingModel,
             distanceKm: job.routeDistanceKm ?? 0,
             billableHours: job.billableHours,
             offeredIncGstCents: grossIncGstCents,
             offeredNetIncGstCents: carrierNetIncGstCents,
             carrierPercent,
+            carrierGstRegistered,
             feePercent,
             feeMode,
           },
@@ -870,9 +956,10 @@ export class MatchingService {
       }
       throw new BadRequestException({
         message: belowHardFloor
-          ? `Bid below hard floor (your payout min A$${minAud} inc GST)`
-          : `Bid below minimum (your payout min A$${minAud})`,
+          ? `Bid below hard floor (your payout min A$${minAud} ${taxSuffix})`
+          : `Bid below minimum (your payout min A$${minAud} ${taxSuffix})`,
         code: belowHardFloor ? 'PRICE_BELOW_FLOOR' : 'BID_BELOW_MIN_BASE',
+        floorVehicleClass,
         minBaseCents: minBase,
         minNetIncGstCents: minNet,
         floorExGstCents: hardFloorEx,
@@ -884,6 +971,8 @@ export class MatchingService {
                 carrierPercent,
                 feePercent,
                 feeMode,
+                carrierGstRegistered,
+                gstPercent: gstRatePercent,
               })
             : null,
         versionId: hardFloorVersionId,
@@ -946,7 +1035,6 @@ export class MatchingService {
       }
     }
 
-    const gstRatePercent = await this.getPlatformGstPercent();
     const amounts = gstSplitFromIncCents(grossIncGstCents, gstRatePercent);
     // Re-check duplicate inside the same transaction to shrink double-submit race window.
     const proposal = await this.prisma.$transaction(async (tx) => {
@@ -1084,6 +1172,7 @@ export class MatchingService {
       netToCarrierCents: priced.netIncGstCents,
       settlementGrossIncGstCents: priced.settlementGrossIncGstCents,
       carrierPercent,
+      carrierGstRegistered,
       feePercent,
       feeMode,
       etaMinutes: proposal.etaMinutes,
