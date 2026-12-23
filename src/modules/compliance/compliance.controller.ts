@@ -15,10 +15,12 @@ import {
   abrLookupQuerySchema,
   complianceCaseListQuerySchema,
   complianceDecisionSchema,
+  manualAbrVerifySchema,
   submitComplianceSchema,
   type AbrLookupQuery,
   type ComplianceCaseListQuery,
   type ComplianceDecisionInput,
+  type ManualAbrVerifyInput,
   type SubmitComplianceInput,
 } from '../../shared/types';
 import { CurrentPrincipal } from '../../common/decorators/current-admin.decorator';
@@ -91,6 +93,22 @@ export class ComplianceController {
       abn: body.abn,
       companyId,
     });
+  }
+
+  @Post('ops/compliance/companies/:companyId/abr-manual')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(AdminRole.SUPER_ADMIN, AdminRole.STATE_MASTER)
+  @ApiOperation({
+    summary:
+      'Record audited manual ABR verification (ABN active/cancelled + GST registered) when ABR_GUID is missing or ABR is unavailable',
+  })
+  manualAbrVerify(
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+    @Param('companyId', ParseUUIDPipe) companyId: string,
+    @Body(new ZodValidationPipe(manualAbrVerifySchema)) body: ManualAbrVerifyInput,
+  ) {
+    return this.complianceService.manualVerifyCompanyAbn(principal, companyId, body);
   }
 
   @Get('ops/compliance/cases')

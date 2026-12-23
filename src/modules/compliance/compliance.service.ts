@@ -34,6 +34,7 @@ import {
   AuditAction,
   type ComplianceCaseListQuery,
   type ComplianceDecisionInput,
+  type ManualAbrVerifyInput,
   type SubmitComplianceInput,
 } from '../../shared/types';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -150,6 +151,71 @@ export class ComplianceService {
       abn: params.abn,
       trigger: 'MANUAL',
     });
+  }
+
+  /**
+   * Audited manual ABR verification fallback for Super Admin / State Master when
+   * ABR_GUID is not configured or abr.business.gov.au is unavailable.
+   */
+  async manualVerifyCompanyAbn(
+    principal: AuthenticatedPrincipal,
+    companyId: string,
+    input: ManualAbrVerifyInput,
+  ) {
+    this.ensureDatabase();
+    this.assertCanDecide(principal);
+
+    const company = await this.prisma.company.findUnique({
+      where: { id: companyId },
+      include: { homeRegion: true },
+    });
+    if (!company) {
+      throw new NotFoundException('Company not found');
+    }
+
+    await this.assertAdminTerritoryForCompany(principal, company);
+    if (principal.role !== AdminRole.SUPER_ADMIN) {
+      const regionCode = company.homeRegion?.code;
+      if (regionCode) {
+        this.scope.assertRegionAccess(principal, regionCode);
+      } else {
+        throw new ForbiddenException('Company has no region — Super Admin only');
+      }
+    }
+
+    const abnToVerify = input.abn ?? company.abn;
+    if (!abnToVerify) {
+      throw new BadRequestException('Company has no ABN on file — provide an 11-digit ABN');
+    }
+
+    const result = await this.abr.recordManualCompanyAbnVerification({
+      companyId: company.id,
+      abn: abnToVerify,
+      abnActive: input.abnActive,
+      gstRegistered: input.gstRegistered,
+      gstEffectiveFrom: input.gstEffectiveFrom ?? null,
+      note: input.note,
+      verifiedByAdminId: principal.id,
+    });
+
+    await this.audit.recordPlatform({
+      action: AuditAction.ABR_MANUAL_VERIFIED,
+      actorAdminId: principal.id,
+      entityType: 'Company',
+      entityId: company.id,
+      metadata: {
+        abn: result.lookup.abn,
+        abnActive: input.abnActive,
+        gstRegistered: result.lookup.gstRegistered,
+        gstEffectiveFrom: result.lookup.gstEffectiveFrom,
+        carrierDocMode: result.carrierDocMode,
+        gstStatusChanged: result.gstStatusChanged,
+        historyId: result.historyId,
+        note: input.note,
+      },
+    });
+
+    return result;
   }
 
   private assertCanDecide(principal: AuthenticatedPrincipal) {

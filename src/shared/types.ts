@@ -140,6 +140,7 @@ export const AuditAction = {
   COMPLIANCE_INFO_REQUESTED: 'compliance.info_requested',
   COMPLIANCE_ESCALATED: 'compliance.escalated',
   COMPLIANCE_DOC_EXPIRED: 'compliance.doc_expired',
+  ABR_MANUAL_VERIFIED: 'compliance.abr_manual_verified',
   COMPANY_SUSPENDED: 'company.suspended',
   COMPANY_REACTIVATED: 'company.reactivated',
   COMPANY_DELETED: 'company.deleted',
@@ -937,6 +938,30 @@ export const abrLookupQuerySchema = z.object({
 });
 
 export type AbrLookupQuery = z.infer<typeof abrLookupQuerySchema>;
+
+export const manualAbrVerifySchema = z.object({
+  abn: z
+    .string()
+    .trim()
+    .transform((value) => value.replace(/\s/g, ''))
+    .refine((value) => /^\d{11}$/.test(value), 'ABN must be 11 digits')
+    .optional(),
+  abnActive: z.boolean(),
+  gstRegistered: z.boolean(),
+  gstEffectiveFrom: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format')
+    .nullable()
+    .optional(),
+  note: z
+    .string()
+    .trim()
+    .min(3, 'Verification note must be at least 3 characters')
+    .max(500),
+});
+
+export type ManualAbrVerifyInput = z.infer<typeof manualAbrVerifySchema>;
 
 /** Empty / whitespace → undefined so optional phoneField can skip. */
 const optionalPhoneInput = z.preprocess((value) => {

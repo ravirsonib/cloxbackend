@@ -297,4 +297,126 @@ describe('AbrService (Spec §7)', () => {
       data: { abrStatus: 'PENDING_ABN_CHECK' },
     });
   });
+
+  it('recordManualCompanyAbnVerification persists GST-registered carrier as VERIFIED + RCTI', async () => {
+    const prisma = {
+      isConnected: jest.fn().mockReturnValue(true),
+      company: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'co-manual-1',
+          legalName: 'Southern Cross Haulage Pty Ltd',
+          gstRegistered: false,
+          carrierDocMode: 'PAYMENT_STATEMENT',
+        }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      abrCheckHistory: {
+        create: jest.fn().mockResolvedValue({ id: 'hist-manual-1' }),
+      },
+    };
+
+    const service = new AbrService({ get: () => undefined } as never, prisma as never);
+    const res = await service.recordManualCompanyAbnVerification({
+      companyId: 'co-manual-1',
+      abn: '51 824 753 556',
+      abnActive: true,
+      gstRegistered: true,
+      gstEffectiveFrom: '2021-07-01',
+      note: 'Checked on abr.business.gov.au — Active & GST registered',
+      verifiedByAdminId: 'adm-1',
+    });
+
+    expect(res.manual).toBe(true);
+    expect(res.historyId).toBe('hist-manual-1');
+    expect(res.carrierDocMode).toBe('RCTI');
+    expect(res.gstStatusChanged).toBe('GAINED_GST');
+    expect(res.abnCancelled).toBe(false);
+    expect(prisma.abrCheckHistory.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          companyId: 'co-manual-1',
+          abn: '51824753556',
+          trigger: 'MANUAL',
+          resultStatus: 'ACTIVE',
+          abnActive: true,
+          gstRegistered: true,
+        }),
+      }),
+    );
+    expect(prisma.company.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'co-manual-1' },
+        data: expect.objectContaining({
+          abn: '51824753556',
+          abrStatus: 'VERIFIED',
+          gstRegistered: true,
+          carrierDocMode: 'RCTI',
+        }),
+      }),
+    );
+  });
+
+  it('recordManualCompanyAbnVerification forces GST=false and CANCELLED when abnActive is false', async () => {
+    const prisma = {
+      isConnected: jest.fn().mockReturnValue(true),
+      company: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'co-manual-2',
+          legalName: 'Cancelled Carrier Pty Ltd',
+          gstRegistered: true,
+          carrierDocMode: 'RCTI',
+        }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      abrCheckHistory: {
+        create: jest.fn().mockResolvedValue({ id: 'hist-manual-2' }),
+      },
+    };
+
+    const service = new AbrService({ get: () => undefined } as never, prisma as never);
+    const res = await service.recordManualCompanyAbnVerification({
+      companyId: 'co-manual-2',
+      abn: '51824753556',
+      abnActive: false,
+      gstRegistered: true, // must be forced false because ABN is cancelled
+      note: 'Cancelled on ABR as of 2026-06-30',
+      verifiedByAdminId: 'adm-1',
+    });
+
+    expect(res.abnCancelled).toBe(true);
+    expect(res.carrierDocMode).toBe('PAYMENT_STATEMENT');
+    expect(res.gstStatusChanged).toBe('LOST_GST');
+    expect(res.lookup.gstRegistered).toBe(false);
+    expect(prisma.company.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          abrStatus: 'CANCELLED',
+          gstRegistered: false,
+          carrierDocMode: 'PAYMENT_STATEMENT',
+        }),
+      }),
+    );
+  });
+
+  it('recordManualCompanyAbnVerification rejects invalid ABN checksum before touching DB', async () => {
+    const prisma = {
+      isConnected: jest.fn().mockReturnValue(true),
+      company: { findUnique: jest.fn(), update: jest.fn() },
+      abrCheckHistory: { create: jest.fn() },
+    };
+
+    const service = new AbrService({ get: () => undefined } as never, prisma as never);
+    await expect(
+      service.recordManualCompanyAbnVerification({
+        companyId: 'co-manual-3',
+        abn: '12345678901',
+        abnActive: true,
+        gstRegistered: true,
+        note: 'Attempt with invalid checksum',
+        verifiedByAdminId: 'adm-1',
+      }),
+    ).rejects.toThrow(/Invalid ABN/i);
+    expect(prisma.company.update).not.toHaveBeenCalled();
+    expect(prisma.abrCheckHistory.create).not.toHaveBeenCalled();
+  });
 });

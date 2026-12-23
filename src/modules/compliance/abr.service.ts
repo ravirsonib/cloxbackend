@@ -1,4 +1,4 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import type { AppEnv } from '../../config/env.validation';
@@ -562,6 +562,130 @@ export class AbrService {
       gstStatusChanged,
       abnCancelled,
       pendingAbnCheck,
+    };
+  }
+
+  /**
+   * Audited fallback when ABR_GUID is not configured or abr.business.gov.au is unavailable:
+   * allows Super Admin / State Master to record the result of a manual ABR lookup while
+   * enforcing ABN checksum validation, updating Company tax fields, and persisting an
+   * immutable AbrCheckHistory record.
+   */
+  async recordManualCompanyAbnVerification(params: {
+    companyId: string;
+    abn: string;
+    abnActive: boolean;
+    gstRegistered: boolean;
+    gstEffectiveFrom?: string | null;
+    note: string;
+    verifiedByAdminId: string;
+  }): Promise<VerifyCompanyAbnResult & { manual: true }> {
+    const cleaned = normalizeAbn(params.abn);
+    if (!isValidAbnChecksum(cleaned)) {
+      throw new BadRequestException(
+        'Invalid ABN format or checksum — please check the 11-digit number',
+      );
+    }
+
+    const effectiveGst = params.abnActive ? Boolean(params.gstRegistered) : false;
+    const carrierDocMode: 'RCTI' | 'PAYMENT_STATEMENT' =
+      params.abnActive && effectiveGst ? 'RCTI' : 'PAYMENT_STATEMENT';
+    const resultStatus: AbrResultStatus = params.abnActive ? 'ACTIVE' : 'CANCELLED';
+    const parsedGstFrom = effectiveGst
+      ? parseIsoDateOrNull(params.gstEffectiveFrom ?? null)
+      : null;
+
+    const lookup: AbrLookupResult = {
+      configured: Boolean(this.config.get('ABR_GUID', { infer: true })),
+      abn: cleaned,
+      checksumValid: true,
+      resultStatus,
+      active: params.abnActive,
+      entityName: null,
+      abnStatus: params.abnActive ? 'Active' : 'Cancelled',
+      abnEffectiveFrom: null,
+      gstRegistered: effectiveGst,
+      gstEffectiveFrom: effectiveGst ? (params.gstEffectiveFrom ?? null) : null,
+      gstEffectiveTo: null,
+      entityType: null,
+      state: null,
+      postcode: null,
+      message: params.abnActive
+        ? effectiveGst
+          ? 'Manually verified: ABN active and GST registered'
+          : 'Manually verified: ABN active (not registered for GST)'
+        : 'Manually verified: ABN cancelled / inactive',
+    };
+
+    if (!this.prisma?.isConnected()) {
+      return {
+        lookup,
+        historyId: null,
+        carrierDocMode,
+        gstStatusChanged: null,
+        abnCancelled: !params.abnActive,
+        pendingAbnCheck: false,
+        manual: true,
+      };
+    }
+
+    const existing = await this.prisma.company.findUnique({
+      where: { id: params.companyId },
+      select: { id: true, legalName: true, gstRegistered: true, carrierDocMode: true },
+    });
+
+    let gstStatusChanged: 'LOST_GST' | 'GAINED_GST' | null = null;
+    if (existing) {
+      if (existing.gstRegistered && !effectiveGst) {
+        gstStatusChanged = 'LOST_GST';
+      } else if (!existing.gstRegistered && effectiveGst) {
+        gstStatusChanged = 'GAINED_GST';
+      }
+    }
+
+    const history = await this.prisma.abrCheckHistory.create({
+      data: {
+        companyId: existing ? existing.id : null,
+        abn: cleaned,
+        trigger: 'MANUAL',
+        resultStatus,
+        abnActive: params.abnActive,
+        legalName: existing?.legalName ?? null,
+        gstRegistered: effectiveGst,
+        gstEffectiveFrom: parsedGstFrom,
+        gstEffectiveTo: null,
+        rawResponse: {
+          manualVerification: true,
+          verifiedByAdminId: params.verifiedByAdminId,
+          note: params.note,
+        } as Prisma.InputJsonValue,
+        errorMessage: params.abnActive ? null : params.note,
+      },
+    });
+
+    if (existing) {
+      await this.prisma.company.update({
+        where: { id: existing.id },
+        data: {
+          abn: cleaned,
+          abrStatus: params.abnActive ? 'VERIFIED' : 'CANCELLED',
+          abrLastCheckedAt: new Date(),
+          gstRegistered: effectiveGst,
+          gstEffectiveFrom: parsedGstFrom,
+          gstEffectiveTo: null,
+          carrierDocMode,
+        },
+      });
+    }
+
+    return {
+      lookup: { ...lookup, entityName: existing?.legalName ?? null },
+      historyId: history.id,
+      carrierDocMode,
+      gstStatusChanged,
+      abnCancelled: !params.abnActive,
+      pendingAbnCheck: false,
+      manual: true,
     };
   }
 }
