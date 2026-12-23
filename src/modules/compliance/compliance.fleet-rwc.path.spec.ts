@@ -7,6 +7,7 @@ import {
   ComplianceDocStatus,
   ComplianceDocType,
   DriverStatus,
+  VehicleMaintenanceCause,
   VehicleStatus,
 } from '@prisma/client';
 import type { AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
@@ -110,9 +111,22 @@ describe('ComplianceService CARRIER_FLEET_RWC + CARRIER_DRIVER_LICENCE', () => {
       where: {
         id: { in: ['veh-1'] },
         companyId: 'co-c',
-        status: VehicleStatus.PENDING_REVIEW,
+        OR: [
+          { status: VehicleStatus.PENDING_REVIEW },
+          {
+            status: VehicleStatus.MAINTENANCE,
+            maintenanceCause: VehicleMaintenanceCause.RWC_EXPIRED,
+          },
+        ],
       },
-      data: { status: VehicleStatus.ACTIVE },
+      data: {
+        status: VehicleStatus.ACTIVE,
+        maintenanceCause: null,
+        maintenanceStartedAt: null,
+        disabledAt: null,
+        disabledReason: null,
+        disabledNote: null,
+      },
     });
   });
 
@@ -543,9 +557,22 @@ describe('ComplianceService CARRIER_FLEET_RWC + CARRIER_DRIVER_LICENCE', () => {
       where: {
         id: { in: ['veh-1'] },
         companyId: 'co-1',
-        status: VehicleStatus.PENDING_REVIEW,
+        OR: [
+          { status: VehicleStatus.PENDING_REVIEW },
+          {
+            status: VehicleStatus.MAINTENANCE,
+            maintenanceCause: VehicleMaintenanceCause.RWC_EXPIRED,
+          },
+        ],
       },
-      data: { status: VehicleStatus.ACTIVE },
+      data: {
+        status: VehicleStatus.ACTIVE,
+        maintenanceCause: null,
+        maintenanceStartedAt: null,
+        disabledAt: null,
+        disabledReason: null,
+        disabledNote: null,
+      },
     });
     // Crucial: CARRIER_KYB case itself and company MUST NOT be approved yet!
     expect(tx.complianceCase.update).not.toHaveBeenCalled();
@@ -748,9 +775,22 @@ describe('ComplianceService CARRIER_FLEET_RWC + CARRIER_DRIVER_LICENCE', () => {
       where: {
         id: { in: ['veh-semi'] },
         companyId: 'co-1',
-        status: VehicleStatus.PENDING_REVIEW,
+        OR: [
+          { status: VehicleStatus.PENDING_REVIEW },
+          {
+            status: VehicleStatus.MAINTENANCE,
+            maintenanceCause: VehicleMaintenanceCause.RWC_EXPIRED,
+          },
+        ],
       },
-      data: { status: VehicleStatus.ACTIVE },
+      data: {
+        status: VehicleStatus.ACTIVE,
+        maintenanceCause: null,
+        maintenanceStartedAt: null,
+        disabledAt: null,
+        disabledReason: null,
+        disabledNote: null,
+      },
     });
   });
 

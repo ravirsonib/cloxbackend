@@ -2321,6 +2321,7 @@ export class AdminService {
           carrierNetIncGstCents,
           carrierGstRate,
         ).amountExGstCents;
+        const carrierNetGstCents = Math.max(0, carrierNetIncGstCents - carrierNetExGstCents);
         const platformCommissionIncGstCents = Math.max(
           0,
           p.amountIncGstCents - carrierNetIncGstCents,
@@ -2340,6 +2341,7 @@ export class AdminService {
           status: p.status,
           carrierCompanyId: p.carrierCompany.id,
           carrierName: p.carrierCompany.tradingName || p.carrierCompany.legalName,
+          carrierGstRegistered: p.carrierCompany.gstRegistered !== false,
           vehicleClass: p.vehicle?.vehicleClass ?? null,
           vehicleRegistration: p.vehicle?.registration ?? null,
           amountExGstCents: p.amountExGstCents,
@@ -2349,6 +2351,7 @@ export class AdminService {
           carrierBonusPercent,
           platformPercent,
           carrierNetExGstCents,
+          carrierNetGstCents,
           carrierNetIncGstCents,
           platformCommissionIncGstCents,
           senderFeeMode: senderFee?.mode ?? 'COMMISSION',
@@ -2370,6 +2373,7 @@ export class AdminService {
       minVehicleClass: job.minVehicleClass,
       pricingVehicleClass: job.pricingVehicleClass ?? job.minVehicleClass ?? job.recommendedVehicleClass,
       nationalCarrierPercent,
+      gstPercent: effectiveGstPercent,
       estimate: {
         exGstCents: job.estimateExGstCents,
         gstCents: job.estimateGstCents,

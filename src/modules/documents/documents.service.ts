@@ -625,8 +625,13 @@ export class DocumentsService {
       entityId: updated.id,
     });
 
+    const vehicleComplianceDocTypes: ComplianceDocType[] = [
+      ComplianceDocType.RWC,
+      ComplianceDocType.DG_LICENCE,
+      ComplianceDocType.VEHICLE_REGO,
+    ];
     if (
-      updated.docType === ComplianceDocType.RWC &&
+      vehicleComplianceDocTypes.includes(updated.docType) &&
       updated.vehicleId &&
       updated.companyId
     ) {
@@ -676,7 +681,12 @@ export class DocumentsService {
       },
     });
     if (!company || company.type !== CompanyType.CARRIER) return;
-    if (company.status !== CompanyStatus.BID_ELIGIBLE) return;
+    if (
+      company.status !== CompanyStatus.BID_ELIGIBLE &&
+      company.status !== CompanyStatus.ACTIVE
+    ) {
+      return;
+    }
 
     let fleetCase = await this.prisma.complianceCase.findFirst({
       where: {
@@ -718,7 +728,13 @@ export class DocumentsService {
     const orphanRwcs = await this.prisma.complianceDocument.findMany({
       where: {
         companyId,
-        docType: ComplianceDocType.RWC,
+        docType: {
+          in: [
+            ComplianceDocType.RWC,
+            ComplianceDocType.DG_LICENCE,
+            ComplianceDocType.VEHICLE_REGO,
+          ],
+        },
         vehicleId: { not: null },
         status: ComplianceDocStatus.UPLOADED,
         OR: [{ caseId: null }, { id: documentId }],

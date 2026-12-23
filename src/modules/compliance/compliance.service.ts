@@ -558,11 +558,131 @@ export class ComplianceService {
     }
   }
 
+  /**
+   * Orphan per-vehicle compliance docs (RWC / DG_LICENCE / VEHICLE_REGO with caseId null)
+   * join/open CARRIER_FLEET_RWC automatically when Ops lists the compliance queue so
+   * uploaded fleet docs never stay invisible waiting for another upload on a different truck.
+   */
+  private async reconcileOrphanCarrierVehicleDocs() {
+    if (
+      !this.prisma.complianceDocument?.findMany ||
+      !this.prisma.complianceCase?.findFirst
+    ) {
+      return;
+    }
+    const orphans =
+      (await this.prisma.complianceDocument.findMany({
+        where: {
+          companyId: { not: null },
+          vehicleId: { not: null },
+          docType: {
+            in: [
+              ComplianceDocType.RWC,
+              ComplianceDocType.DG_LICENCE,
+              ComplianceDocType.VEHICLE_REGO,
+            ],
+          },
+          caseId: null,
+          status: {
+            in: [ComplianceDocStatus.UPLOADED, ComplianceDocStatus.UNDER_REVIEW],
+          },
+          company: {
+            type: CompanyType.CARRIER,
+            status: { in: [CompanyStatus.BID_ELIGIBLE, CompanyStatus.ACTIVE] },
+          },
+        },
+        select: {
+          id: true,
+          companyId: true,
+          company: {
+            select: { id: true, homeRegionId: true, legalName: true },
+          },
+        },
+      })) ?? [];
+    if (orphans.length === 0) return;
+
+    const byCompany = new Map<
+      string,
+      {
+        homeRegionId: string | null;
+        legalName: string | null;
+        docIds: string[];
+      }
+    >();
+    for (const row of orphans) {
+      if (!row.companyId || !row.company) continue;
+      const existing = byCompany.get(row.companyId);
+      if (existing) {
+        existing.docIds.push(row.id);
+      } else {
+        byCompany.set(row.companyId, {
+          homeRegionId: row.company.homeRegionId,
+          legalName: row.company.legalName,
+          docIds: [row.id],
+        });
+      }
+    }
+
+    for (const [companyId, info] of byCompany.entries()) {
+      let fleetCase = await this.prisma.complianceCase.findFirst({
+        where: {
+          companyId,
+          caseType: ComplianceCaseType.CARRIER_FLEET_RWC,
+          status: {
+            in: [
+              ComplianceCaseStatus.OPEN,
+              ComplianceCaseStatus.INFO_REQUESTED,
+              ComplianceCaseStatus.ESCALATED,
+            ],
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      let shouldNotifyOps = false;
+      if (!fleetCase) {
+        fleetCase = await this.prisma.complianceCase.create({
+          data: {
+            companyId,
+            caseType: ComplianceCaseType.CARRIER_FLEET_RWC,
+            status: ComplianceCaseStatus.OPEN,
+            regionId: info.homeRegionId,
+          },
+        });
+        shouldNotifyOps = true;
+      } else if (fleetCase.status === ComplianceCaseStatus.INFO_REQUESTED) {
+        fleetCase = await this.prisma.complianceCase.update({
+          where: { id: fleetCase.id },
+          data: { status: ComplianceCaseStatus.OPEN, decisionNote: null },
+        });
+        shouldNotifyOps = true;
+      }
+
+      await this.prisma.complianceDocument.updateMany({
+        where: { id: { in: info.docIds } },
+        data: {
+          caseId: fleetCase.id,
+          status: ComplianceDocStatus.UNDER_REVIEW,
+        },
+      });
+
+      if (shouldNotifyOps && this.inbox) {
+        void this.inbox.notifyComplianceCaseToOps({
+          caseId: fleetCase.id,
+          regionId: fleetCase.regionId ?? info.homeRegionId,
+          type: NotificationType.FLEET_RWC_REVIEW_OPENED,
+          title: `RWC review: ${info.legalName || 'Carrier'}`,
+          body: 'Fleet vehicle compliance documents submitted for Ops review.',
+        });
+      }
+    }
+  }
+
   async listCases(principal: AuthenticatedPrincipal, query: ComplianceCaseListQuery) {
     this.ensureDatabase();
     this.scope.assertAdmin(principal);
 
     await this.reconcileOrphanCarrierDriverDocs();
+    await this.reconcileOrphanCarrierVehicleDocs();
 
     const where: Prisma.ComplianceCaseWhereInput = {};
     if (query.status) {
@@ -688,7 +808,9 @@ export class ComplianceService {
           });
     const vehicleById = new Map(vehicles.map((v) => [v.id, v]));
     const unitById = new Map(
-      vehicles.flatMap((v) => v.units.map((u) => [u.id, { ...u, vehicleId: v.id }] as const)),
+      vehicles.flatMap((v) =>
+        (v.units ?? []).map((u) => [u.id, { ...u, vehicleId: v.id }] as const),
+      ),
     );
     const driverById = new Map(drivers.map((d) => [d.id, d]));
     const documents = [...complianceCase.documents]
@@ -820,7 +942,13 @@ export class ComplianceService {
       where: {
         id: { in: docsReadyIds },
         companyId,
-        status: VehicleStatus.PENDING_REVIEW,
+        OR: [
+          { status: VehicleStatus.PENDING_REVIEW },
+          {
+            status: VehicleStatus.MAINTENANCE,
+            maintenanceCause: VehicleMaintenanceCause.RWC_EXPIRED,
+          },
+        ],
       },
       include: { units: true },
     });
@@ -1027,10 +1155,37 @@ export class ComplianceService {
             where: {
               id: { in: activatedVehicleIds },
               companyId: complianceCase.companyId,
-              status: VehicleStatus.PENDING_REVIEW,
+              OR: [
+                { status: VehicleStatus.PENDING_REVIEW },
+                {
+                  status: VehicleStatus.MAINTENANCE,
+                  maintenanceCause: VehicleMaintenanceCause.RWC_EXPIRED,
+                },
+              ],
             },
-            data: { status: VehicleStatus.ACTIVE },
+            data: {
+              status: VehicleStatus.ACTIVE,
+              maintenanceCause: null,
+              maintenanceStartedAt: null,
+              disabledAt: null,
+              disabledReason: null,
+              disabledNote: null,
+            },
           });
+          if (typeof tx.vehicleMaintenanceWorkOrder?.updateMany === 'function') {
+            await tx.vehicleMaintenanceWorkOrder.updateMany({
+              where: {
+                vehicleId: { in: activatedVehicleIds },
+                companyId: complianceCase.companyId,
+                cause: VehicleMaintenanceCause.RWC_EXPIRED,
+                clearedAt: null,
+              },
+              data: {
+                clearedAt: new Date(),
+                clearedNote: 'Cleared automatically upon Ops RWC approval',
+              },
+            });
+          }
         }
 
         activatedDriverIds = await this.resolveReadyDriverIds(tx, {
@@ -1198,7 +1353,13 @@ export class ComplianceService {
         const pendingVehicles = await tx.vehicle.findMany({
           where: {
             companyId: complianceCase.companyId,
-            status: VehicleStatus.PENDING_REVIEW,
+            OR: [
+              { status: VehicleStatus.PENDING_REVIEW },
+              {
+                status: VehicleStatus.MAINTENANCE,
+                maintenanceCause: VehicleMaintenanceCause.RWC_EXPIRED,
+              },
+            ],
           },
           select: { id: true },
         });
@@ -1214,9 +1375,22 @@ export class ComplianceService {
             where: {
               id: { in: readyVehicleIds },
               companyId: complianceCase.companyId,
-              status: VehicleStatus.PENDING_REVIEW,
+              OR: [
+                { status: VehicleStatus.PENDING_REVIEW },
+                {
+                  status: VehicleStatus.MAINTENANCE,
+                  maintenanceCause: VehicleMaintenanceCause.RWC_EXPIRED,
+                },
+              ],
             },
-            data: { status: VehicleStatus.ACTIVE },
+            data: {
+              status: VehicleStatus.ACTIVE,
+              maintenanceCause: null,
+              maintenanceStartedAt: null,
+              disabledAt: null,
+              disabledReason: null,
+              disabledNote: null,
+            },
           });
         }
       } else {

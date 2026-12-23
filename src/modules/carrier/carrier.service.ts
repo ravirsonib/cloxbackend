@@ -964,11 +964,22 @@ export class CarrierService {
     homeRegionId: string | null;
     legalName?: string | null;
   }) {
-    if (company.status !== CompanyStatus.BID_ELIGIBLE) return;
+    if (
+      company.status !== CompanyStatus.BID_ELIGIBLE &&
+      company.status !== CompanyStatus.ACTIVE
+    ) {
+      return;
+    }
     const orphanRows = await this.prisma.complianceDocument.findMany({
       where: {
         companyId: company.id,
-        docType: ComplianceDocType.RWC,
+        docType: {
+          in: [
+            ComplianceDocType.RWC,
+            ComplianceDocType.DG_LICENCE,
+            ComplianceDocType.VEHICLE_REGO,
+          ],
+        },
         vehicleId: { not: null },
         caseId: null,
         status: {
@@ -1643,22 +1654,31 @@ export class CarrierService {
       throw new BadRequestException('Retired vehicles cannot be edited');
     }
 
-    if (this.capacityFieldsChanged(vehicle, input)) {
-      await this.assertCapacityEditable(company.id, vehicleId);
-    }
-
     const vehicleClass = input.vehicleClass.toUpperCase();
     const combinationConfig = toCombinationConfig(vehicleClass, input.combinationConfig ?? null);
     const registration = input.registration.toUpperCase();
+    const existingVehicleClass = (vehicle.vehicleClass ?? '').toUpperCase();
+    const existingRegistration = (vehicle.registration ?? '').toUpperCase();
+    const existingCombinationConfig = existingVehicleClass
+      ? toCombinationConfig(existingVehicleClass, vehicle.combinationConfig ?? null)
+      : (vehicle.combinationConfig ?? null);
     // Critical compliance fields changed on an ACTIVE vehicle must trigger re-review (QA-CMP-03).
     const criticalSpecsChanged =
-      vehicle.registration !== registration ||
-      vehicle.vehicleClass !== vehicleClass ||
-      (vehicle.combinationConfig ?? null) !== (combinationConfig ?? null) ||
+      existingRegistration !== registration ||
+      existingVehicleClass !== vehicleClass ||
+      existingCombinationConfig !== combinationConfig ||
       (vehicle.trailerBodyType ?? null) !== (input.trailerBodyType ?? null) ||
       Boolean(vehicle.hasMezzanineFloor) !== Boolean(input.hasMezzanineFloor) ||
       vehicle.gvmKg !== input.gvmKg ||
       (vehicle.gcmKg ?? null) !== (input.gcmKg ?? null);
+
+    // Block mutating critical specs (which would demote ACTIVE -> PENDING_REVIEW) while
+    // the vehicle is assigned to an active LOCKED trip — otherwise the driver is locked out
+    // with VEHICLE_NOT_ACTIVE mid-dispatch. Document uploads still work directly.
+    if (criticalSpecsChanged || this.capacityFieldsChanged(vehicle, input)) {
+      await this.assertCapacityEditable(company.id, vehicleId);
+    }
+
     const nextVehicleStatus =
       vehicle.status === VehicleStatus.ACTIVE && criticalSpecsChanged
         ? VehicleStatus.PENDING_REVIEW
@@ -1685,6 +1705,76 @@ export class CarrierService {
       registration,
       input.units,
     );
+
+    // If a spec edit moved an ACTIVE vehicle to PENDING_REVIEW, ensure an OPEN
+    // CARRIER_FLEET_RWC case exists with its latest RWC docs attached so Ops can
+    // immediately review and re-activate the vehicle without it getting stranded.
+    if (
+      nextVehicleStatus === VehicleStatus.PENDING_REVIEW &&
+      vehicle.status !== VehicleStatus.PENDING_REVIEW &&
+      (company.status === CompanyStatus.BID_ELIGIBLE ||
+        company.status === CompanyStatus.ACTIVE) &&
+      typeof this.prisma.complianceCase?.findFirst === 'function'
+    ) {
+      let fleetCase = await this.prisma.complianceCase.findFirst({
+        where: {
+          companyId: company.id,
+          caseType: ComplianceCaseType.CARRIER_FLEET_RWC,
+          status: {
+            in: [
+              ComplianceCaseStatus.OPEN,
+              ComplianceCaseStatus.INFO_REQUESTED,
+              ComplianceCaseStatus.ESCALATED,
+            ],
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (!fleetCase) {
+        fleetCase = await this.prisma.complianceCase.create({
+          data: {
+            companyId: company.id,
+            caseType: ComplianceCaseType.CARRIER_FLEET_RWC,
+            status: ComplianceCaseStatus.OPEN,
+            regionId: company.homeRegionId,
+          },
+        });
+      } else if (fleetCase.status === ComplianceCaseStatus.INFO_REQUESTED) {
+        fleetCase = await this.prisma.complianceCase.update({
+          where: { id: fleetCase.id },
+          data: { status: ComplianceCaseStatus.OPEN, decisionNote: null },
+        });
+      }
+      if (typeof this.prisma.complianceDocument?.findMany === 'function') {
+        const latestRwcs = await this.prisma.complianceDocument.findMany({
+          where: {
+            companyId: company.id,
+            vehicleId,
+            docType: ComplianceDocType.RWC,
+            status: { not: ComplianceDocStatus.EXPIRED },
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, vehicleUnitId: true },
+        });
+        const seenUnits = new Set<string>();
+        const toReviewIds: string[] = [];
+        for (const doc of latestRwcs) {
+          const key = doc.vehicleUnitId ?? '__vehicle__';
+          if (seenUnits.has(key)) continue;
+          seenUnits.add(key);
+          toReviewIds.push(doc.id);
+        }
+        if (toReviewIds.length > 0) {
+          await this.prisma.complianceDocument.updateMany({
+            where: { id: { in: toReviewIds } },
+            data: {
+              caseId: fleetCase.id,
+              status: ComplianceDocStatus.UNDER_REVIEW,
+            },
+          });
+        }
+      }
+    }
 
     await this.audit.recordPlatform({
       action: AuditAction.CARRIER_VEHICLE_UPDATED,
