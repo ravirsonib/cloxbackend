@@ -463,9 +463,15 @@ export class NotificationsService {
                 </tr>
                 <tr>
                   <td align="center" style="padding-top:14px;">
-                    <p class="hero-tagline" style="margin:0;font-family:Arial,Helvetica,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11px;font-weight:800;color:#FFFFFF;letter-spacing:1.5px;text-transform:uppercase;line-height:16px;text-shadow:0 2px 8px rgba(0, 0, 0, 0.95), 0 4px 16px rgba(0, 0, 0, 0.95);">
-                      AUSTRALIA'S DIGITAL FULL-LOAD FREIGHT MARKETPLACE
-                    </p>
+                    <table role="presentation" border="0" cellpadding="0" cellspacing="0" align="center" style="margin:0 auto;">
+                      <tr>
+                        <td align="center" bgcolor="#0A1F3C" style="background-color:#0A1F3C;border-radius:4px;padding:6px 14px;">
+                          <p class="hero-tagline" style="margin:0;font-family:Arial,Helvetica,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11px;font-weight:800;color:#FFFFFF;letter-spacing:1.5px;text-transform:uppercase;line-height:16px;">
+                            AUSTRALIA'S DIGITAL FULL-LOAD FREIGHT MARKETPLACE
+                          </p>
+                        </td>
+                      </tr>
+                    </table>
                   </td>
                 </tr>
               </table>
