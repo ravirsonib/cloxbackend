@@ -418,8 +418,9 @@ export class NotificationsService {
     a { color: #FF4B0B; }
     @media screen and (max-width: 620px) {
       .email-container { width: 100% !important; max-width: 100% !important; border-left: 0 !important; border-right: 0 !important; border-radius: 0 !important; }
-      .hero-bg { padding: 36px 15px 34px 15px !important; }
+      .hero-bg { padding: 26px 15px 76px 15px !important; }
       .hero-logo { width: 175px !important; }
+      .tagline-bar { padding: 9px 14px !important; }
       .hero-tagline { font-size: 10px !important; letter-spacing: 1px !important; line-height: 14px !important; }
       .content-padding { padding: 32px 20px !important; }
       .footer-padding { padding: 28px 18px !important; }
@@ -427,8 +428,9 @@ export class NotificationsService {
       .mobile-btn { display: block !important; width: 100% !important; text-align: center !important; }
     }
     @media screen and (max-width: 400px) {
-      .hero-bg { padding: 28px 12px 26px 12px !important; }
+      .hero-bg { padding: 20px 12px 60px 12px !important; }
       .hero-logo { width: 150px !important; }
+      .tagline-bar { padding: 8px 10px !important; }
       .hero-tagline { font-size: 9px !important; letter-spacing: 0.8px !important; }
     }
   </style>
@@ -447,11 +449,11 @@ export class NotificationsService {
         <table role="presentation" class="email-container" width="600" border="0" cellpadding="0" cellspacing="0" bgcolor="#FFFFFF" style="width:100%;max-width:600px;background-color:#FFFFFF;border:1px solid #E4E7EC;border-radius:8px;overflow:hidden;margin:0 auto;">
 
           <tr>
-            <td class="hero-bg" align="center" valign="middle" background="${christmasBg}" bgcolor="#101828" style="background-image:url('${christmasBg}');background-repeat:no-repeat;background-position:center top;background-size:cover;background-color:#101828;text-align:center;border-bottom:3px solid #FF4B0B;padding:46px 20px 44px 20px;">
+            <td class="hero-bg" align="center" valign="top" background="${christmasBg}" bgcolor="#0A1F3C" style="background-image:url('${christmasBg}');background-repeat:no-repeat;background-position:center top;background-size:cover;background-color:#0A1F3C;text-align:center;padding:34px 20px 104px 20px;">
               <!--[if gte mso 9]>
-              <v:rect xmlns:v="urn:schemas-microsoft-com:vml" fill="true" stroke="false" style="width:600px;height:205px;">
-                <v:fill type="frame" src="${christmasBg}" color="#101828" />
-                <v:textbox inset="0,40px,0,0">
+              <v:rect xmlns:v="urn:schemas-microsoft-com:vml" fill="true" stroke="false" style="width:600px;height:200px;">
+                <v:fill type="frame" src="${christmasBg}" color="#0A1F3C" />
+                <v:textbox inset="0,34px,0,0">
               <![endif]-->
               <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:0 auto;max-width:520px;">
                 <tr>
@@ -461,24 +463,19 @@ export class NotificationsService {
                     </a>
                   </td>
                 </tr>
-                <tr>
-                  <td align="center" style="padding-top:14px;">
-                    <table role="presentation" border="0" cellpadding="0" cellspacing="0" align="center" style="margin:0 auto;">
-                      <tr>
-                        <td align="center" bgcolor="#0A1F3C" style="background-color:#0A1F3C;border-radius:4px;padding:6px 14px;">
-                          <p class="hero-tagline" style="margin:0;font-family:Arial,Helvetica,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11px;font-weight:800;color:#FFFFFF;letter-spacing:1.5px;text-transform:uppercase;line-height:16px;">
-                            AUSTRALIA'S DIGITAL FULL-LOAD FREIGHT MARKETPLACE
-                          </p>
-                        </td>
-                      </tr>
-                    </table>
-                  </td>
-                </tr>
               </table>
               <!--[if gte mso 9]>
                 </v:textbox>
               </v:rect>
               <![endif]-->
+            </td>
+          </tr>
+
+          <tr>
+            <td class="tagline-bar" align="center" bgcolor="#0A1F3C" style="background-color:#0A1F3C;background:#0A1F3C;padding:10px 20px;text-align:center;border-bottom:3px solid #FF4B0B;">
+              <p class="hero-tagline" style="margin:0;font-family:Arial,Helvetica,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11px;font-weight:800;color:#FFFFFF;letter-spacing:1.5px;text-transform:uppercase;line-height:16px;">
+                AUSTRALIA'S DIGITAL FULL-LOAD FREIGHT MARKETPLACE
+              </p>
             </td>
           </tr>
 
