@@ -767,11 +767,24 @@ export class TripsService {
     const pendingSurcharges = this.hasPendingPaymentSurcharge(trip.surcharges);
     const massOk = trip.massCheckOk && !pendingMass;
     const complianceOk = opts?.complianceOk ?? true;
+    const hasSiteInduction = Boolean(
+      trip.job?.requiresSiteInduction ||
+        trip.job?.siteInductionUrl ||
+        (trip.job?.stops ?? []).some((s) => Boolean(s.siteInductionUrl)),
+    );
+    const inductionOk = !hasSiteInduction || Boolean(trip.driverInductionConfirmedAt);
+    const inductionStatus = computeInductionStatus({
+      hasSiteInduction,
+      confirmedAt: trip.driverInductionConfirmedAt,
+      deadlineAt: trip.inductionDeadlineAt,
+    });
     const gates = {
       paid: isAssignmentPaidAndConfirmed(trip.assignment?.status),
       safetyOk: Boolean(trip.safetyPassedAt) && !trip.safetyFailedAt,
       massOk,
       complianceOk,
+      inductionRequired: hasSiteInduction,
+      inductionOk,
       canStart:
         trip.assignment?.status === AssignmentStatus.LOCKED &&
         Boolean(trip.safetyPassedAt) &&
@@ -779,6 +792,7 @@ export class TripsService {
         massOk &&
         !pendingMass &&
         complianceOk &&
+        inductionOk &&
         !trip.startedAt,
       /** POD capture/finalize only when no PENDING_PAYMENT surcharges remain. */
       canFinalizePod: !pendingSurcharges,
@@ -797,15 +811,19 @@ export class TripsService {
       driverInductionReference: trip.driverInductionReference ?? null,
       driverInductionPreviouslyCompleted: Boolean(trip.driverInductionPreviouslyCompleted),
       inductionDeadlineAt: trip.inductionDeadlineAt ?? null,
-      inductionStatus: computeInductionStatus({
-        hasSiteInduction: Boolean(
-          trip.job?.requiresSiteInduction ||
-            trip.job?.siteInductionUrl ||
-            (trip.job?.stops ?? []).some((s) => Boolean(s.siteInductionUrl)),
-        ),
-        confirmedAt: trip.driverInductionConfirmedAt,
-        deadlineAt: trip.inductionDeadlineAt,
-      }),
+      inductionStatus,
+      induction: hasSiteInduction
+        ? {
+            required: true,
+            url: trip.job?.siteInductionUrl ?? null,
+            notes: trip.job?.siteInductionNotes ?? null,
+            status: inductionStatus,
+            deadlineAt: trip.inductionDeadlineAt ?? null,
+            confirmedAt: trip.driverInductionConfirmedAt ?? null,
+            reference: trip.driverInductionReference ?? null,
+            previouslyCompleted: Boolean(trip.driverInductionPreviouslyCompleted),
+          }
+        : null,
       declaredMassKg: trip.declaredMassKg,
       actualMassKg: trip.actualMassKg,
       massCheckOk: trip.massCheckOk,
@@ -1753,10 +1771,17 @@ export class TripsService {
         code: 'TRIP_BLOCKED_STATUS',
       });
     }
-    if (
-      (trip.job as { requiresSiteInduction?: boolean }).requiresSiteInduction &&
-      !trip.driverInductionConfirmedAt
-    ) {
+    const jobInductionMeta = trip.job as {
+      requiresSiteInduction?: boolean;
+      siteInductionUrl?: string | null;
+      stops?: Array<{ siteInductionUrl?: string | null }>;
+    };
+    const tripRequiresInduction = Boolean(
+      jobInductionMeta.requiresSiteInduction ||
+        jobInductionMeta.siteInductionUrl ||
+        (jobInductionMeta.stops ?? []).some((s) => Boolean(s.siteInductionUrl)),
+    );
+    if (tripRequiresInduction && !trip.driverInductionConfirmedAt) {
       throw new ForbiddenException({
         message: 'Mandatory site induction must be confirmed before starting this trip',
         code: 'SITE_INDUCTION_REQUIRED',

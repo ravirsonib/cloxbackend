@@ -2393,6 +2393,22 @@ export class CarrierService {
     }
 
     if (!options?.allowExceptionResolution) {
+      // AUS Chain-of-Responsibility guardrail: direct carrier crew swaps are only permitted
+      // before the driver arrives at pickup (PENDING_GATES / EN_ROUTE_PICKUP). Once the driver
+      // is AT_PICKUP, IN_TRANSIT, or AT_DROPOFF, cargo custody requires a formal Trip Exception
+      // with Sender approval for handover/replacement.
+      if (
+        assignment.trip.status === TripStatus.AT_PICKUP ||
+        assignment.trip.status === TripStatus.IN_TRANSIT ||
+        assignment.trip.status === TripStatus.AT_DROPOFF
+      ) {
+        throw new BadRequestException({
+          message:
+            'Driver has already arrived at pickup/drop-off or is in transit — open a Trip Exception so the sender can approve a handover or replacement.',
+          code: 'REASSIGN_REQUIRES_EXCEPTION',
+          tripStatus: assignment.trip.status,
+        });
+      }
       const openException = await this.prisma.tripException.findFirst({
         where: {
           assignmentId,
@@ -2523,16 +2539,23 @@ export class CarrierService {
       if (driverChanged && assignment.trip) {
         // Phase 2: check whether the replacement driver already has a valid saved induction for this site
         let replacementInduction: { completedAt: Date; reference: string | null } | null = null;
-        const jobInduction = await tx.job.findUnique({
-          where: { id: assignment.jobId },
-          select: {
-            title: true,
-            siteInductionUrl: true,
-            siteInductionDeadlineHours: true,
-            pickupAt: true,
-          },
-        });
-        if (jobInduction?.siteInductionUrl && input.driverId) {
+        const jobInduction =
+          typeof tx.job?.findUnique === 'function'
+            ? await tx.job.findUnique({
+                where: { id: assignment.jobId },
+                select: {
+                  title: true,
+                  siteInductionUrl: true,
+                  siteInductionDeadlineHours: true,
+                  pickupAt: true,
+                },
+              })
+            : null;
+        if (
+          jobInduction?.siteInductionUrl &&
+          input.driverId &&
+          typeof tx.driverSiteInduction?.findUnique === 'function'
+        ) {
           const rec = await tx.driverSiteInduction.findUnique({
             where: {
               driverId_inductionUrlNormalized: {
@@ -2559,14 +2582,16 @@ export class CarrierService {
             deadlineAt: nextDeadline ?? null,
           };
         }
-        await tx.tripStopProgress.updateMany({
-          where: { tripId: assignment.trip.id },
-          data: {
-            driverInductionConfirmedAt: null,
-            driverInductionReference: null,
-            driverInductionPreviouslyCompleted: false,
-          },
-        });
+        if (typeof tx.tripStopProgress?.updateMany === 'function') {
+          await tx.tripStopProgress.updateMany({
+            where: { tripId: assignment.trip.id },
+            data: {
+              driverInductionConfirmedAt: null,
+              driverInductionReference: null,
+              driverInductionPreviouslyCompleted: false,
+            },
+          });
+        }
         await tx.trip.update({
           where: { id: assignment.trip.id },
           data: {

@@ -2707,22 +2707,23 @@ export class PaymentsService {
       : 70;
 
     return rows.map((a) => {
-      const tripActive =
+      const tripPreArrival =
         !!a.trip &&
-        a.trip.status !== TripStatus.COMPLETED &&
-        a.trip.status !== TripStatus.CANCELLED;
+        (a.trip.status === TripStatus.PENDING_GATES ||
+          a.trip.status === TripStatus.EN_ROUTE_PICKUP);
       const openTripException = a.tripExceptions?.[0] ?? null;
       const amountIncGstCents = a.proposal.amountIncGstCents;
+      const hasSiteInduction = Boolean(a.job.requiresSiteInduction || a.job.siteInductionUrl);
       const inductionDeadlineAt =
         a.trip?.inductionDeadlineAt ??
-        (a.job.requiresSiteInduction || a.job.siteInductionUrl
+        (hasSiteInduction
           ? computeInductionDeadlineAt({
               pickupAt: a.job.pickupAt,
               deadlineHours: a.job.siteInductionDeadlineHours,
             })
           : null);
       const inductionStatus = computeInductionStatus({
-        hasSiteInduction: Boolean(a.job.requiresSiteInduction || a.job.siteInductionUrl),
+        hasSiteInduction,
         confirmedAt: a.trip?.driverInductionConfirmedAt,
         deadlineAt: inductionDeadlineAt,
       });
@@ -2737,9 +2738,9 @@ export class PaymentsService {
         trip: a.trip
           ? { id: a.trip.id, status: a.trip.status }
           : null,
-        induction: a.job.siteInductionUrl
+        induction: hasSiteInduction
           ? {
-              url: a.job.siteInductionUrl,
+              url: a.job.siteInductionUrl ?? null,
               notes: a.job.siteInductionNotes ?? null,
               mode: a.job.siteInductionMode ?? 'REQUIRED_AFTER_AWARD',
               deadlineAt: inductionDeadlineAt,
@@ -2755,9 +2756,9 @@ export class PaymentsService {
         carrierPercent,
         etaMinutes: a.proposal.etaMinutes,
         tripBlockedUntilPaid: isAssignmentPendingPayment(a.status),
-        /** Direct assign-board reassign; blocked while a trip exception needs Exceptions → sender approve. */
+        /** Direct assign-board reassign: only before arrival at pickup and without an open exception. */
         canReassign:
-          a.status === AssignmentStatus.LOCKED && tripActive && !openTripException,
+          a.status === AssignmentStatus.LOCKED && tripPreArrival && !openTripException,
         openTripExceptionId: openTripException?.id ?? null,
         openTripExceptionStatus: openTripException?.status ?? null,
         openTripExceptionKind: openTripException?.kind ?? null,

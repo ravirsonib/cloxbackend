@@ -159,7 +159,7 @@ describe('TripsService.confirmTripInduction reference rules', () => {
     });
     const { svc, prisma } = makeService(gateTrip);
 
-    await svc.confirmTripInduction(principal, 'trip-1', {
+    const res = await svc.confirmTripInduction(principal, 'trip-1', {
       inductionReference: null,
     });
     expect(prisma.trip.update).toHaveBeenCalledWith(
@@ -170,5 +170,46 @@ describe('TripsService.confirmTripInduction reference rules', () => {
         }),
       }),
     );
+    expect(res.gates.inductionRequired).toBe(true);
+    expect(res.gates.inductionOk).toBe(true);
+    expect(res.induction).toMatchObject({
+      required: true,
+      url: null,
+      status: 'COMPLETED',
+    });
+  });
+
+  it('sets gates.canStart=false and gates.inductionOk=false when induction is required and unconfirmed', async () => {
+    const unconfirmedTrip = makeTrip({
+      safetyPassedAt: new Date(),
+      safetyFailedAt: null,
+      massCheckOk: true,
+      startedAt: null,
+      driverInductionConfirmedAt: null,
+      assignment: {
+        status: 'LOCKED',
+        driverId: 'drv-1',
+        vehicleId: null,
+        carrierCompany: { id: 'co-c', legalName: 'Carrier', email: 'c@example.com' },
+      },
+    });
+    const { svc, prisma } = makeService(unconfirmedTrip);
+    (prisma.trip as Record<string, unknown>).findMany = jest
+      .fn()
+      .mockResolvedValue([unconfirmedTrip]);
+    (prisma as Record<string, unknown>).complianceDocument = {
+      findFirst: jest.fn().mockResolvedValue({ id: 'doc-1' }),
+    };
+
+    const rows = await svc.listDriverTrips(principal);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].gates.inductionRequired).toBe(true);
+    expect(rows[0].gates.inductionOk).toBe(false);
+    expect(rows[0].gates.canStart).toBe(false);
+    expect(rows[0].induction).toMatchObject({
+      required: true,
+      url: 'https://portal.rapidglobal.com/induct/123',
+      status: 'NOT_STARTED',
+    });
   });
 });

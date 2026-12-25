@@ -464,4 +464,44 @@ describe('CarrierService.reassignAssignment', () => {
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
+
+  it.each([TripStatus.AT_PICKUP, TripStatus.IN_TRANSIT, TripStatus.AT_DROPOFF])(
+    'blocks direct reassign once trip is %s (requires Trip Exception)',
+    async (status) => {
+      const prisma = {
+        isConnected: () => true,
+        user: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'user-carrier',
+            company: {
+              id: 'co-c',
+              type: 'CARRIER',
+              status: CompanyStatus.BID_ELIGIBLE,
+            },
+          }),
+        },
+        assignment: {
+          findFirst: jest.fn().mockResolvedValue({
+            ...lockedAssignment,
+            trip: { id: 'trip-1', status },
+          }),
+        },
+      };
+
+      try {
+        await makeService(prisma).reassignAssignment(carrier, 'asg-1', {
+          vehicleId: '11111111-1111-1111-1111-111111111111',
+          driverId: '22222222-2222-2222-2222-222222222222',
+          reason: 'Crew swap on route',
+        });
+        fail('expected BadRequestException');
+      } catch (err) {
+        expect(err).toBeInstanceOf(BadRequestException);
+        expect((err as BadRequestException).getResponse()).toMatchObject({
+          code: 'REASSIGN_REQUIRES_EXCEPTION',
+          tripStatus: status,
+        });
+      }
+    },
+  );
 });

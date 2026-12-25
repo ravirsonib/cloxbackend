@@ -36,6 +36,8 @@ import {
   buildSenderSiteKey,
   computeInductionDeadlineAt,
   computeInductionStatus,
+  isDriverInductionValidForPickup,
+  normalizeInductionUrl,
 } from '../trips/induction-status.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
@@ -1724,8 +1726,16 @@ export class JobsService {
         stops: { orderBy: { sequence: 'asc' } },
         assignment: {
           include: {
-            driver: { select: { userId: true } },
-            trip: { select: { id: true, status: true } },
+            driver: { select: { id: true, userId: true } },
+            trip: {
+              select: {
+                id: true,
+                status: true,
+                startedAt: true,
+                driverInductionConfirmedAt: true,
+                inductionDeadlineAt: true,
+              },
+            },
           },
         },
       },
@@ -1767,6 +1777,72 @@ export class JobsService {
                 : {}),
               ...(st.siteInductionNotes !== undefined
                 ? { siteInductionNotes: st.siteInductionNotes?.trim() || null }
+                : {}),
+            },
+          });
+        }
+      }
+
+      // Sync existing Trip induction deadline & saved DriverSiteInduction auto-completion
+      // whenever the sender adds/updates an induction URL after award.
+      const existingTrip = job.assignment?.trip ?? null;
+      const effectiveUrl =
+        input.siteInductionUrl !== undefined ? input.siteInductionUrl : job.siteInductionUrl;
+      const hasAnyStopUrl = Boolean(
+        input.stopInductions?.some((s) => Boolean(s.siteInductionUrl)) ||
+          job.stops.some((s) => Boolean(s.siteInductionUrl)),
+      );
+      if (existingTrip && !existingTrip.driverInductionConfirmedAt && (effectiveUrl || hasAnyStopUrl)) {
+        let savedDriverInduction: { completedAt: Date; reference: string | null } | null = null;
+        if (effectiveUrl && job.assignment?.driver?.id && tx.driverSiteInduction?.findUnique) {
+          const rec = await tx.driverSiteInduction.findUnique({
+            where: {
+              driverId_inductionUrlNormalized: {
+                driverId: job.assignment.driver.id,
+                inductionUrlNormalized: normalizeInductionUrl(effectiveUrl),
+              },
+            },
+            select: { completedAt: true, reference: true, expiresAt: true },
+          });
+          if (rec && isDriverInductionValidForPickup(rec.expiresAt, job.pickupAt)) {
+            savedDriverInduction = { completedAt: rec.completedAt, reference: rec.reference };
+          }
+        }
+        const now = new Date();
+        const needsFreshDeadline =
+          !existingTrip.startedAt &&
+          (!existingTrip.inductionDeadlineAt ||
+            existingTrip.inductionDeadlineAt.getTime() <= now.getTime());
+        const nextDeadline = needsFreshDeadline
+          ? computeInductionDeadlineAt({
+              pickupAt: job.pickupAt,
+              deadlineHours: job.siteInductionDeadlineHours,
+              now,
+            })
+          : undefined;
+        // If pickup itself has already passed when link is finally shared pre-start, grant a 2-hour grace window
+        // so the sender & driver do not immediately see "Overdue" the moment the link is sent.
+        const adjustedDeadline =
+          nextDeadline && nextDeadline.getTime() <= now.getTime()
+            ? new Date(now.getTime() + 2 * 60 * 60 * 1000)
+            : nextDeadline;
+
+        if (savedDriverInduction || adjustedDeadline) {
+          await tx.trip.update({
+            where: { id: existingTrip.id },
+            data: {
+              ...(savedDriverInduction
+                ? {
+                    driverInductionConfirmedAt: savedDriverInduction.completedAt,
+                    driverInductionReference: savedDriverInduction.reference,
+                    driverInductionPreviouslyCompleted: true,
+                  }
+                : {}),
+              ...(adjustedDeadline
+                ? {
+                    inductionDeadlineAt: adjustedDeadline,
+                    inductionOverdueAlertedAt: null,
+                  }
                 : {}),
             },
           });
