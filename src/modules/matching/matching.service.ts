@@ -1810,6 +1810,16 @@ export class MatchingService {
             trip: { status: { notIn: [TripStatus.COMPLETED, TripStatus.CANCELLED] } },
           },
         });
+        const openBidCount =
+          typeof this.prisma.proposal?.count === 'function'
+            ? await this.prisma.proposal.count({
+                where: {
+                  vehicleId: v.id,
+                  status: ProposalStatus.SUBMITTED,
+                  job: { status: { in: [JobStatus.PUBLISHED, JobStatus.BIDDING] } },
+                },
+              })
+            : 0;
         const completedRecent = await this.prisma.assignment.count({
           where: {
             vehicleId: v.id,
@@ -1817,9 +1827,14 @@ export class MatchingService {
             updatedAt: { gte: windowStart },
           },
         });
-        const idleScore = busyCount > 0 ? 0 : 100 - Math.min(90, completedRecent * 5);
-        const costRate = v.costProfileRate != null ? Number(v.costProfileRate) : Number.POSITIVE_INFINITY;
-        const profitScore = Number.isFinite(costRate) ? 1000 / (1 + costRate) : 0;
+        const isBusy = busyCount > 0 || openBidCount > 0;
+        const idleScore = isBusy ? 0 : 100 - Math.min(90, completedRecent * 5);
+        const costRate =
+          v.costProfileRate != null && Number(v.costProfileRate) > 0
+            ? Number(v.costProfileRate)
+            : Number.POSITIVE_INFINITY;
+        const hasCostProfile = Number.isFinite(costRate);
+        const profitScore = hasCostProfile ? 1000 / (1 + costRate) : 0;
 
         return {
           vehicleId: v.id,
@@ -1831,10 +1846,12 @@ export class MatchingService {
           undersized,
           trailerMismatch,
           mezzanineMissing,
+          classRank,
           classDelta,
           idleScore,
+          hasCostProfile,
           profitScore,
-          busy: busyCount > 0,
+          busy: isBusy,
         };
       }),
     );
@@ -1842,9 +1859,37 @@ export class MatchingService {
     const eligible = suggestions.filter(
       (s) => !s.undersized && !s.busy && !s.trailerMismatch && !s.mezzanineMissing,
     );
-    const closest = [...eligible].sort((a, b) => a.classDelta - b.classDelta)[0] ?? null;
-    const leastIdle = [...eligible].sort((a, b) => b.idleScore - a.idleScore)[0] ?? null;
-    const mostProfitable = [...eligible].sort((a, b) => b.profitScore - a.profitScore)[0] ?? null;
+
+    // Never recommend heavy multi-combination rigs (B-Double / Road Train) for a lighter job
+    // (e.g. 5,000 kg Rigid job) when right-sized single-unit / Semi vehicles are available.
+    const HEAVY_MULTI_COMBINATION_CLASSES = new Set(['BDOUBLE', 'ROAD_TRAIN']);
+    const jobRequiresHeavyCombination = Boolean(
+      job.minVehicleClass &&
+        HEAVY_MULTI_COMBINATION_CLASSES.has(job.minVehicleClass.toUpperCase()),
+    );
+    const nonHeavyEligible = jobRequiresHeavyCombination
+      ? eligible
+      : eligible.filter(
+          (s) => !HEAVY_MULTI_COMBINATION_CLASSES.has((s.vehicleClass ?? '').toUpperCase()),
+        );
+    const candidatePool = nonHeavyEligible.length > 0 ? nonHeavyEligible : eligible;
+    const minDelta =
+      candidatePool.length > 0 ? Math.min(...candidatePool.map((s) => s.classDelta)) : 0;
+    const rightSizedPool = candidatePool.filter((s) => s.classDelta <= minDelta + 4);
+    const suggestionPool = rightSizedPool.length > 0 ? rightSizedPool : candidatePool;
+
+    const closest =
+      [...candidatePool].sort(
+        (a, b) => a.classDelta - b.classDelta || b.idleScore - a.idleScore,
+      )[0] ?? null;
+    const leastIdle =
+      [...suggestionPool].sort(
+        (a, b) => b.idleScore - a.idleScore || a.classDelta - b.classDelta,
+      )[0] ?? null;
+    const mostProfitable =
+      [...suggestionPool]
+        .filter((s) => s.hasCostProfile)
+        .sort((a, b) => b.profitScore - a.profitScore || a.classDelta - b.classDelta)[0] ?? null;
 
     return {
       jobId: job.id,

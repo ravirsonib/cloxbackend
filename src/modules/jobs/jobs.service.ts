@@ -681,15 +681,30 @@ export class JobsService {
   async seedDefaultVehicleClasses(): Promise<void> {
     try {
       const existing = await this.prisma.vehicleClassConfig.findMany({
-        select: { code: true },
+        select: { code: true, maxHeightCm: true },
       });
-      const have = new Set(existing.map((r) => r.code));
+      const byCode = new Map(existing.map((r) => [r.code, r]));
       for (const c of DEFAULT_VEHICLE_CLASSES) {
-        if (have.has(c.code)) continue;
-        // Create missing catalog rows only; do not clobber Ops edits on existing rows.
-        await this.prisma.vehicleClassConfig.create({
-          data: vehicleClassConfigWriteData(c),
-        });
+        const hit = byCode.get(c.code);
+        if (!hit) {
+          // Create missing catalog rows only; do not clobber Ops edits on existing rows.
+          await this.prisma.vehicleClassConfig.create({
+            data: vehicleClassConfigWriteData(c),
+          });
+          continue;
+        }
+        // One-time safe heal for legacy seeded cargo-bay height mismatch
+        // (BDOUBLE/ROAD_TRAIN previously seeded with 430 cm total ground height while SEMI was 270 cm,
+        // causing tall 5t loads / high-cube containers to skip Semi and recommend B-Double).
+        const isLegacyHeightBug =
+          (c.code === 'SEMI' && hit.maxHeightCm === 270) ||
+          ((c.code === 'BDOUBLE' || c.code === 'ROAD_TRAIN') && hit.maxHeightCm === 430);
+        if (isLegacyHeightBug) {
+          await this.prisma.vehicleClassConfig.update({
+            where: { code: c.code },
+            data: { maxHeightCm: c.maxHeightCm },
+          });
+        }
       }
     } catch {
       // Non-fatal if table not yet migrated during isolated unit tests

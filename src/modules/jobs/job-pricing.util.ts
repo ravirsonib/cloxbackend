@@ -287,7 +287,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     maxChargeableWeightKg: 24000,
     maxLengthCm: 1360,
     maxWidthCm: 250,
-    maxHeightCm: 270,
+    maxHeightCm: 300,
     minLicenceClass: 'HC',
     suggestedGvmKg: 42500,
     suggestedTareKg: 15000,
@@ -301,7 +301,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     maxChargeableWeightKg: 28000,
     maxLengthCm: 1220,
     maxWidthCm: 250,
-    maxHeightCm: 290,
+    maxHeightCm: 300,
     minLicenceClass: 'HC',
     suggestedGvmKg: 45000,
     suggestedTareKg: 16000,
@@ -315,7 +315,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     maxChargeableWeightKg: 38000,
     maxLengthCm: 2000,
     maxWidthCm: 250,
-    maxHeightCm: 430,
+    maxHeightCm: 300,
     minLicenceClass: 'MC',
     suggestedGvmKg: 62500,
     suggestedTareKg: 20000,
@@ -329,7 +329,7 @@ export const DEFAULT_VEHICLE_CLASSES: VehicleClassSpec[] = [
     maxChargeableWeightKg: 120000,
     maxLengthCm: 3500,
     maxWidthCm: 250,
-    maxHeightCm: 430,
+    maxHeightCm: 300,
     minLicenceClass: 'MC',
     suggestedGvmKg: 140000,
     suggestedTareKg: 40000,
@@ -581,6 +581,30 @@ export function recommendVehicleClass(
   for (const cls of pool) {
     if (vehicleClassFitsCargo(cls, chargeableKg, dims)) {
       return cls.code;
+    }
+  }
+
+  // If cargo exceeds the maximum width or height of EVERY standard class in the pool
+  // (e.g. >250 cm wide or >300 cm tall over-dimension freight on a 5,000 kg load),
+  // match by weight + length on open-deck/oversize-capable classes (FLATBED/CRANE/SEMI)
+  // rather than blindly jumping to BDOUBLE / ROAD_TRAIN.
+  const l = dims?.lengthCm ?? 0;
+  const w = dims?.widthCm ?? 0;
+  const h = dims?.heightCm ?? 0;
+  const maxPoolWidth = Math.max(...pool.map((c) => c.maxWidthCm));
+  const maxPoolHeight = Math.max(...pool.map((c) => c.maxHeightCm));
+  const exceedsAllStandardWidthsOrHeights =
+    (w > 0 && w > maxPoolWidth) || (h > 0 && h > maxPoolHeight);
+
+  if (exceedsAllStandardWidthsOrHeights) {
+    const oversizePool = pool.filter((c) => OVERSIZE_CAPABLE_CLASSES.has(c.code.toUpperCase()));
+    const searchPool = oversizePool.length > 0 ? oversizePool : pool;
+    for (const cls of searchPool) {
+      const weightOk = chargeableKg <= cls.maxChargeableWeightKg;
+      const lengthOk = l <= 0 || l <= cls.maxLengthCm;
+      if (weightOk && lengthOk) {
+        return cls.code;
+      }
     }
   }
 
