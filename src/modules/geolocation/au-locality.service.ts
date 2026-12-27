@@ -31,6 +31,52 @@ const STATE_CAPITAL_COORDS: Record<string, { suburb: string; postcode: string; l
   NT: { suburb: 'Darwin City', postcode: '0800', lat: -12.4634, lng: 130.8456 },
 };
 
+const STATE_CAPITAL_ALIASES: Record<string, { suburbs: string[]; postcodes: string[] }> = {
+  VIC: { suburbs: ['MELBOURNE'], postcodes: ['3000'] },
+  NSW: { suburbs: ['SYDNEY'], postcodes: ['2000'] },
+  QLD: { suburbs: ['BRISBANE', 'BRISBANE CITY'], postcodes: ['4000'] },
+  WA: { suburbs: ['PERTH'], postcodes: ['6000'] },
+  SA: { suburbs: ['ADELAIDE'], postcodes: ['5000'] },
+  TAS: { suburbs: ['HOBART'], postcodes: ['7000'] },
+  ACT: { suburbs: ['CANBERRA', 'CITY'], postcodes: ['2600', '2601'] },
+  NT: { suburbs: ['DARWIN', 'DARWIN CITY'], postcodes: ['0800'] },
+};
+
+/**
+ * Detect whether a coordinate pair is merely a generic state-capital fallback
+ * (e.g. Melbourne CBD -37.8136, 144.9631) attached to a different suburb/postcode
+ * (such as Fieldstone 3024 or Aintree 3336). Used by JobsService to self-heal
+ * corrupted or premature fallback coordinates before routing & persistence.
+ */
+export function isStateCapitalFallbackCoord(params: {
+  lat?: number | null;
+  lng?: number | null;
+  suburb?: string | null;
+  state?: string | null;
+  postcode?: string | null;
+}): boolean {
+  const lat = params.lat;
+  const lng = params.lng;
+  if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return false;
+  }
+  const suburb = normalizeText(params.suburb);
+  const postcode = normalizePostcode(params.postcode);
+  if (!suburb && !postcode) return false;
+
+  for (const [st, cap] of Object.entries(STATE_CAPITAL_COORDS)) {
+    if (Math.abs(lat - cap.lat) <= 0.0005 && Math.abs(lng - cap.lng) <= 0.0005) {
+      const alias = STATE_CAPITAL_ALIASES[st];
+      const matchesCapitalSuburb = Boolean(suburb && alias?.suburbs.includes(suburb));
+      const matchesCapitalPostcode = Boolean(postcode && alias?.postcodes.includes(postcode));
+      if (!matchesCapitalSuburb && !matchesCapitalPostcode) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 type RawTuple = [string, string, string, number, number];
 
 function normalizeText(value: string | null | undefined): string {

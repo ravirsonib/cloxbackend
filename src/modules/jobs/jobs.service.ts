@@ -101,7 +101,10 @@ import {
 } from './job-stop-load.util';
 import { RateFloorService } from '../rate-floor/rate-floor.service';
 import { inferJobBodyCode } from '../rate-floor/rate-floor.body';
-import { AuLocalityService } from '../geolocation/au-locality.service';
+import {
+  AuLocalityService,
+  isStateCapitalFallbackCoord,
+} from '../geolocation/au-locality.service';
 import { ValhallaClientService } from '../geolocation/valhalla-client.service';
 import { resolveValhallaProfile } from '../geolocation/valhalla-truck-profile.util';
 
@@ -155,14 +158,27 @@ export class JobsService {
     state?: string | null;
     postcode?: string | null;
   }): { lat: number; lng: number } {
-    if (
+    const hasCoords =
       typeof stop.lat === 'number' &&
       typeof stop.lng === 'number' &&
       Number.isFinite(stop.lat) &&
       Number.isFinite(stop.lng) &&
-      !(stop.lat === 0 && stop.lng === 0)
-    ) {
-      return { lat: stop.lat, lng: stop.lng };
+      !(stop.lat === 0 && stop.lng === 0);
+
+    // Self-heal generic state-capital fallback coordinates attached to non-capital suburbs
+    // (e.g. Melbourne CBD -37.8136, 144.9631 saved onto Fieldstone 3024 / Aintree 3336).
+    const looksLikeStateFallback =
+      hasCoords &&
+      isStateCapitalFallbackCoord({
+        lat: stop.lat,
+        lng: stop.lng,
+        suburb: stop.suburb,
+        state: stop.state,
+        postcode: stop.postcode,
+      });
+
+    if (hasCoords && !looksLikeStateFallback) {
+      return { lat: stop.lat!, lng: stop.lng! };
     }
     if (this.localities) {
       const resolved = this.localities.resolveCoordinates({
@@ -170,9 +186,62 @@ export class JobsService {
         state: stop.state,
         postcode: stop.postcode,
       });
-      return { lat: resolved.lat, lng: resolved.lng };
+      if (resolved.matchType !== 'state_fallback' || !hasCoords) {
+        return { lat: resolved.lat, lng: resolved.lng };
+      }
+    }
+    if (hasCoords) {
+      return { lat: stop.lat!, lng: stop.lng! };
     }
     return { lat: stop.lat ?? -37.8136, lng: stop.lng ?? 144.9631 };
+  }
+
+  /**
+   * Resolve coordinates for a list of stops, self-healing both state-capital fallbacks
+   * and duplicate coordinates mistakenly shared across stops with distinct suburbs/postcodes.
+   */
+  private resolveStopPoints<
+    T extends {
+      lat?: number | null;
+      lng?: number | null;
+      suburb?: string | null;
+      state?: string | null;
+      postcode?: string | null;
+    },
+  >(stops: T[]): Array<{ lat: number; lng: number }> {
+    const points = stops.map((s) => this.resolveStopPoint(s));
+    if (!this.localities || stops.length < 2) return points;
+
+    // If two stops have distinct suburbs/postcodes yet identical coords, re-resolve via AuLocalityService.
+    const coordGroups = new Map<string, number[]>();
+    points.forEach((pt, idx) => {
+      const k = `${pt.lat.toFixed(4)},${pt.lng.toFixed(4)}`;
+      const list = coordGroups.get(k);
+      if (list) list.push(idx);
+      else coordGroups.set(k, [idx]);
+    });
+    for (const indices of coordGroups.values()) {
+      if (indices.length < 2) continue;
+      const addrKeys = new Set(
+        indices.map((i) => {
+          const s = stops[i]!;
+          return `${(s.state ?? '').trim().toUpperCase()}|${(s.postcode ?? '').trim()}|${(s.suburb ?? '').trim().toUpperCase()}`;
+        }),
+      );
+      if (addrKeys.size < 2) continue;
+      for (const idx of indices) {
+        const s = stops[idx]!;
+        const resolved = this.localities.resolveCoordinates({
+          suburb: s.suburb,
+          state: s.state,
+          postcode: s.postcode,
+        });
+        if (resolved.matchType !== 'state_fallback') {
+          points[idx] = { lat: resolved.lat, lng: resolved.lng };
+        }
+      }
+    }
+    return points;
   }
 
   /**
@@ -1423,8 +1492,9 @@ export class JobsService {
       'UTE';
     const extraHandlingMinutes =
       (input.loadingMinutes ?? 0) + (input.unloadingMinutes ?? 0);
+    const resolvedStopPoints = this.resolveStopPoints(orderedStops);
     const route = await this.resolveRouteForStops({
-      stops: orderedStops.map((s) => this.resolveStopPoint(s)),
+      stops: resolvedStopPoints,
       pricingModel: input.pricingModel,
       hourlyFloorHours: config.hourlyMinFloorHours,
       vehicleClass: pricingClass,
@@ -2034,8 +2104,9 @@ export class JobsService {
     const legacy = this.toLegacyFallback(config);
     // Authoritative route: Valhalla road route is source of truth when available;
     // manual distanceKm is only a degraded fallback when Valhalla is unavailable.
+    const resolvedCreatePoints = this.resolveStopPoints(persistedStops);
     const route = await this.resolveAuthoritativeRouteForJob({
-      stops: persistedStops.map((s) => this.resolveStopPoint(s)),
+      stops: resolvedCreatePoints,
       pricingModel: input.pricingModel,
       hourlyFloorHours: config.hourlyMinFloorHours,
       vehicleClass: minClass,
@@ -2181,8 +2252,8 @@ export class JobsService {
             suburb: s.suburb,
             state: s.state,
             postcode: s.postcode,
-            lat: s.lat,
-            lng: s.lng,
+            lat: resolvedCreatePoints[index]?.lat ?? s.lat,
+            lng: resolvedCreatePoints[index]?.lng ?? s.lng,
             receiverName: s.stopType === 'DROPOFF' ? (s.receiverName ?? null) : null,
             receiverEmail: s.stopType === 'DROPOFF' ? (s.receiverEmail ?? null) : null,
             pickupContactName:
@@ -2425,8 +2496,9 @@ export class JobsService {
         : sortedStops;
     const config = await this.getPricingConfig();
     const legacy = this.toLegacyFallback(config);
+    const resolvedUpdatePoints = this.resolveStopPoints(persistedStops);
     const route = await this.resolveAuthoritativeRouteForJob({
-      stops: persistedStops.map((s) => this.resolveStopPoint(s)),
+      stops: resolvedUpdatePoints,
       pricingModel: input.pricingModel,
       hourlyFloorHours: config.hourlyMinFloorHours,
       vehicleClass: minClass,
@@ -2574,8 +2646,8 @@ export class JobsService {
             suburb: s.suburb,
             state: s.state,
             postcode: s.postcode,
-            lat: s.lat,
-            lng: s.lng,
+            lat: resolvedUpdatePoints[index]?.lat ?? s.lat,
+            lng: resolvedUpdatePoints[index]?.lng ?? s.lng,
             receiverName: s.stopType === 'DROPOFF' ? (s.receiverName ?? null) : null,
             receiverEmail: s.stopType === 'DROPOFF' ? (s.receiverEmail ?? null) : null,
             pickupContactName:

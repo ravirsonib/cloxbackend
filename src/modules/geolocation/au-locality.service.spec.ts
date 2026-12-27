@@ -1,5 +1,5 @@
 import { haversineKm } from '../jobs/routing.mock';
-import { AuLocalityService } from './au-locality.service';
+import { AuLocalityService, isStateCapitalFallbackCoord } from './au-locality.service';
 import { resolveValhallaProfile } from './valhalla-truck-profile.util';
 
 describe('AuLocalityService', () => {
@@ -51,6 +51,47 @@ describe('AuLocalityService', () => {
 
     const crossState = service.searchLocalities({ q: 'Melbourne', preferState: 'QLD', limit: 8 });
     expect(crossState.some((r) => r.suburb === 'Melbourne' && r.state === 'VIC')).toBe(true);
+  });
+
+  it('detects state-capital fallback coordinates attached to non-capital suburbs', () => {
+    expect(
+      isStateCapitalFallbackCoord({
+        lat: -37.8136,
+        lng: 144.9631,
+        suburb: 'Fieldstone',
+        state: 'VIC',
+        postcode: '3024',
+      }),
+    ).toBe(true);
+    expect(
+      isStateCapitalFallbackCoord({
+        lat: -37.8136,
+        lng: 144.9631,
+        suburb: 'Aintree',
+        state: 'VIC',
+        postcode: '3336',
+      }),
+    ).toBe(true);
+    // Genuine Melbourne CBD (3000) is NOT a fallback
+    expect(
+      isStateCapitalFallbackCoord({
+        lat: -37.8136,
+        lng: 144.9631,
+        suburb: 'Melbourne',
+        state: 'VIC',
+        postcode: '3000',
+      }),
+    ).toBe(false);
+    // Genuine Fieldstone VIC 3024 coordinates are NOT a fallback
+    expect(
+      isStateCapitalFallbackCoord({
+        lat: -37.75046,
+        lng: 144.64994,
+        suburb: 'Fieldstone',
+        state: 'VIC',
+        postcode: '3024',
+      }),
+    ).toBe(false);
   });
 });
 

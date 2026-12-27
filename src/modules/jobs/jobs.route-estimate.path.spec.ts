@@ -1,4 +1,5 @@
 import type { JobRouteEstimateInput } from '../../shared/types';
+import { AuLocalityService } from '../geolocation/au-locality.service';
 import { JobsService } from './jobs.service';
 
 const stops: JobRouteEstimateInput['stops'] = [
@@ -211,5 +212,105 @@ describe('JobsService previewRoute', () => {
       requiresDg: false,
     });
     expect(valhalla.getRoute).toHaveBeenCalledWith(expect.any(Array), 'auto', undefined);
+  });
+
+  it('self-heals state-capital fallback coords on non-capital stops so distance never collapses to 0 km', async () => {
+    const localities = new AuLocalityService();
+    const service = new JobsService(
+      { isConnected: () => true } as never,
+      { recordPlatform: jest.fn() } as never,
+      { getBookingEligibility: jest.fn() } as never,
+      { acceptProposal: jest.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      localities,
+    );
+
+    // Reproduces QA bug: Melbourne 3000, Fieldstone 3024, and Aintree 3336 all poisoned with Melbourne CBD anchor
+    const route = await service.previewRoute({
+      pricingModel: 'HOURLY',
+      stops: [
+        {
+          sequence: 0,
+          stopType: 'PICKUP',
+          addressLine: '100 Collins St',
+          suburb: 'Melbourne',
+          state: 'VIC',
+          postcode: '3000',
+          lat: -37.8136,
+          lng: 144.9631,
+        },
+        {
+          sequence: 1,
+          stopType: 'PICKUP',
+          addressLine: '20 Fieldstone Rd',
+          suburb: 'Fieldstone',
+          state: 'VIC',
+          postcode: '3024',
+          lat: -37.8136,
+          lng: 144.9631,
+        },
+        {
+          sequence: 2,
+          stopType: 'DROPOFF',
+          addressLine: '50 Frontier Ave',
+          suburb: 'Aintree',
+          state: 'VIC',
+          postcode: '3336',
+          lat: -37.8136,
+          lng: 144.9631,
+        },
+      ],
+    });
+
+    expect(route.distanceKm).toBeGreaterThan(25);
+    expect(route.durationMinutes).toBeGreaterThan(20);
+  });
+
+  it('self-heals duplicate non-capital coordinates shared across distinct suburbs', async () => {
+    const localities = new AuLocalityService();
+    const service = new JobsService(
+      { isConnected: () => true } as never,
+      { recordPlatform: jest.fn() } as never,
+      { getBookingEligibility: jest.fn() } as never,
+      { acceptProposal: jest.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      localities,
+    );
+
+    const route = await service.previewRoute({
+      pricingModel: 'PER_KM',
+      stops: [
+        {
+          sequence: 0,
+          stopType: 'PICKUP',
+          addressLine: '20 Fieldstone Rd',
+          suburb: 'Fieldstone',
+          state: 'VIC',
+          postcode: '3024',
+          lat: -37.75046,
+          lng: 144.64994,
+        },
+        {
+          sequence: 1,
+          stopType: 'DROPOFF',
+          addressLine: '200 High St',
+          suburb: 'Bendigo',
+          state: 'VIC',
+          postcode: '3550',
+          lat: -37.75046,
+          lng: 144.64994,
+        },
+      ],
+    });
+
+    expect(route.distanceKm).toBeGreaterThan(100);
   });
 });
