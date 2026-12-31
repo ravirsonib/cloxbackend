@@ -159,4 +159,105 @@ describe('AdminService.getJob estimateBreakdown', () => {
     const res = await makeService(prisma).getJob('job-1');
     expect(res.pricingBreakdown.estimate.breakdown).toBeNull();
   });
+
+  it('computes Principal-model Carrier Payout, CLOX ex-GST margin, and ATO GST for non-GST and GST carriers', async () => {
+    const prisma = {
+      isConnected: () => true,
+      job: {
+        findUnique: jest.fn().mockResolvedValue(
+          makeBaseJob({
+            estimateBreakdown: null,
+            proposals: [
+              {
+                id: 'prop-nogst',
+                status: 'ACCEPTED',
+                amountExGstCents: 141_031,
+                amountGstCents: 14_103,
+                amountIncGstCents: 155_134,
+                carrierNetIncGstCents: 115_082,
+                lockedCarrierPercent: 80,
+                lockedRescueBonusPercent: null,
+                lockedFeePercent: 2,
+                lockedFeeMode: 'EXCLUSIVE',
+                etaMinutes: 15,
+                createdAt: new Date('2026-12-31T10:00:00Z'),
+                carrierCompany: {
+                  id: 'co-c1',
+                  legalName: 'fastcarrier',
+                  tradingName: 'fastcarrier',
+                  email: 'fast@example.com',
+                  gstRegistered: false,
+                },
+                vehicle: { id: 'v1', registration: '50', label: 'BD', vehicleClass: 'BDOUBLE' },
+                driver: null,
+                dgDocument: null,
+              },
+              {
+                id: 'prop-gst',
+                status: 'SUBMITTED',
+                amountExGstCents: 141_031,
+                amountGstCents: 14_103,
+                amountIncGstCents: 155_134,
+                carrierNetIncGstCents: null,
+                lockedCarrierPercent: 80,
+                lockedRescueBonusPercent: null,
+                lockedFeePercent: 2,
+                lockedFeeMode: 'EXCLUSIVE',
+                etaMinutes: 20,
+                createdAt: new Date('2026-12-31T10:05:00Z'),
+                carrierCompany: {
+                  id: 'co-c2',
+                  legalName: 'GstCarrier Pty Ltd',
+                  tradingName: 'GstCarrier',
+                  email: 'gst@example.com',
+                  gstRegistered: true,
+                },
+                vehicle: { id: 'v2', registration: '51', label: 'BD2', vehicleClass: 'BDOUBLE' },
+                driver: null,
+                dgDocument: null,
+              },
+            ],
+          }),
+        ),
+      },
+      platformSettings: {
+        findUnique: jest.fn().mockResolvedValue({
+          gstPercent: 10,
+          cloxGstRegistered: true,
+          perKmRateCents: 220,
+          hourlyRateCents: 12000,
+          perKmMinBaseCents: 4500,
+          hourlyMinBaseCents: 48000,
+          hourlyMinFloorHours: 4,
+        }),
+      },
+      vehicleClassConfig: { findUnique: jest.fn().mockResolvedValue(null) },
+    };
+
+    const res = await makeService(prisma).getJob('job-1');
+    const [noGst, withGst] = res.pricingBreakdown.proposals;
+
+    // Non-GST carrier: A$1,150.82 payout + A$287.70 CLOX margin + A$143.85 ATO GST = A$1,582.37
+    expect(noGst.carrierGstRegistered).toBe(false);
+    expect(noGst.carrierNetIncGstCents).toBe(115_082);
+    expect(noGst.carrierNetExGstCents).toBe(115_082);
+    expect(noGst.carrierNetGstCents).toBe(0);
+    expect(noGst.cloxRevenueExGstCents).toBe(28_770);
+    expect(noGst.netGstPayableToAtoCents).toBe(14_385);
+    expect(noGst.totalSenderPayableIncGstCents).toBe(158_237);
+    expect(
+      noGst.carrierNetIncGstCents + noGst.cloxRevenueExGstCents + noGst.netGstPayableToAtoCents,
+    ).toBe(noGst.totalSenderPayableIncGstCents);
+
+    // GST-registered carrier: A$1,265.90 payout + A$287.70 CLOX margin + A$28.77 ATO GST = A$1,582.37
+    expect(withGst.carrierGstRegistered).toBe(true);
+    expect(withGst.carrierNetIncGstCents).toBe(126_590);
+    expect(withGst.carrierNetExGstCents).toBe(115_082);
+    expect(withGst.carrierNetGstCents).toBe(11_508);
+    expect(withGst.cloxRevenueExGstCents).toBe(28_770);
+    expect(withGst.netGstPayableToAtoCents).toBe(2_877);
+    expect(
+      withGst.carrierNetIncGstCents + withGst.cloxRevenueExGstCents + withGst.netGstPayableToAtoCents,
+    ).toBe(withGst.totalSenderPayableIncGstCents);
+  });
 });

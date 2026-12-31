@@ -64,8 +64,10 @@ import {
 } from '../trips/geofence.util';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
+  applySenderPlatformFee,
   assertNationalPayload,
   CARRIER_PERCENT_FIXED,
+  carrierShareOfSettlementGrossCents,
   effectiveCarrierPercent,
   MIN_PLATFORM_PERCENT_DEFAULT,
   REVENUE_SPLIT_POLICY_KEY,
@@ -2117,6 +2119,11 @@ export class AdminService {
             amountExGstCents: true,
             amountGstCents: true,
             amountIncGstCents: true,
+            carrierNetIncGstCents: true,
+            lockedCarrierPercent: true,
+            lockedRescueBonusPercent: true,
+            lockedFeePercent: true,
+            lockedFeeMode: true,
             etaMinutes: true,
             createdAt: true,
             carrierCompany: {
@@ -2285,14 +2292,18 @@ export class AdminService {
       : null;
 
     let effectiveGstPercent = 10;
-    try {
-      const gstRow = await this.prisma.platformSettings?.findUnique?.({
-        where: { id: 'default' },
-        select: { gstPercent: true, cloxGstRegistered: true },
-      });
-      effectiveGstPercent = effectivePlatformGstPercent(gstRow);
-    } catch {
-      effectiveGstPercent = 10;
+    if (isEstimateBreakdown(job.estimateBreakdown)) {
+      effectiveGstPercent = job.estimateBreakdown.gstPercent;
+    } else {
+      try {
+        const gstRow = await this.prisma.platformSettings?.findUnique?.({
+          where: { id: 'default' },
+          select: { gstPercent: true, cloxGstRegistered: true },
+        });
+        effectiveGstPercent = effectivePlatformGstPercent(gstRow);
+      } catch {
+        effectiveGstPercent = 10;
+      }
     }
 
     const proposalBreakdowns = await Promise.all(
@@ -2304,33 +2315,66 @@ export class AdminService {
               at: p.createdAt,
             })
           : null;
-        const carrierPercent = split?.percents.carrierPercent ?? nationalCarrierPercent;
+        const lockedCarrierPct = (p as { lockedCarrierPercent?: number | null }).lockedCarrierPercent;
+        const carrierPercent =
+          typeof lockedCarrierPct === 'number' &&
+          Number.isFinite(lockedCarrierPct) &&
+          lockedCarrierPct > 0
+            ? Math.trunc(lockedCarrierPct)
+            : (split?.percents.carrierPercent ?? nationalCarrierPercent);
         const carrierBonusPercent = split?.carrierBonusPercent ?? 0;
         const platformPercent = Math.max(0, Math.round((100 - carrierPercent) * 100) / 100);
-        const senderFee = this.revenueSplit
-          ? await this.revenueSplit.resolveSenderFee({
-              baseIncGstCents: p.amountIncGstCents,
-              senderCompanyId: job.senderCompanyId,
-              at: p.createdAt,
-            })
-          : null;
-        const carrierNetIncGstCents = Math.round((p.amountIncGstCents * carrierPercent) / 100);
-        const carrierGstRate =
-          p.carrierCompany.gstRegistered === false ? 0 : effectiveGstPercent;
+        const lockedFeePct = (p as { lockedFeePercent?: number | null }).lockedFeePercent;
+        const lockedFeeMode = (p as { lockedFeeMode?: 'EXCLUSIVE' | 'INCLUSIVE' | null }).lockedFeeMode;
+        const senderFee =
+          typeof lockedFeePct === 'number' &&
+          Number.isFinite(lockedFeePct) &&
+          lockedFeeMode != null
+            ? applySenderPlatformFee({
+                baseIncGstCents: p.amountIncGstCents,
+                feePercent: lockedFeePct,
+                mode: lockedFeeMode,
+              })
+            : this.revenueSplit
+              ? await this.revenueSplit.resolveSenderFee({
+                  baseIncGstCents: p.amountIncGstCents,
+                  senderCompanyId: job.senderCompanyId,
+                  at: p.createdAt,
+                })
+              : null;
+        const senderFeeIncGstCents = senderFee?.feeIncGstCents ?? 0;
+        const totalSenderPayableIncGstCents =
+          senderFee?.chargeIncGstCents ?? p.amountIncGstCents;
+        const isCarrierGstRegistered = p.carrierCompany.gstRegistered !== false;
+        const bidGstPercent =
+          p.amountGstCents > 0 ? (effectiveGstPercent > 0 ? effectiveGstPercent : 10) : 0;
+        const lockedCarrierNet = (p as { carrierNetIncGstCents?: number | null }).carrierNetIncGstCents;
+        const carrierNetIncGstCents =
+          typeof lockedCarrierNet === 'number' &&
+          Number.isFinite(lockedCarrierNet) &&
+          lockedCarrierNet > 0
+            ? Math.trunc(lockedCarrierNet)
+            : carrierShareOfSettlementGrossCents(totalSenderPayableIncGstCents, carrierPercent, {
+                carrierGstRegistered: isCarrierGstRegistered,
+                gstPercent: bidGstPercent,
+              });
+        const carrierGstRate = isCarrierGstRegistered ? bidGstPercent : 0;
         const carrierNetExGstCents = splitIncGst(
           carrierNetIncGstCents,
           carrierGstRate,
         ).amountExGstCents;
         const carrierNetGstCents = Math.max(0, carrierNetIncGstCents - carrierNetExGstCents);
-        const platformCommissionIncGstCents = Math.max(
+        const senderTotalSplit = splitIncGst(totalSenderPayableIncGstCents, bidGstPercent);
+        const netGstPayableToAtoCents = Math.max(
           0,
-          p.amountIncGstCents - carrierNetIncGstCents,
+          senderTotalSplit.amountGstCents - carrierNetGstCents,
         );
-        const senderFeeIncGstCents = senderFee?.feeIncGstCents ?? 0;
-        const totalSenderPayableIncGstCents =
-          senderFee?.chargeIncGstCents ?? p.amountIncGstCents;
-        const cloxTotalRevenueIncGstCents =
-          platformCommissionIncGstCents + senderFeeIncGstCents;
+        const cloxRevenueExGstCents = Math.max(
+          0,
+          senderTotalSplit.amountExGstCents - carrierNetExGstCents,
+        );
+        const platformCommissionIncGstCents = cloxRevenueExGstCents;
+        const cloxTotalRevenueIncGstCents = cloxRevenueExGstCents;
         const meetsRateFloor =
           job.rateFloorIncGstCents == null
             ? true
@@ -2341,7 +2385,7 @@ export class AdminService {
           status: p.status,
           carrierCompanyId: p.carrierCompany.id,
           carrierName: p.carrierCompany.tradingName || p.carrierCompany.legalName,
-          carrierGstRegistered: p.carrierCompany.gstRegistered !== false,
+          carrierGstRegistered: isCarrierGstRegistered,
           vehicleClass: p.vehicle?.vehicleClass ?? null,
           vehicleRegistration: p.vehicle?.registration ?? null,
           amountExGstCents: p.amountExGstCents,
@@ -2353,6 +2397,8 @@ export class AdminService {
           carrierNetExGstCents,
           carrierNetGstCents,
           carrierNetIncGstCents,
+          cloxRevenueExGstCents,
+          netGstPayableToAtoCents,
           platformCommissionIncGstCents,
           senderFeeMode: senderFee?.mode ?? 'COMMISSION',
           senderFeePercent: senderFee?.feePercent ?? 0,
