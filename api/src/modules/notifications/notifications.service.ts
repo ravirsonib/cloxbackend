@@ -68,13 +68,13 @@ export class NotificationsService {
     return `${this.emailAssetBaseUrl()}/${path}`;
   }
 
-  /** White/light logo for dark Christmas hero (transparent PNG). */
+  /** White/light logo for dark New Year hero (transparent PNG). */
   private logoUrl(): string {
-    return this.assetUrl('logo-clox-christmas.png');
+    return this.assetUrl('logo-clox-newyear.png');
   }
 
-  private christmasBgUrl(): string {
-    return this.assetUrl('chrismas_day.png');
+  private newYearBgUrl(): string {
+    return this.assetUrl('new_year_2027.png');
   }
 
   private stepCircleUrl(name: 'document' | 'shield' | 'bell'): string {
@@ -335,7 +335,7 @@ export class NotificationsService {
     const label = this.leadLabel(params.type);
     const welcome = this.welcomeCopy(params.type);
     const siteUrl = 'https://clox.com.au';
-    const christmasBg = this.christmasBgUrl();
+    const newYearBg = this.newYearBgUrl();
     const logoSrc = this.logoUrl();
     const details = this.buildDetailRows({
       type: params.type,
@@ -360,14 +360,14 @@ export class NotificationsService {
       )
       .join('');
 
-    const subject = `Merry Christmas from CLOX — ${label} received`;
+    const subject = `Happy New Year 2027 from CLOX — ${label} received`;
 
     const text = [
-      'Wishing You a Merry Christmas!',
+      'Wishing You a Happy New Year 2027!',
       '',
       welcome.intro,
       '',
-      'As 2026 draws to a close, all of us at CLOX Freight Forwarding want to extend our warmest wishes to you, your team, and your families for a joyful and peaceful Christmas.',
+      'As we kick off 2027, all of us at CLOX Freight Forwarding wish you, your team, and your families a prosperous, healthy, and successful year ahead.',
       '',
       'Your details',
       ...details.textLines,
@@ -437,7 +437,7 @@ export class NotificationsService {
 </head>
 <body id="body" style="margin:0;padding:0;background-color:#F3F4F6;font-family:Arial,Helvetica,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;-webkit-font-smoothing:antialiased;">
   <div style="display:none;max-height:0;overflow:hidden;font-size:1px;line-height:1px;color:#F3F4F6;opacity:0;mso-hide:all;">
-    Wishing you, your family, and your team a joyful Christmas — your ${label} submission has been received.
+    Wishing you, your family, and your team a prosperous 2027 — your ${label} submission has been received.
   </div>
 
   <table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" bgcolor="#F3F4F6" style="background-color:#F3F4F6;width:100%;margin:0;padding:32px 0;">
@@ -449,10 +449,10 @@ export class NotificationsService {
         <table role="presentation" class="email-container" width="600" border="0" cellpadding="0" cellspacing="0" bgcolor="#FFFFFF" style="width:100%;max-width:600px;background-color:#FFFFFF;border:1px solid #E4E7EC;border-radius:8px;overflow:hidden;margin:0 auto;">
 
           <tr>
-            <td class="hero-bg" align="center" valign="top" background="${christmasBg}" bgcolor="#0A1F3C" style="background-image:url('${christmasBg}');background-repeat:no-repeat;background-position:center top;background-size:cover;background-color:#0A1F3C;text-align:center;padding:34px 20px 104px 20px;">
+            <td class="hero-bg" align="center" valign="top" background="${newYearBg}" bgcolor="#0A1F3C" style="background-image:url('${newYearBg}');background-repeat:no-repeat;background-position:center top;background-size:cover;background-color:#0A1F3C;text-align:center;padding:34px 20px 104px 20px;">
               <!--[if gte mso 9]>
               <v:rect xmlns:v="urn:schemas-microsoft-com:vml" fill="true" stroke="false" style="width:600px;height:200px;">
-                <v:fill type="frame" src="${christmasBg}" color="#0A1F3C" />
+                <v:fill type="frame" src="${newYearBg}" color="#0A1F3C" />
                 <v:textbox inset="0,34px,0,0">
               <![endif]-->
               <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:0 auto;max-width:520px;">
@@ -482,7 +482,7 @@ export class NotificationsService {
           <tr>
             <td class="content-padding" style="background-color:#FFFFFF;padding:44px 40px;text-align:left;">
               <p style="margin:0 0 10px;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:#FF4B0B;text-transform:uppercase;letter-spacing:0.08em;">
-                Merry Christmas &middot; Pre-launch confirmation
+                Happy New Year 2027 &middot; Pre-launch confirmation
               </p>
               <h1 class="mobile-heading" style="margin:0 0 14px 0;font-family:Arial,Helvetica,sans-serif;font-size:26px;font-weight:700;line-height:1.3;color:#101828;letter-spacing:-0.3px;">
                 ${welcome.headline}
@@ -491,7 +491,7 @@ export class NotificationsService {
                 ${welcome.intro}
               </p>
               <p style="margin:0 0 24px 0;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.65;color:#475467;">
-                As 2026 draws to a close, all of us at CLOX Freight Forwarding extend our warmest wishes to you, your team, and your families for a joyful and peaceful Christmas. We hope this festive season brings you well-deserved rest, celebration, and quality time with loved ones.
+                As we kick off 2027, all of us at CLOX Freight Forwarding wish you, your team, and your families a prosperous, healthy, and successful year ahead. Thank you for joining us ahead of launch — we look forward to moving Australian freight forward with you in 2027.
               </p>
 
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#F8FAFC" style="background-color:#F8FAFC;border:1px solid #E4E7EC;border-radius:8px;margin:0 0 28px;">
