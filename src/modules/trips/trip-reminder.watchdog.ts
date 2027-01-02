@@ -14,6 +14,7 @@ import {
 } from '@prisma/client';
 import type { AppEnv } from '../../config/env.validation';
 import { PrismaService } from '../../prisma/prisma.service';
+import { withPostgresAdvisoryLock } from '../../common/services/advisory-lock.util';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
 
 const LOOKAHEAD_MS = 60 * 60 * 1000; // 60 minutes before pickup
@@ -43,7 +44,9 @@ export class TripReminderWatchdog implements OnModuleInit, OnModuleDestroy {
       return;
     }
     this.timer = setInterval(() => {
-      void this.runReminderSweep();
+      void withPostgresAdvisoryLock(this.prisma, 'clox:watchdog:trip-reminder', () =>
+        this.runReminderSweep(),
+      );
     }, ms);
     this.timer.unref?.();
     this.logger.log(`Trip pickup reminder watchdog scheduled every ${ms}ms`);

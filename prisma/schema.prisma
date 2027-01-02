@@ -330,6 +330,10 @@ model User {
   name      String?
   /// UI / notification locale: en | hi | pa
   locale    String       @default("en")
+  tosAcceptedVersion String?
+  tosAcceptedAt      DateTime?
+  privacyAcceptedAt  DateTime?
+  tosAcceptedIpHash  String?
   companyId String?
   company   Company?     @relation(fields: [companyId], references: [id], onDelete: SetNull)
   createdAt DateTime     @default(now())
@@ -593,6 +597,9 @@ model Company {
   /// Local BDE who invited this marketplace company; null = HQ / organic
   referredByAdminUserId String?
   referredByAdminUser   AdminUser? @relation("CompanyReferredBy", fields: [referredByAdminUserId], references: [id], onDelete: SetNull)
+  /// Versioned marketplace Terms of Service acceptance audit (QA-UX-06)
+  tosAcceptedVersion    String?
+  tosAcceptedAt         DateTime?
   /// First attribution timestamp (kept across reassign; history in audit)
   referredAt            DateTime?
   /// Reliability 0–100 (exception / marketplace release impacts)

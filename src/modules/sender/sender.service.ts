@@ -219,7 +219,7 @@ export class SenderService {
     return null;
   }
 
-  async register(input: SenderRegisterInput) {
+  async register(input: SenderRegisterInput, meta?: { ipHash?: string }) {
     this.ensureDatabase();
     const existing = await this.prisma.user.findUnique({ where: { email: input.email } });
     const existingAdmin = await this.prisma.adminUser?.findUnique({
@@ -236,6 +236,9 @@ export class SenderService {
     const defaultRegion = await this.resolveDefaultRegion();
     const homeRegionId = resolved.homeRegionId ?? defaultRegion?.id ?? null;
 
+    const acceptedAt = new Date();
+    const tosVersion = process.env.TOS_ACTIVE_VERSION?.trim() || 'v1.0-prelaunch';
+
     const createCompanyAndUser = async (
       tx: Pick<PrismaService, 'company' | 'user'>,
     ) => {
@@ -251,6 +254,8 @@ export class SenderService {
           homeRegionId,
           referredByAdminUserId: resolved.referredByAdminUserId,
           referredAt: resolved.referredByAdminUserId ? new Date() : null,
+          tosAcceptedVersion: tosVersion,
+          tosAcceptedAt: acceptedAt,
         },
       });
 
@@ -262,6 +267,10 @@ export class SenderService {
           role: PlatformRole.SENDER,
           status: UserStatus.ACTIVE,
           companyId: createdCompany.id,
+          tosAcceptedVersion: tosVersion,
+          tosAcceptedAt: acceptedAt,
+          privacyAcceptedAt: acceptedAt,
+          tosAcceptedIpHash: meta?.ipHash ?? null,
         },
       });
       return { company: createdCompany, user: createdUser };

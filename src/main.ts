@@ -21,9 +21,35 @@ async function bootstrap() {
     app.set('trust proxy', 1);
   }
 
-  // Default Nest/Express JSON limit is ~100kb — too small for POD photo data URLs.
+  // Enforce 512kb JSON body ceiling globally while permitting 12mb strictly on POD photo/signature
+  // uploads (QA-SEC-10), preserving Nest's rawBody parser for Stripe webhook signature verification.
+  const GLOBAL_JSON_LIMIT_BYTES = 512 * 1024;
+  const POD_JSON_LIMIT_BYTES = 12 * 1024 * 1024;
+  app.use((req: import('express').Request, res: import('express').Response, next: import('express').NextFunction) => {
+    const ct = (req.headers['content-type'] ?? '').toLowerCase();
+    if (!ct.includes('application/json') && !ct.includes('application/x-www-form-urlencoded')) {
+      next();
+      return;
+    }
+    const isPodRoute = /\/trips\/[^/]+\/pod\/(photos|signature)/i.test(req.path || req.originalUrl || '');
+    const maxBytes = isPodRoute ? POD_JSON_LIMIT_BYTES : GLOBAL_JSON_LIMIT_BYTES;
+    const rawLen = req.headers['content-length'];
+    if (rawLen && Number(rawLen) > maxBytes) {
+      res.status(413).json({
+        type: 'about:blank',
+        title: 'Payload Too Large',
+        status: 413,
+        detail: isPodRoute
+          ? 'POD payload exceeds 12 MB limit'
+          : 'JSON payload exceeds 512 KB limit',
+      });
+      return;
+    }
+    next();
+  });
+
   app.useBodyParser('json', { limit: '12mb' });
-  app.useBodyParser('urlencoded', { limit: '12mb', extended: true });
+  app.useBodyParser('urlencoded', { limit: '512kb', extended: true });
 
   app.useLogger(logger);
   app.setGlobalPrefix(config.get('API_PREFIX', { infer: true }));

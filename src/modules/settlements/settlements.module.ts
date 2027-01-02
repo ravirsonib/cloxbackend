@@ -2,6 +2,7 @@ import { Module, forwardRef } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { StepUpGuard } from '../../common/guards/step-up.guard';
 import { AuditModule } from '../audit/audit.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PaymentsModule } from '../payments/payments.module';
@@ -33,6 +34,7 @@ import { SettlementsController } from './settlements.controller';
     ReconciliationService,
     JwtAuthGuard,
     RolesGuard,
+    StepUpGuard,
   ],
   exports: [
     AtoReportingService,

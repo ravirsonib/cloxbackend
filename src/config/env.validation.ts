@@ -28,6 +28,12 @@ export const envSchema = z.object({
   JWT_REFRESH_SECRET: z.string().min(32),
   JWT_ACCESS_TTL: z.string().default('15m'),
   JWT_REFRESH_TTL: z.string().default('7d'),
+  /** Optional cookie domain for sibling subdomains (e.g. ".clox.com.au"). Leave empty for host-only. */
+  COOKIE_DOMAIN: z.string().trim().optional().or(z.literal('')),
+  /** Enforce X-Step-Up-Token OTP guard on sensitive admin financial/governance actions (default true). */
+  STEP_UP_ENFORCED: booleanFromString.default(true),
+  /** Optional Redis URL for multi-pod Socket.IO adapter / distributed coordination. */
+  REDIS_URL: z.string().trim().optional().or(z.literal('')),
   OTP_TTL_MINUTES: z.coerce.number().int().positive().default(10),
   OTP_LENGTH: z.coerce.number().int().min(4).max(8).default(6),
   /**
@@ -60,6 +66,8 @@ export const envSchema = z.object({
   SEED_SUPER_ADMIN_NAME: z.string().default('CLOX Super Admin'),
   THROTTLE_TTL_MS: z.coerce.number().int().positive().default(60_000),
   THROTTLE_LIMIT: z.coerce.number().int().positive().default(10),
+  /** Global authenticated/API rate-limit ceiling per THROTTLE_TTL_MS window (APP_GUARD). */
+  THROTTLE_GLOBAL_LIMIT: z.coerce.number().int().positive().default(120),
   /** Local filesystem root for Phase 1 doc uploads (no S3 required yet). */
   STORAGE_LOCAL_DIR: z.string().default('.data/uploads'),
   /** Optional free ABR GUID — assist Ops only, never auto-approve. */

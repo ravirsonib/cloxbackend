@@ -321,7 +321,7 @@ export class CarrierService {
     return null;
   }
 
-  async register(input: CarrierRegisterInput) {
+  async register(input: CarrierRegisterInput, meta?: { ipHash?: string }) {
     this.ensureDatabase();
     const existing = await this.prisma.user.findUnique({ where: { email: input.email } });
     const existingAdmin = await this.prisma.adminUser?.findUnique({
@@ -343,6 +343,8 @@ export class CarrierService {
     const initialServiceRegions = Array.from(
       new Set([homeRegion?.code].filter((c): c is string => Boolean(c))),
     );
+    const acceptedAt = new Date();
+    const tosVersion = process.env.TOS_ACTIVE_VERSION?.trim() || 'v1.0-prelaunch';
     const createCompanyAndUser = async (
       tx: Pick<PrismaService, 'company' | 'user'>,
     ) => {
@@ -359,6 +361,8 @@ export class CarrierService {
           serviceRegionCodes: initialServiceRegions,
           referredByAdminUserId: resolved.referredByAdminUserId,
           referredAt: resolved.referredByAdminUserId ? new Date() : null,
+          tosAcceptedVersion: tosVersion,
+          tosAcceptedAt: acceptedAt,
         },
       });
       const createdUser = await tx.user.create({
@@ -369,6 +373,10 @@ export class CarrierService {
           role: PlatformRole.TRANSPORT_COMPANY,
           status: UserStatus.ACTIVE,
           companyId: createdCompany.id,
+          tosAcceptedVersion: tosVersion,
+          tosAcceptedAt: acceptedAt,
+          privacyAcceptedAt: acceptedAt,
+          tosAcceptedIpHash: meta?.ipHash ?? null,
         },
       });
       return { company: createdCompany, user: createdUser };

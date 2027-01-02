@@ -4,14 +4,27 @@ import {
   Delete,
   Get,
   Headers,
+  Optional,
   Param,
   ParseUUIDPipe,
   Post,
   Req,
+  Res,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import type { Request, Response } from 'express';
+import type { AppEnv } from '../../config/env.validation';
+import {
+  buildClearRefreshCookieHeader,
+  buildRefreshCookieHeader,
+  parseCookieHeader,
+  parseTtlToSeconds,
+  REFRESH_COOKIE_NAME,
+} from '../../common/utils/cookies';
 import {
   logoutSchema,
   otpRequestSchema,
@@ -33,7 +46,36 @@ import { AuthService } from './auth.service';
 @ApiTags('auth')
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    @Optional() private readonly config?: ConfigService<AppEnv, true>,
+  ) {}
+
+  private cookieBaseOptions() {
+    const nodeEnv = this.config?.get('NODE_ENV', { infer: true }) ?? process.env.NODE_ENV;
+    const apiPrefix = this.config?.get('API_PREFIX', { infer: true }) ?? 'v1';
+    const domain = this.config?.get('COOKIE_DOMAIN', { infer: true }) || undefined;
+    return {
+      secure: nodeEnv === 'production',
+      path: `/${apiPrefix.replace(/^\/+|\/+$/g, '')}/auth`,
+      domain,
+    };
+  }
+
+  private attachRefreshCookie(res: Response | undefined, refreshToken: string | undefined) {
+    if (!res || !refreshToken) return;
+    const ttl = this.config?.get('JWT_REFRESH_TTL', { infer: true }) ?? '7d';
+    const cookie = buildRefreshCookieHeader(refreshToken, {
+      ...this.cookieBaseOptions(),
+      maxAgeSec: parseTtlToSeconds(ttl),
+    });
+    res.setHeader('Set-Cookie', cookie);
+  }
+
+  private clearRefreshCookie(res: Response | undefined) {
+    if (!res) return;
+    res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(this.cookieBaseOptions()));
+  }
 
   @Post('otp/request')
   @UseGuards(ThrottlerGuard)
@@ -97,34 +139,58 @@ export class AuthController {
     },
   })
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
-  verifyOtp(
+  async verifyOtp(
     @Body(new ZodValidationPipe(otpVerifySchema)) body: OtpVerifyInput,
     @Headers('user-agent') userAgent?: string,
     @Headers('x-forwarded-for') forwardedFor?: string,
+    @Res({ passthrough: true }) res?: Response,
+    @Headers('x-client-app') clientApp?: string,
   ) {
     const ip = forwardedFor?.split(',')[0]?.trim();
-    return this.authService.verifyOtp(body, {
+    const tokens = await this.authService.verifyOtp(body, {
       userAgent,
       ipHash: ip ? hashValue(ip) : undefined,
     });
+    this.attachRefreshCookie(res, tokens?.refreshToken);
+    if (clientApp === 'clox-admin' && tokens && 'refreshToken' in tokens) {
+      return { ...tokens, refreshToken: '' };
+    }
+    return tokens;
   }
 
   @Post('refresh')
   @UseGuards(ThrottlerGuard)
   @ApiTags('auth', 'driver-app')
-  @ApiOperation({ summary: 'Rotate refresh token' })
+  @ApiOperation({ summary: 'Rotate refresh token (HttpOnly cookie or JSON body)' })
   @ApiBody({
+    required: false,
     schema: {
       type: 'object',
-      required: ['refreshToken'],
       properties: {
         refreshToken: { type: 'string', example: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...' },
       },
     },
   })
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
-  refresh(@Body(new ZodValidationPipe(refreshTokenSchema)) body: RefreshTokenInput) {
-    return this.authService.refresh(body);
+  async refresh(
+    @Body(new ZodValidationPipe(refreshTokenSchema)) body: RefreshTokenInput,
+    @Req() req?: Request,
+    @Res({ passthrough: true }) res?: Response,
+    @Headers('x-client-app') clientApp?: string,
+  ) {
+    const cookieToken = parseCookieHeader(req?.headers?.cookie)[REFRESH_COOKIE_NAME];
+    const effectiveToken = cookieToken || body?.refreshToken;
+    if (req && !effectiveToken) {
+      throw new UnauthorizedException('Missing refresh token');
+    }
+    const tokens = await this.authService.refresh(
+      effectiveToken ? { refreshToken: effectiveToken } : body,
+    );
+    this.attachRefreshCookie(res, tokens?.refreshToken);
+    if (clientApp === 'clox-admin' && tokens && 'refreshToken' in tokens) {
+      return { ...tokens, refreshToken: '' };
+    }
+    return tokens;
   }
 
   @Post('logout')
@@ -132,11 +198,14 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @ApiTags('auth', 'driver-app')
   @ApiOperation({ summary: 'Revoke current (or all) sessions' })
-  logout(
+  async logout(
     @CurrentPrincipal() principal: AuthenticatedPrincipal,
     @Body(new ZodValidationPipe(logoutSchema)) body: LogoutInput,
+    @Res({ passthrough: true }) res?: Response,
   ) {
-    return this.authService.logout(principal, body);
+    const result = await this.authService.logout(principal, body);
+    this.clearRefreshCookie(res);
+    return result;
   }
 
   @Get('sessions')

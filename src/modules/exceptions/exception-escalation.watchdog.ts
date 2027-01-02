@@ -1,6 +1,8 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { AppEnv } from '../../config/env.validation';
+import { PrismaService } from '../../prisma/prisma.service';
+import { withPostgresAdvisoryLock } from '../../common/services/advisory-lock.util';
 import { ExceptionsService } from './exceptions.service';
 
 @Injectable()
@@ -11,6 +13,7 @@ export class ExceptionEscalationWatchdog implements OnModuleInit, OnModuleDestro
   constructor(
     private readonly exceptions: ExceptionsService,
     private readonly config: ConfigService<AppEnv, true>,
+    @Optional() private readonly prisma?: PrismaService,
   ) {}
 
   onModuleInit() {
@@ -32,12 +35,14 @@ export class ExceptionEscalationWatchdog implements OnModuleInit, OnModuleDestro
 
   private async tick() {
     try {
-      const result = await this.exceptions.runEscalationWatchdog();
-      if (result.escalated > 0) {
-        this.logger.warn(
-          `Exception escalation: scanned=${result.scanned} escalated=${result.escalated}`,
-        );
-      }
+      await withPostgresAdvisoryLock(this.prisma, 'clox:watchdog:exception-escalation', async () => {
+        const result = await this.exceptions.runEscalationWatchdog();
+        if (result.escalated > 0) {
+          this.logger.warn(
+            `Exception escalation: scanned=${result.scanned} escalated=${result.escalated}`,
+          );
+        }
+      });
     } catch (error) {
       this.logger.error(
         `Exception escalation watchdog failed: ${error instanceof Error ? error.message : String(error)}`,

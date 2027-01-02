@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Headers, Param, Patch, Post, Put, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import {
@@ -23,6 +23,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard, type AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
+import { hashValue } from '../../common/utils/crypto';
 import { CompanyProfileService } from '../../common/services/company-profile.service';
 import { SenderService } from './sender.service';
 
@@ -38,8 +39,12 @@ export class SenderController {
   @UseGuards(ThrottlerGuard)
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @ApiOperation({ summary: 'Register new sender (then OTP login)' })
-  register(@Body(new ZodValidationPipe(senderRegisterSchema)) body: SenderRegisterInput) {
-    return this.senderService.register(body);
+  register(
+    @Body(new ZodValidationPipe(senderRegisterSchema)) body: SenderRegisterInput,
+    @Headers('x-forwarded-for') forwardedFor?: string,
+  ) {
+    const ip = forwardedFor?.split(',')[0]?.trim();
+    return this.senderService.register(body, ip ? { ipHash: hashValue(ip) } : undefined);
   }
 
   @Get('onboarding')

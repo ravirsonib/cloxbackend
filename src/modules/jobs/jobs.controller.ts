@@ -71,6 +71,7 @@ export class JobsController {
   }
 
   @Post('meta/recommend')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({
     summary:
       'Recommend vehicle class from dead weight + dimensions (50 t chargeable cap); optional peakOnboardKg for multi-stop class',

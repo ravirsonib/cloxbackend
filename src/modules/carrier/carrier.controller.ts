@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -63,6 +64,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard, type AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
+import { hashValue } from '../../common/utils/crypto';
 import { CompanyProfileService } from '../../common/services/company-profile.service';
 import { DriverScheduleService } from '../driver/driver-schedule.service';
 import { MatchingService } from '../matching/matching.service';
@@ -86,8 +88,12 @@ export class CarrierController {
   @UseGuards(ThrottlerGuard)
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @ApiOperation({ summary: 'Register new transport company (then OTP login)' })
-  register(@Body(new ZodValidationPipe(carrierRegisterSchema)) body: CarrierRegisterInput) {
-    return this.carrierService.register(body);
+  register(
+    @Body(new ZodValidationPipe(carrierRegisterSchema)) body: CarrierRegisterInput,
+    @Headers('x-forwarded-for') forwardedFor?: string,
+  ) {
+    const ip = forwardedFor?.split(',')[0]?.trim();
+    return this.carrierService.register(body, ip ? { ipHash: hashValue(ip) } : undefined);
   }
 
   @Get('onboarding')

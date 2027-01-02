@@ -25,6 +25,7 @@ import { CurrentAdmin } from '../../common/decorators/current-admin.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard, type AuthenticatedAdmin } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { StepUpGuard } from '../../common/guards/step-up.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import { RevenueSplitService } from './revenue-split.service';
 
@@ -100,6 +101,7 @@ export class RevenueSplitController {
   }
 
   @Post('publish')
+  @UseGuards(StepUpGuard)
   @ApiOperation({ summary: 'Publish national revenue split (carrier % + CLOX pool)' })
   publish(
     @Body(new ZodValidationPipe(revenueSplitPublishSchema)) body: RevenueSplitPublishInput,

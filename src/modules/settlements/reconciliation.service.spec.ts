@@ -406,4 +406,72 @@ describe('ReconciliationService', () => {
     expect(report.metrics.totalGmvCents).toBe(0);
     expect(report.metrics.discrepancyCount).toBe(0);
   });
+
+  it('QA-FIN-12: cross-checks live Stripe API for unrecorded charges, transfers, refunds, and disputes + dynamic clearingDays', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const liveStripe = {
+      listReconciliationWindow: jest.fn().mockResolvedValue({
+        mode: 'live',
+        paymentIntents: [
+          { id: 'pi_unrecorded', amount: 55000, status: 'succeeded', created: nowSec },
+        ],
+        transfers: [
+          { id: 'tr_unrecorded', amount: 35000, reversed: false, created: nowSec },
+        ],
+        refunds: [
+          { id: 're_unrecorded', amount: 5000, status: 'succeeded', paymentIntentId: 'pi_1', created: nowSec },
+        ],
+        disputes: [
+          { id: 'dp_open_1', amount: 55000, status: 'needs_response', paymentIntentId: 'pi_1', created: nowSec },
+        ],
+      }),
+    };
+
+    const fourDaysAgo = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
+    const prisma = {
+      isConnected: () => true,
+      platformSettings: { findFirst: jest.fn().mockResolvedValue({ carrierClearingDays: 2 }) },
+      paymentEvent: { findMany: jest.fn().mockResolvedValue([]) },
+      settlementLine: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'sl-clear',
+            jobId: 'job-clear',
+            recipientType: SettlementRecipientType.CARRIER,
+            amountCents: 70000,
+            status: SettlementLineStatus.ACCRUED,
+            createdAt: fourDaysAgo,
+            job: { id: 'job-clear', refCode: 'JOB-26-00999', estimateIncGstCents: 70000 },
+          },
+        ]),
+      },
+      trip: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'trip-clear',
+            refCode: 'TRP-26-00999',
+            jobId: 'job-clear',
+            completedAt: fourDaysAgo,
+            job: { id: 'job-clear', refCode: 'JOB-26-00999', title: 'Mel-Geelong', estimateIncGstCents: 70000 },
+          },
+        ]),
+      },
+    };
+
+    const service = new ReconciliationService(prisma as never, audit as never, liveStripe as never);
+    const report = await service.getReconciliationReport(superAdmin);
+
+    expect(report.status).toBe('MISMATCH_DETECTED');
+    expect(report.stripeSync?.mode).toBe('live');
+    expect(report.stripeSync?.clearingDays).toBe(2);
+    expect(report.discrepancies.map((d) => d.kind)).toEqual(
+      expect.arrayContaining([
+        'UNTRANSFERRED_CLEARING',
+        'STRIPE_UNRECORDED_CHARGE',
+        'STRIPE_UNRECORDED_TRANSFER',
+        'STRIPE_UNRECORDED_REFUND',
+        'STRIPE_UNRECORDED_DISPUTE',
+      ]),
+    );
+  });
 });

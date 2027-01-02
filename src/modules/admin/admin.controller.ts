@@ -63,6 +63,7 @@ import { CurrentAdmin } from '../../common/decorators/current-admin.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard, type AuthenticatedAdmin } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { StepUpGuard } from '../../common/guards/step-up.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import { RateFloorService } from '../rate-floor/rate-floor.service';
 import { AdminService } from './admin.service';
@@ -144,6 +145,7 @@ export class AdminController {
   }
 
   @Post('companies/:id/disable')
+  @UseGuards(StepUpGuard)
   @ApiOperation({
     summary: 'Soft-disable (suspend) company + cascade users/drivers/vehicles (Super Admin)',
   })
@@ -176,6 +178,7 @@ export class AdminController {
   }
 
   @Delete('companies/:id')
+  @UseGuards(StepUpGuard)
   @ApiOperation({ summary: 'Permanently delete a DRAFT company (Super Admin)' })
   deleteCompany(
     @Param('id', ParseUUIDPipe) id: string,
@@ -397,6 +400,7 @@ export class AdminController {
   }
 
   @Post('rate-floor/versions/:id/publish')
+  @UseGuards(StepUpGuard)
   @ApiOperation({
     summary:
       'Second Super publishes submitted DRAFT (≠ creator). Retires previous PUBLISHED.',

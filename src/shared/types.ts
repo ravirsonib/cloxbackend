@@ -564,7 +564,7 @@ export const authTokensSchema = z.object({
 export type AuthTokens = z.infer<typeof authTokensSchema>;
 
 export const refreshTokenSchema = z.object({
-  refreshToken: z.string().min(20),
+  refreshToken: z.string().min(20).optional(),
 });
 
 export type RefreshTokenInput = z.infer<typeof refreshTokenSchema>;

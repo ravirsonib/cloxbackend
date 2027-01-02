@@ -1,6 +1,7 @@
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { LoggerModule } from 'nestjs-pino';
 import { CorrelationIdMiddleware } from './common/middleware/correlation-id.middleware';
 import { SecurityHeadersMiddleware } from './common/middleware/security-headers.middleware';
@@ -65,7 +66,7 @@ import { AttributionModule } from './common/services/attribution.module';
       useFactory: (config: ConfigService) => [
         {
           ttl: config.get<number>('THROTTLE_TTL_MS', 60_000),
-          limit: config.get<number>('THROTTLE_LIMIT', 10),
+          limit: config.get<number>('THROTTLE_GLOBAL_LIMIT', 120),
         },
       ],
     }),
@@ -97,6 +98,12 @@ import { AttributionModule } from './common/services/attribution.module';
     AuditModule,
     DisputesModule,
     NhvrModule,
+  ],
+  providers: [
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
   ],
 })
 export class AppModule implements NestModule {

@@ -404,6 +404,10 @@ export class AuthService {
 
   async refresh(input: RefreshTokenInput): Promise<AuthTokens> {
     this.ensureDatabase();
+    const rawRefreshToken = input.refreshToken;
+    if (!rawRefreshToken) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
 
     let payload: {
       sub: string;
@@ -414,7 +418,7 @@ export class AuthService {
       sid?: string;
     };
     try {
-      payload = await this.jwt.verifyAsync(input.refreshToken, {
+      payload = await this.jwt.verifyAsync(rawRefreshToken, {
         secret: this.config.get('JWT_REFRESH_SECRET', { infer: true }),
       });
     } catch {
@@ -425,7 +429,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const tokenHash = hashValue(input.refreshToken);
+    const tokenHash = hashValue(rawRefreshToken);
     const session = await this.prisma.authSession.findUnique({
       where: { id: payload.sid },
     });
@@ -700,6 +704,8 @@ export class AuthService {
         sub: principal.id,
         kind: principal.kind,
         typ: 'stepup',
+        sid: principal.sessionId ?? undefined,
+        jti: randomUUID(),
       },
       {
         secret: this.config.get('JWT_ACCESS_SECRET', { infer: true }),

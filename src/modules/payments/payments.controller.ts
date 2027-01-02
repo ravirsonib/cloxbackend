@@ -9,6 +9,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiExcludeEndpoint, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { SkipThrottle } from '@nestjs/throttler';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 import { AppRole } from '../../shared/types';
@@ -92,6 +93,7 @@ export class PaymentsController {
   }
 
   @Post('stripe/webhook')
+  @SkipThrottle()
   @ApiExcludeEndpoint()
   @ApiOperation({ summary: 'Stripe webhook (signature verified; mock accepts JSON)' })
   webhook(

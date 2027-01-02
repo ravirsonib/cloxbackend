@@ -26,6 +26,7 @@ import {
   type AuthenticatedPrincipal,
 } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { StepUpGuard } from '../../common/guards/step-up.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import {
   AtoReportingService,
@@ -289,7 +290,7 @@ export class SettlementsController {
 
   @Post('cycles/run')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard, StepUpGuard)
   @Roles(AdminRole.SUPER_ADMIN)
   @ApiOperation({
     summary:
@@ -409,7 +410,7 @@ export class SettlementsController {
 
   @Post('jobs/:jobId/adjustments')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard, StepUpGuard)
   @Roles(AdminRole.SUPER_ADMIN)
   @ApiOperation({
     summary:

@@ -294,11 +294,39 @@ export class PushDispatchService implements OnModuleInit, OnModuleDestroy {
     try {
       const now = new Date();
       const maxAttempts = this.config.get('PUSH_MAX_ATTEMPTS', { infer: true });
+
+      // Atomic multi-pod claim via FOR UPDATE SKIP LOCKED + 5-min lease bump (QA-OPS-07).
+      // Prevents duplicate push dispatches across horizontal replicas and auto-recovers if a pod crashes.
+      let claimedIds: string[] | null = null;
+      if (typeof this.prisma.$queryRaw === 'function') {
+        const claimed = await this.prisma.$queryRaw<Array<{ id: string }>>`
+          UPDATE "PushDelivery"
+          SET "nextAttemptAt" = NOW() + INTERVAL '5 minutes',
+              "updatedAt" = NOW()
+          WHERE id IN (
+            SELECT id
+            FROM "PushDelivery"
+            WHERE status = 'PENDING'
+              AND "nextAttemptAt" <= NOW()
+            ORDER BY "nextAttemptAt" ASC
+            LIMIT ${limit}
+            FOR UPDATE SKIP LOCKED
+          )
+          RETURNING id
+        `;
+        claimedIds = (claimed ?? []).map((r) => r.id);
+        if (claimedIds.length === 0) {
+          return { processed: 0, sent: 0, failed: 0, retried: 0 };
+        }
+      }
+
       const pending = await this.prisma.pushDelivery.findMany({
-        where: {
-          status: PushDeliveryStatus.PENDING,
-          nextAttemptAt: { lte: now },
-        },
+        where: claimedIds
+          ? { id: { in: claimedIds } }
+          : {
+              status: PushDeliveryStatus.PENDING,
+              nextAttemptAt: { lte: now },
+            },
         include: {
           device: {
             select: { id: true, token: true, platform: true, isActive: true },

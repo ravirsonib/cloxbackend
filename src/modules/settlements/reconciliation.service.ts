@@ -25,14 +25,19 @@ export interface DiscrepancyItem {
     | 'UNTRANSFERRED_CLEARING'
     | 'ORPHAN_CHARGE'
     | 'SURCHARGE_SPIKE'
-    | 'UNMAPPED_DESTINATION';
+    | 'UNMAPPED_DESTINATION'
+    | 'STRIPE_UNRECORDED_CHARGE'
+    | 'STRIPE_UNRECORDED_TRANSFER'
+    | 'STRIPE_UNRECORDED_REFUND'
+    | 'STRIPE_UNRECORDED_DISPUTE'
+    | 'STRIPE_AMOUNT_MISMATCH';
   severity: 'CRITICAL' | 'WARN' | 'INFO';
   message: string;
   expectedCents?: number;
   actualCents?: number;
   entityId: string;
   entityRefCode?: string | null;
-  entityType: 'Job' | 'PaymentEvent' | 'SettlementLine' | 'Company';
+  entityType: 'Job' | 'PaymentEvent' | 'SettlementLine' | 'Company' | 'Stripe';
   createdAt: string;
 }
 
@@ -48,6 +53,14 @@ export interface ReconciliationReport {
     totalHqHoldingCents: number;
     matchedTransactionsCount: number;
     discrepancyCount: number;
+  };
+  stripeSync?: {
+    mode: 'live' | 'mock' | 'unavailable';
+    clearingDays: number;
+    stripePaymentIntentsChecked: number;
+    stripeTransfersChecked: number;
+    stripeRefundsChecked: number;
+    stripeOpenDisputes: number;
   };
   discrepancies: DiscrepancyItem[];
 }
@@ -246,11 +259,18 @@ export class ReconciliationService {
       }
     }
 
-    // 3. Audit Carrier Clearing & Payout Execution
+    // 3. Audit Carrier Clearing & Payout Execution (dynamic PlatformSettings.carrierClearingDays — QA-FIN-12)
+    const settings = await this.prisma.platformSettings?.findFirst?.({
+      select: { carrierClearingDays: true },
+    });
+    const clearingDays =
+      typeof settings?.carrierClearingDays === 'number' && settings.carrierClearingDays >= 0
+        ? settings.carrierClearingDays
+        : 7;
+    const clearingMs = clearingDays * 24 * 60 * 60 * 1000;
     const now = Date.now();
     for (const trip of completedTrips) {
       if (!trip.completedAt) continue;
-      const clearingMs = 7 * 24 * 60 * 60 * 1000;
       const isPastClearing = now >= trip.completedAt.getTime() + clearingMs;
 
       if (isPastClearing) {
@@ -269,7 +289,7 @@ export class ReconciliationService {
             id: `disc-clearing-${trip.id}`,
             kind: 'UNTRANSFERRED_CLEARING',
             severity: 'WARN',
-            message: `Carrier payout for trip ${tripRef} (Job: ${jobLabel}) is past 7-day clearing but remains ${carrierLine.status}`,
+            message: `Carrier payout for trip ${tripRef} (Job: ${jobLabel}) is past ${clearingDays}-day clearing but remains ${carrierLine.status}`,
             expectedCents: carrierLine.amountCents,
             actualCents: 0,
             entityId: trip.jobId,
@@ -281,7 +301,160 @@ export class ReconciliationService {
       }
     }
 
-    // 4. Surcharge Spike Detection (>20% of GMV)
+    // 4. Cross-check live Stripe API against Postgres PaymentEvents (QA-FIN-12)
+    let stripeSync: ReconciliationReport['stripeSync'] = {
+      mode: 'mock',
+      clearingDays,
+      stripePaymentIntentsChecked: 0,
+      stripeTransfersChecked: 0,
+      stripeRefundsChecked: 0,
+      stripeOpenDisputes: 0,
+    };
+    if (typeof this.stripe?.listReconciliationWindow === 'function') {
+      try {
+        const live = await this.stripe.listReconciliationWindow({ from, to });
+        stripeSync = {
+          mode: live.mode,
+          clearingDays,
+          stripePaymentIntentsChecked: live.paymentIntents.length,
+          stripeTransfersChecked: live.transfers.length,
+          stripeRefundsChecked: live.refunds.length,
+          stripeOpenDisputes: live.disputes.filter(
+            (d) => d.status !== 'won' && d.status !== 'lost' && d.status !== 'warning_closed',
+          ).length,
+        };
+        if (live.mode === 'live') {
+          const dbChargeByPi = new Map(
+            paymentEvents
+              .filter(
+                (e) =>
+                  (e.type === PaymentEventType.CHARGE || e.type === PaymentEventType.SURCHARGE) &&
+                  e.status === PaymentEventStatus.SUCCEEDED &&
+                  e.stripePaymentIntentId,
+              )
+              .map((e) => [e.stripePaymentIntentId!, e]),
+          );
+          const dbTransferById = new Map(
+            paymentEvents
+              .filter(
+                (e) =>
+                  e.type === PaymentEventType.TRANSFER &&
+                  e.status === PaymentEventStatus.SUCCEEDED &&
+                  e.stripeTransferId,
+              )
+              .map((e) => [e.stripeTransferId!, e]),
+          );
+          const dbRefundById = new Map(
+            paymentEvents
+              .filter(
+                (e) =>
+                  e.type === PaymentEventType.REFUND &&
+                  e.status === PaymentEventStatus.SUCCEEDED &&
+                  e.stripeRefundId,
+              )
+              .map((e) => [e.stripeRefundId!, e]),
+          );
+
+          for (const pi of live.paymentIntents) {
+            if (pi.status !== 'succeeded') continue;
+            const dbEv = dbChargeByPi.get(pi.id);
+            if (!dbEv) {
+              discrepancies.push({
+                id: `disc-stripe-pi-${pi.id}`,
+                kind: 'STRIPE_UNRECORDED_CHARGE',
+                severity: 'CRITICAL',
+                message: `Stripe succeeded PaymentIntent ${pi.id} (A$${(pi.amount / 100).toFixed(2)}) has no matching Postgres PaymentEvent`,
+                expectedCents: pi.amount,
+                actualCents: 0,
+                entityId: pi.id,
+                entityType: 'Stripe',
+                createdAt: new Date(pi.created * 1000).toISOString(),
+              });
+            } else if (Math.abs(dbEv.amountIncGstCents - pi.amount) > 1) {
+              discrepancies.push({
+                id: `disc-stripe-pi-amt-${pi.id}`,
+                kind: 'STRIPE_AMOUNT_MISMATCH',
+                severity: 'CRITICAL',
+                message: `Stripe PaymentIntent ${pi.id} amount A$${(pi.amount / 100).toFixed(2)} differs from Postgres A$${(dbEv.amountIncGstCents / 100).toFixed(2)}`,
+                expectedCents: pi.amount,
+                actualCents: dbEv.amountIncGstCents,
+                entityId: pi.id,
+                entityType: 'Stripe',
+                createdAt: new Date(pi.created * 1000).toISOString(),
+              });
+            }
+          }
+
+          for (const tr of live.transfers) {
+            const dbTr = dbTransferById.get(tr.id);
+            if (!dbTr) {
+              discrepancies.push({
+                id: `disc-stripe-tr-${tr.id}`,
+                kind: 'STRIPE_UNRECORDED_TRANSFER',
+                severity: 'CRITICAL',
+                message: `Stripe Transfer ${tr.id} (A$${(tr.amount / 100).toFixed(2)}) has no matching Postgres TRANSFER PaymentEvent`,
+                expectedCents: tr.amount,
+                actualCents: 0,
+                entityId: tr.id,
+                entityType: 'Stripe',
+                createdAt: new Date(tr.created * 1000).toISOString(),
+              });
+            } else if (Math.abs(dbTr.amountIncGstCents - tr.amount) > 1) {
+              discrepancies.push({
+                id: `disc-stripe-tr-amt-${tr.id}`,
+                kind: 'STRIPE_AMOUNT_MISMATCH',
+                severity: 'CRITICAL',
+                message: `Stripe Transfer ${tr.id} amount A$${(tr.amount / 100).toFixed(2)} differs from Postgres A$${(dbTr.amountIncGstCents / 100).toFixed(2)}`,
+                expectedCents: tr.amount,
+                actualCents: dbTr.amountIncGstCents,
+                entityId: tr.id,
+                entityType: 'Stripe',
+                createdAt: new Date(tr.created * 1000).toISOString(),
+              });
+            }
+          }
+
+          for (const rf of live.refunds) {
+            if (rf.status && rf.status !== 'succeeded') continue;
+            if (!dbRefundById.has(rf.id)) {
+              discrepancies.push({
+                id: `disc-stripe-rf-${rf.id}`,
+                kind: 'STRIPE_UNRECORDED_REFUND',
+                severity: 'CRITICAL',
+                message: `Stripe Refund ${rf.id} (A$${(rf.amount / 100).toFixed(2)}) has no matching Postgres REFUND PaymentEvent`,
+                expectedCents: rf.amount,
+                actualCents: 0,
+                entityId: rf.id,
+                entityType: 'Stripe',
+                createdAt: new Date(rf.created * 1000).toISOString(),
+              });
+            }
+          }
+
+          for (const dp of live.disputes) {
+            if (dp.status === 'won' || dp.status === 'warning_closed') continue;
+            discrepancies.push({
+              id: `disc-stripe-dp-${dp.id}`,
+              kind: 'STRIPE_UNRECORDED_DISPUTE',
+              severity: 'CRITICAL',
+              message: `Active Stripe bank chargeback/dispute ${dp.id} (status=${dp.status}, A$${(dp.amount / 100).toFixed(2)}) requires finance review`,
+              expectedCents: dp.amount,
+              actualCents: 0,
+              entityId: dp.id,
+              entityType: 'Stripe',
+              createdAt: new Date(dp.created * 1000).toISOString(),
+            });
+          }
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Stripe live reconciliation check failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        stripeSync = { ...stripeSync, mode: 'unavailable' };
+      }
+    }
+
+    // 5. Surcharge Spike Detection (>20% of GMV)
     const surchargeCents = paymentEvents
       .filter((e) => e.type === PaymentEventType.SURCHARGE && e.status === PaymentEventStatus.SUCCEEDED)
       .reduce((acc, e) => acc + e.amountIncGstCents, 0);
@@ -335,6 +508,7 @@ export class ReconciliationService {
         matchedTransactionsCount: paymentEvents.length + settlementLines.length,
         discrepancyCount: discrepancies.length,
       },
+      stripeSync,
       discrepancies,
     };
   }

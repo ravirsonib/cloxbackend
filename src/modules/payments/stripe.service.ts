@@ -719,4 +719,68 @@ export class StripeService {
     );
     return { id: refund.id, status: refund.status ?? 'pending', mock: false as const };
   }
+
+  /**
+   * Read-only Stripe API cross-check for daily financial reconciliation (QA-FIN-12).
+   * Returns mock indicator in dev/test; fetches live PaymentIntents, Transfers, Refunds & Disputes in live mode.
+   */
+  async listReconciliationWindow(params: { from: Date; to: Date; limit?: number }): Promise<{
+    mode: 'mock' | 'live';
+    paymentIntents: Array<{ id: string; amount: number; status: string; created: number }>;
+    transfers: Array<{ id: string; amount: number; reversed: boolean; created: number }>;
+    refunds: Array<{ id: string; amount: number; status: string | null; paymentIntentId: string | null; created: number }>;
+    disputes: Array<{ id: string; amount: number; status: string; paymentIntentId: string | null; created: number }>;
+  }> {
+    if (this.isMockMode()) {
+      return {
+        mode: 'mock',
+        paymentIntents: [],
+        transfers: [],
+        refunds: [],
+        disputes: [],
+      };
+    }
+
+    const client = this.getClient();
+    const gte = Math.floor(params.from.getTime() / 1000);
+    const lte = Math.floor(params.to.getTime() / 1000);
+    const limit = Math.min(Math.max(params.limit ?? 100, 1), 100);
+
+    const [pis, transfers, refunds, disputes] = await Promise.all([
+      client.paymentIntents.list({ created: { gte, lte }, limit }),
+      client.transfers.list({ created: { gte, lte }, limit }),
+      client.refunds.list({ created: { gte, lte }, limit }),
+      client.disputes.list({ created: { gte, lte }, limit }),
+    ]);
+
+    return {
+      mode: 'live',
+      paymentIntents: pis.data.map((p) => ({
+        id: p.id,
+        amount: p.amount_received || p.amount,
+        status: p.status,
+        created: p.created,
+      })),
+      transfers: transfers.data.map((t) => ({
+        id: t.id,
+        amount: t.amount,
+        reversed: Boolean(t.reversed),
+        created: t.created,
+      })),
+      refunds: refunds.data.map((r) => ({
+        id: r.id,
+        amount: r.amount,
+        status: r.status ?? null,
+        paymentIntentId: typeof r.payment_intent === 'string' ? r.payment_intent : (r.payment_intent?.id ?? null),
+        created: r.created,
+      })),
+      disputes: disputes.data.map((d) => ({
+        id: d.id,
+        amount: d.amount,
+        status: d.status,
+        paymentIntentId: typeof d.payment_intent === 'string' ? d.payment_intent : (d.payment_intent?.id ?? null),
+        created: d.created,
+      })),
+    };
+  }
 }

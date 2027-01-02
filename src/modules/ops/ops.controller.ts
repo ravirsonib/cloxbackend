@@ -8,6 +8,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import {
   AdminRole,
   addBdeCoachingNoteSchema,
@@ -30,6 +31,7 @@ import { CurrentPrincipal } from '../../common/decorators/current-admin.decorato
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard, type AuthenticatedPrincipal } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { StepUpGuard } from '../../common/guards/step-up.guard';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import { OpsService } from './ops.service';
 
@@ -89,7 +91,7 @@ export class OpsController {
 
   @Post('admins/invite')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard, StepUpGuard)
   @Roles(AdminRole.SUPER_ADMIN)
   @ApiOperation({
     summary: 'Invite State Master or Local BDE (Super only) — KYB required before ACTIVE',
@@ -160,12 +162,14 @@ export class OpsController {
   }
 
   @Get('admins/invite/:token')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({ summary: 'Peek admin partner invite (public)' })
   peekInvite(@Param('token') token: string) {
     return this.opsService.peekAdminInvite(token);
   }
 
   @Post('admins/invite/accept')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({ summary: 'Accept admin partner invite (public)' })
   acceptInvite(
     @Body(new ZodValidationPipe(adminAcceptInviteSchema)) body: AdminAcceptInviteInput,

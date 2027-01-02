@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { CompanyStatus, CompanyType } from '@prisma/client';
 import type { AppEnv } from '../../config/env.validation';
 import { PrismaService } from '../../prisma/prisma.service';
+import { withPostgresAdvisoryLock } from '../../common/services/advisory-lock.util';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../../shared/types';
 import { AbrService } from './abr.service';
@@ -40,7 +41,9 @@ export class AbrWatchdog implements OnModuleInit, OnModuleDestroy {
       return;
     }
     this.timer = setInterval(() => {
-      void this.runPass();
+      void withPostgresAdvisoryLock(this.prisma, 'clox:watchdog:abr-verify', () =>
+        this.runPass(),
+      );
     }, ms);
     this.logger.log(`ABR monthly/retry watchdog scheduled every ${ms}ms`);
   }
